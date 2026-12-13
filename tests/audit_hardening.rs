@@ -185,6 +185,8 @@ fn m7_hooks_work_natively_in_sha256_repo() {
     fs::create_dir_all(&sha256_repo).unwrap();
 
     run_git(&sha256_repo, &home, &["init", "--object-format=sha256", "-b", "main"]);
+    // Header stamping is opt-in (the default records a git note); this test asserts the rewritten SHA-256 commit.
+    run_git(&sha256_repo, &home, &["config", "--local", "bolt.stamp", "headers"]);
     fs::write(sha256_repo.join("a.txt"), "sha256\n").unwrap();
     run_git(&sha256_repo, &home, &["add", "a.txt"]);
     run_git(&sha256_repo, &home, &["commit", "-m", "initial sha256"]);
@@ -312,6 +314,8 @@ fn m9_post_merge_stamps_true_merge_and_leaves_ff_untouched() {
     fs::create_dir_all(&repo_dir).unwrap();
 
     run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    // Header stamping is opt-in (the default records a git note); this test asserts bolt-* headers on the merge.
+    run_git(&repo_dir, &home, &["config", "--local", "bolt.stamp", "headers"]);
     fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
     run_git(&repo_dir, &home, &["add", "base.txt"]);
     run_git(&repo_dir, &home, &["commit", "-m", "base"]);
@@ -457,6 +461,8 @@ fn audit_i3_i6_i8_hook_phase_env_and_branch_name() {
     fs::create_dir_all(&other_dir).unwrap();
 
     run_git(&repo_dir, &home, &["init", "-b", "main"]);
+    // Header stamping is opt-in (the default records a git note); I8 asserts the merge commit is rewritten.
+    run_git(&repo_dir, &home, &["config", "--local", "bolt.stamp", "headers"]);
     fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
     run_git(&repo_dir, &home, &["add", "a.txt"]);
     run_git(&repo_dir, &home, &["commit", "-m", "base"]);
@@ -695,6 +701,8 @@ fn audit_poisoned_sha256_git_dir_cannot_bypass_post_commit_hook() {
 
     run_git(&sha256_repo, &home, &["init", "--object-format=sha256", "-b", "main"]);
     run_git(&sha1_repo, &home, &["init", "-b", "main"]);
+    // Header stamping is opt-in (the default records a git note); this test asserts the commit is rewritten.
+    run_git(&sha1_repo, &home, &["config", "--local", "bolt.stamp", "headers"]);
     fs::write(sha1_repo.join("f.txt"), "data\n").unwrap();
     run_git(&sha1_repo, &home, &["add", "f.txt"]);
     run_git(&sha1_repo, &home, &["commit", "-m", "plain-commit"]);

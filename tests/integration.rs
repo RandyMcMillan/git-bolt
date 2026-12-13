@@ -125,6 +125,8 @@ fn overlay_hooks_policy_and_tamper_detection() {
     // Enable global hooks without touching core.hooksPath.
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
     run_bolt_ok(&repo_dir, &home, &["enable", "--global"]);
+    // These assertions exercise header stamping, which is now opt-in (the default records a git note instead).
+    run_git_ok(&repo_dir, &home, &["config", "--global", "bolt.stamp", "headers"]);
     assert!(!run_git(&repo_dir, &home, &["config", "--global", "--get", "core.hooksPath"]).status.success());
 
     // Normal workflow: plain git commits automatically gain bolt-tree & bolt-parent headers.
@@ -290,6 +292,8 @@ fn causal_fixes_independent_blake3_oracle_gitlinks_tags_and_hooks() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo_dir).unwrap();
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    // Hook steps 8 and 9 below exercise header stamping, which is opt-in (the default records a git note).
+    run_git_ok(&repo_dir, &home, &["config", "--local", "bolt.stamp", "headers"]);
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let ctx = ContextKeys::new();
@@ -754,6 +758,8 @@ fn post_commit_prints_blake3_and_final_sha1() {
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
     run_git_ok(&repo_dir, &home, &["config", "user.name", "Test"]);
     run_git_ok(&repo_dir, &home, &["config", "user.email", "t@e"]);
+    // The exact stderr below is the header-stamping output; header stamping is opt-in (default is notes).
+    run_git_ok(&repo_dir, &home, &["config", "bolt.stamp", "headers"]);
 
     // 1. Direct __hook-post-commit invocation (works on every Git version): must print the exact
     //    64-hex canonical BLAKE3 ID matching `git bolt id HEAD` and the 7-hex post-hook SHA-1.
@@ -789,4 +795,294 @@ fn post_commit_prints_blake3_and_final_sha1() {
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+fn run_hook(dir: &Path, home: &Path, hook: &str) -> Output {
+    Command::new(bolt_bin()).arg(hook).current_dir(dir).env("HOME", home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap()
+}
+
+fn run_hook_args(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(bolt_bin()).args(args).current_dir(dir).env("HOME", home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap()
+}
+
+fn note_for(dir: &Path, home: &Path, rev: &str) -> Option<String> {
+    let out = run_git(dir, home, &["notes", "--ref=refs/notes/bolt", "show", rev]);
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[test]
+fn default_stamp_mode_records_blake3_in_git_note_without_rewriting_commit() {
+    println!("==================================================================");
+    println!("== TEST: default bolt.stamp = notes (BLAKE3 ID goes in a git note) ==");
+    println!("==================================================================");
+    let root = temp_dir("stamp-notes-default");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.name", "Test"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.email", "t@e"]);
+
+    println!("-- step 1: plain commit + post-commit hook must NOT change the commit");
+    fs::write(repo_dir.join("hello.txt"), b"hello\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "hello.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "first"]);
+    let head_before = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    let pc = run_hook(&repo_dir, &home, "__hook-post-commit");
+    assert!(pc.status.success(), "__hook-post-commit failed: {}", String::from_utf8_lossy(&pc.stderr));
+    let head_after = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    println!("   HEAD before hook = {head_before}\n   HEAD after hook  = {head_after}");
+    assert_eq!(head_before, head_after, "default stamp mode must leave the commit SHA untouched");
+    let raw = run_git_ok(&repo_dir, &home, &["cat-file", "-p", "HEAD"]);
+    assert!(!raw.contains("bolt-tree"), "default stamp mode must not add bolt-* headers:\n{raw}");
+
+    println!("-- step 2: the note holds exactly `blake3 <git bolt id HEAD>` and the hook reports it");
+    let b3 = run_bolt_ok(&repo_dir, &home, &["id", "HEAD"]).trim().to_owned();
+    let note = run_git_ok(&repo_dir, &home, &["notes", "--ref=refs/notes/bolt", "show", "HEAD"]);
+    println!("   git bolt id HEAD = {b3}\n   note             = {}", note.trim());
+    assert_eq!(note.trim(), format!("blake3 {b3}"));
+    let expected = format!("git-bolt: blake3 {b3} (sha1 {}, noted in refs/notes/bolt)", &head_after[..7]);
+    let stderr = String::from_utf8_lossy(&pc.stderr);
+    assert!(stderr.contains(&expected), "post-commit must print {expected:?}, got stderr: {stderr:?}");
+
+    println!("-- step 3: re-running the hook is a silent no-op");
+    let pc2 = run_hook(&repo_dir, &home, "__hook-post-commit");
+    assert!(pc2.status.success());
+    assert!(!String::from_utf8_lossy(&pc2.stderr).contains("git-bolt: blake3"), "no-op post-commit must not reprint the blake3 line");
+    assert_eq!(run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim(), head_before);
+
+    println!("-- step 4: fsck verifies the note; coverage ignores the notes ref");
+    let fsck = run_bolt_ok(&repo_dir, &home, &["fsck"]);
+    println!("   fsck: {}", fsck.trim());
+    assert!(fsck.contains("1 BLAKE3 note(s) verified in refs/notes/bolt"), "unexpected fsck output: {fsck}");
+    let cov = run_bolt_ok(&repo_dir, &home, &["coverage"]);
+    println!("   coverage: {}", cov.trim());
+    assert!(cov.contains("0/1 ref tips carry BLAKE3 headers"), "notes ref must not count as a ref tip: {cov}");
+
+    println!("-- step 4b: `check --strict` and digest-bound tags accept a plain commit whose note matches");
+    let strict = run_bolt(&repo_dir, &home, &["check", "HEAD", "--strict"]);
+    assert!(strict.status.success(), "strict check must accept a noted plain commit: {}", String::from_utf8_lossy(&strict.stderr));
+    let tag = run_bolt_ok(&repo_dir, &home, &["tag", "v1", "--lightweight"]);
+    assert_eq!(tag.trim(), format!("v1+blake3-{b3}"));
+    run_bolt_ok(&repo_dir, &home, &["tag", "--verify", tag.trim()]);
+
+    println!("-- step 5: a forged or malformed note makes fsck fail closed");
+    let forged = format!("blake3 {}", "00".repeat(32));
+    run_git_ok(&repo_dir, &home, &["notes", "--ref=refs/notes/bolt", "add", "-f", "-m", &forged, "HEAD"]);
+    let bad = run_bolt(&repo_dir, &home, &["fsck"]);
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(!bad.status.success(), "fsck must reject a mismatching note");
+    assert!(bad_err.contains("BLAKE3 note for commit") && bad_err.contains(&b3), "got: {bad_err}");
+    assert!(!run_bolt(&repo_dir, &home, &["check", "HEAD", "--strict"]).status.success(), "strict check must reject a mismatching note");
+    run_git_ok(&repo_dir, &home, &["notes", "--ref=refs/notes/bolt", "add", "-f", "-m", "not a blake3 note", "HEAD"]);
+    let malformed = run_bolt(&repo_dir, &home, &["fsck"]);
+    assert!(!malformed.status.success(), "fsck must reject a malformed note");
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("malformed BLAKE3 note"), "got: {}", String::from_utf8_lossy(&malformed.stderr));
+    // The hook repairs a bad note on the next run.
+    let repair = run_hook(&repo_dir, &home, "__hook-post-commit");
+    assert!(repair.status.success(), "stderr: {}", String::from_utf8_lossy(&repair.stderr));
+    assert_eq!(run_git_ok(&repo_dir, &home, &["notes", "--ref=refs/notes/bolt", "show", "HEAD"]).trim(), format!("blake3 {b3}"));
+    run_bolt_ok(&repo_dir, &home, &["fsck"]);
+
+    println!("-- step 6: `policy --stamp headers` restores header stamping (opt-in); bad modes are rejected");
+    assert!(!run_bolt(&repo_dir, &home, &["policy", "--stamp", "bogus"]).status.success());
+    let set = run_bolt_ok(&repo_dir, &home, &["policy", "--stamp", "headers"]);
+    assert!(set.contains("Set bolt.stamp = headers (local)."), "got: {set}");
+    fs::write(repo_dir.join("hello.txt"), b"hello v2\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "hello.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "second"]);
+    let plain_sha = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    let hdr = run_hook(&repo_dir, &home, "__hook-post-commit");
+    assert!(hdr.status.success(), "stderr: {}", String::from_utf8_lossy(&hdr.stderr));
+    let stamped_sha = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(plain_sha, stamped_sha, "headers mode must rewrite the commit");
+    assert!(run_git_ok(&repo_dir, &home, &["cat-file", "-p", "HEAD"]).contains("bolt-tree blake3 "));
+    let notes_back = run_bolt_ok(&repo_dir, &home, &["policy", "--stamp", "notes"]);
+    assert!(notes_back.contains("Set bolt.stamp = notes (local)."), "got: {notes_back}");
+
+    let _ = fs::remove_dir_all(&root);
+    println!("== PASS: default stamp mode records BLAKE3 in refs/notes/bolt ==");
+}
+
+#[test]
+fn git_am_commits_are_noted_by_the_post_applypatch_hook_without_changing_their_ids() {
+    println!("=========================================================================");
+    println!("== TEST: `git am` records one BLAKE3 note per applied patch (post-applypatch) ==");
+    println!("=========================================================================");
+    let root = temp_dir("stamp-notes-am");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.name", "Test"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.email", "t@e"]);
+    run_bolt_ok(&repo_dir, &home, &["enable", "--local"]);
+    let registered = run_git_ok(&repo_dir, &home, &["config", "--get-regexp", r"^hook\.bolt-.*\.event$"]);
+    assert!(registered.contains("hook.bolt-post-applypatch.event post-applypatch"), "enable must register post-applypatch, got: {registered}");
+
+    println!("-- step 1: base commit, a two-commit `side` branch exported as a mailbox, and a diverging commit on `main`");
+    fs::write(repo_dir.join("base.txt"), b"base\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "base.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "base"]);
+    run_git_ok(&repo_dir, &home, &["checkout", "-b", "side"]);
+    for (name, msg) in [("one.txt", "side one"), ("two.txt", "side two")] {
+        fs::write(repo_dir.join(name), format!("{msg}\n")).unwrap();
+        run_git_ok(&repo_dir, &home, &["add", name]);
+        run_git_ok(&repo_dir, &home, &["commit", "-m", msg]);
+    }
+    let mbox_path = root.join("side.mbox");
+    fs::write(&mbox_path, run_git_ok(&repo_dir, &home, &["format-patch", "--stdout", "main..side"])).unwrap();
+    let mbox = mbox_path.to_str().unwrap();
+    run_git_ok(&repo_dir, &home, &["checkout", "main"]);
+    fs::write(repo_dir.join("main.txt"), b"main\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "main.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "diverge on main"]);
+    let main_before = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Same history in a clone that has no git-bolt hooks: applying the same mailbox there yields the reference commit IDs.
+    let plain_dir = root.join("plain");
+    run_git_ok(&root, &home, &["clone", "--quiet", repo_dir.to_str().unwrap(), plain_dir.to_str().unwrap()]);
+    run_git_ok(&plain_dir, &home, &["am", "--quiet", mbox]);
+    let plain_head = run_git_ok(&plain_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    println!("-- step 2: `git am` (which runs only post-applypatch, never post-commit) must note every commit it creates");
+    let am = run_git(&repo_dir, &home, &["am", mbox]);
+    assert!(am.status.success(), "git am failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&am.stdout), String::from_utf8_lossy(&am.stderr));
+    let am_stderr = String::from_utf8_lossy(&am.stderr);
+    assert!(am_stderr.contains("noted in refs/notes/bolt"), "git am must run the post-applypatch hook, got stderr: {am_stderr:?}");
+    let applied = run_git_ok(&repo_dir, &home, &["rev-list", "--reverse", &format!("{main_before}..HEAD")]);
+    let applied: Vec<&str> = applied.lines().collect();
+    assert_eq!(applied.len(), 2, "git am must create one commit per patch: {applied:?}");
+    for &sha in &applied {
+        let b3 = run_bolt_ok(&repo_dir, &home, &["id", sha]).trim().to_owned();
+        let note = note_for(&repo_dir, &home, sha);
+        println!("   {} -> git bolt id = {b3}\n            note        = {note:?}", &sha[..7]);
+        assert_eq!(note, Some(format!("blake3 {b3}")), "commit {sha} created by `git am` must carry a note equal to `git bolt id`");
+        let raw = run_git_ok(&repo_dir, &home, &["cat-file", "-p", sha]);
+        assert!(!raw.contains("bolt-tree"), "notes mode must not add bolt-* headers to commit {sha}:\n{raw}");
+    }
+    let head = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    println!("   HEAD with git-bolt hooks = {head}\n   HEAD without hooks       = {plain_head}");
+    assert_eq!(head, plain_head, "recording the note must not change the commit ID");
+
+    println!("-- step 3: re-running the hook is a silent no-op that leaves HEAD alone");
+    let again = run_hook(&repo_dir, &home, "__hook-post-applypatch");
+    assert!(again.status.success(), "stderr: {}", String::from_utf8_lossy(&again.stderr));
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("git-bolt: blake3"), "no-op post-applypatch must not reprint the blake3 line");
+    assert_eq!(run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim(), head);
+
+    println!("-- step 4: fsck verifies all six notes and `check --strict` accepts the applied tip");
+    let fsck = run_bolt_ok(&repo_dir, &home, &["fsck"]);
+    println!("   fsck: {}", fsck.trim());
+    assert!(fsck.contains("6 BLAKE3 note(s) verified in refs/notes/bolt"), "unexpected fsck output: {fsck}");
+    let strict = run_bolt(&repo_dir, &home, &["check", "HEAD", "--strict"]);
+    assert!(strict.status.success(), "strict check must accept a noted `git am` commit: {}", String::from_utf8_lossy(&strict.stderr));
+
+    println!("-- step 5: bolt.stamp = headers keeps the legacy behaviour (post-applypatch leaves `git am` commits untouched)");
+    run_git_ok(&repo_dir, &home, &["config", "bolt.stamp", "headers"]);
+    run_git_ok(&repo_dir, &home, &["checkout", "-b", "legacy", &main_before]);
+    run_git_ok(&repo_dir, &home, &["commit", "--allow-empty", "-m", "legacy base"]);
+    let legacy_base = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    run_git_ok(&repo_dir, &home, &["am", "--quiet", mbox]);
+    let legacy = run_git_ok(&repo_dir, &home, &["rev-list", "--reverse", &format!("{legacy_base}..HEAD")]);
+    assert_eq!(legacy.lines().count(), 2, "git am must create one commit per patch: {legacy}");
+    for sha in legacy.lines() {
+        assert!(!run_git_ok(&repo_dir, &home, &["cat-file", "-p", sha]).contains("bolt-tree"), "headers mode must not stamp `git am` commits");
+        assert_eq!(note_for(&repo_dir, &home, sha), None, "headers mode must not note `git am` commits");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+    println!("== PASS: git am commits are noted via post-applypatch ==");
+}
+
+#[test]
+fn merge_commits_are_noted_without_reflog_evidence_and_without_changing_their_ids() {
+    println!("===========================================================================");
+    println!("== TEST: non-ff merges are noted even with core.logAllRefUpdates=false ==");
+    println!("===========================================================================");
+    let root = temp_dir("stamp-notes-merge-no-reflog");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.name", "Test"]);
+    run_git_ok(&repo_dir, &home, &["config", "user.email", "t@e"]);
+    run_git_ok(&repo_dir, &home, &["config", "core.logAllRefUpdates", "false"]);
+    run_bolt_ok(&repo_dir, &home, &["enable", "--local"]);
+
+    println!("-- step 1: diverging `main` and `feature` branches; reflogs are disabled");
+    fs::write(repo_dir.join("base.txt"), b"base\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "base.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "base"]);
+    run_git_ok(&repo_dir, &home, &["checkout", "-b", "feature"]);
+    fs::write(repo_dir.join("feature.txt"), b"feature\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "feature.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "feature work"]);
+    run_git_ok(&repo_dir, &home, &["checkout", "main"]);
+    fs::write(repo_dir.join("main.txt"), b"main\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "main.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "main work"]);
+    let _ = fs::remove_dir_all(repo_dir.join(".git").join("logs"));
+
+    // The same merge in a clone that has no git-bolt hooks gives the reference merge commit ID.
+    let plain_dir = root.join("plain");
+    run_git_ok(&root, &home, &["clone", "--quiet", repo_dir.to_str().unwrap(), plain_dir.to_str().unwrap()]);
+    run_git_ok(&plain_dir, &home, &["merge", "--quiet", "--no-ff", "-m", "merge feature", "origin/feature"]);
+    let plain_merge = run_git_ok(&plain_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    println!("-- step 2: a real `git merge --no-ff` must note the new merge commit although no reflog says `Merge made by`");
+    let merge = run_git(&repo_dir, &home, &["merge", "--quiet", "--no-ff", "-m", "merge feature", "feature"]);
+    assert!(
+        merge.status.success(),
+        "git merge failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&merge.stdout),
+        String::from_utf8_lossy(&merge.stderr)
+    );
+    let merge_sha = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    let parents = run_git_ok(&repo_dir, &home, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(parents.split_whitespace().count(), 3, "expected a two-parent merge commit: {parents}");
+    let reflog = run_git(&repo_dir, &home, &["log", "-g", "-1", "--format=%gs", "HEAD"]);
+    assert!(!String::from_utf8_lossy(&reflog.stdout).contains(": Merge made by "), "test premise: the reflog must carry no merge evidence");
+    let b3 = run_bolt_ok(&repo_dir, &home, &["id", "HEAD"]).trim().to_owned();
+    let note = note_for(&repo_dir, &home, "HEAD");
+    println!("   merge commit     = {merge_sha}\n   git bolt id HEAD = {b3}\n   note             = {note:?}");
+    assert_eq!(note, Some(format!("blake3 {b3}")), "the merge commit must carry a note equal to `git bolt id`");
+    let merge_stderr = String::from_utf8_lossy(&merge.stderr);
+    assert!(merge_stderr.contains("noted in refs/notes/bolt"), "git merge must run the post-merge hook, got stderr: {merge_stderr:?}");
+    assert!(!merge_stderr.contains("skipped merge commit"), "notes mode must not need reflog evidence, got stderr: {merge_stderr:?}");
+    assert!(!run_git_ok(&repo_dir, &home, &["cat-file", "-p", "HEAD"]).contains("bolt-tree"), "notes mode must not add bolt-* headers");
+    println!("   merge commit without hooks = {plain_merge}");
+    assert_eq!(merge_sha, plain_merge, "recording the note must not change the merge commit ID");
+
+    println!("-- step 3: `post-merge 1` (squash) records nothing; a plain run re-creates the missing note");
+    run_git_ok(&repo_dir, &home, &["notes", "--ref=refs/notes/bolt", "remove", "HEAD"]);
+    let squash = run_hook_args(&repo_dir, &home, &["__hook-post-merge", "1"]);
+    assert!(squash.status.success(), "stderr: {}", String::from_utf8_lossy(&squash.stderr));
+    assert_eq!(note_for(&repo_dir, &home, "HEAD"), None, "a squash merge creates no commit, so nothing may be noted");
+    let rerun = run_hook_args(&repo_dir, &home, &["__hook-post-merge", "0"]);
+    assert!(rerun.status.success(), "stderr: {}", String::from_utf8_lossy(&rerun.stderr));
+    assert_eq!(note_for(&repo_dir, &home, "HEAD"), Some(format!("blake3 {b3}")));
+
+    println!("-- step 4: a merge commit already contained in a remote-tracking ref (fast-forwarded foreign merge) is not noted");
+    run_git_ok(&repo_dir, &home, &["notes", "--ref=refs/notes/bolt", "remove", "HEAD"]);
+    run_git_ok(&repo_dir, &home, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let foreign = run_hook_args(&repo_dir, &home, &["__hook-post-merge", "0"]);
+    assert!(foreign.status.success(), "stderr: {}", String::from_utf8_lossy(&foreign.stderr));
+    assert_eq!(note_for(&repo_dir, &home, "HEAD"), None, "a merge commit that is already on a remote must not be noted by post-merge");
+    assert!(foreign.stderr.is_empty(), "skipping a foreign merge must be silent, got: {}", String::from_utf8_lossy(&foreign.stderr));
+    run_git_ok(&repo_dir, &home, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    run_hook_args(&repo_dir, &home, &["__hook-post-merge", "0"]);
+    assert_eq!(note_for(&repo_dir, &home, "HEAD"), Some(format!("blake3 {b3}")));
+    assert_eq!(run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim(), merge_sha, "no hook run may move HEAD");
+
+    println!("-- step 5: fsck verifies the notes of the commits and of the merge");
+    let fsck = run_bolt_ok(&repo_dir, &home, &["fsck"]);
+    println!("   fsck: {}", fsck.trim());
+    assert!(fsck.contains("4 BLAKE3 note(s) verified in refs/notes/bolt"), "unexpected fsck output: {fsck}");
+
+    let _ = fs::remove_dir_all(&root);
+    println!("== PASS: merge commits are noted without reflog evidence ==");
 }

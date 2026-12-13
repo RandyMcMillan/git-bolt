@@ -76,6 +76,8 @@ fn git_raw_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> String {
 fn init_repo(dir: &Path) {
     git(dir, &["init", "-q", "-b", "main"]);
     git(dir, &["config", "bolt.missing", "ignore"]);
+    // These tests exercise header stamping, which is opt-in (the default records a git note instead).
+    git(dir, &["config", "bolt.stamp", "headers"]);
 }
 
 #[test]

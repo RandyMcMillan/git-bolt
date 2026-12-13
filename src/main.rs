@@ -4,8 +4,8 @@ use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
     coverage_report_verbose, create_bolt_tag, disable_bolt, enable_bolt, format_bolt_tag, format_verify_report_oid_human, format_verify_report_oid_json,
-    fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook,
-    set_missing_policy, verify_all_bolt_tags, verify_bolt_tag,
+    fsck_repo_with_options, inspect_revision_oid, require_verified_or_noted, run_post_applypatch_hook, run_post_commit_hook, run_post_merge_hook,
+    run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, set_stamp_mode, verify_all_bolt_tags, verify_bolt_tag,
 };
 use std::env;
 use std::process::ExitCode;
@@ -18,6 +18,7 @@ Commands:
   git bolt disable [--global | --local]          remove git-bolt hooks (default: --global)
   git bolt coverage [--verbose]                  report how many ref tips carry BLAKE3 headers
   git bolt policy --missing ignore|warn|error [--global | --local]   set missing-header policy (default: --local)
+  git bolt policy --stamp notes|headers [--global | --local]         choose how commits record their BLAKE3 ID (default: notes)
   git bolt id [<rev>]                            print a commit's canonical 64-hex BLAKE3 ID
   git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]  create or format a digest-bound tag (<prefix>+blake3-<64-hex>)
   git bolt tag --verify <tag> | --verify-all [--only-digest-bound]     cryptographically verify digest-bound tag(s)
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
         "__hook-post-commit" => run_post_commit_hook(),
         "__hook-post-merge" => run_post_merge_hook(),
         "__hook-post-rewrite" => run_post_rewrite_hook(),
+        "__hook-post-applypatch" => run_post_applypatch_hook(),
         "__hook-reference-transaction" => run_reference_transaction_hook(args.get(1).map_or("", String::as_str)),
         "enable" => cmd_enable_disable(&args[1..], true),
         "disable" => cmd_enable_disable(&args[1..], false),
@@ -111,7 +113,9 @@ fn cmd_enable_disable(args: &[String], enable: bool) -> Result<(), String> {
 }
 
 fn cmd_policy(args: &[String]) -> Result<(), String> {
+    const POLICY_USAGE: &str = "usage: git bolt policy [--missing ignore|warn|error] [--stamp notes|headers] [--global | --local]";
     let mut missing: Option<&str> = None;
+    let mut stamp: Option<&str> = None;
     let mut scope = ScopeFlags::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -120,13 +124,23 @@ fn cmd_policy(args: &[String]) -> Result<(), String> {
         }
         match arg.as_str() {
             "--missing" => missing = Some(it.next().ok_or("--missing requires ignore, warn, or error")?.as_str()),
+            "--stamp" => stamp = Some(it.next().ok_or("--stamp requires notes or headers")?.as_str()),
             other => return Err(format!("unknown option for policy: {other}")),
         }
     }
     let global = scope.resolve(false)?;
-    let pol = missing.ok_or("usage: git bolt policy --missing ignore|warn|error [--global | --local]")?;
-    set_missing_policy(global, pol)?;
-    println!("Set bolt.missing = {pol} ({}).", if global { "global" } else { "local" });
+    if missing.is_none() && stamp.is_none() {
+        return Err(POLICY_USAGE.into());
+    }
+    let label = if global { "global" } else { "local" };
+    if let Some(pol) = missing {
+        set_missing_policy(global, pol)?;
+        println!("Set bolt.missing = {pol} ({label}).");
+    }
+    if let Some(mode) = stamp {
+        set_stamp_mode(global, mode)?;
+        println!("Set bolt.stamp = {mode} ({label}).");
+    }
     Ok(())
 }
 
@@ -190,7 +204,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         println!("{}", format_verify_report_oid_json(&report));
     }
     if strict {
-        let _ = report.require_verified()?;
+        let _ = require_verified_or_noted(&repo, &report)?;
         if verify_submodules && report.submodules.asserted_blake3_gitlinks > 0 {
             return Err(format!(
                 "{} asserted BLAKE3 submodule gitlink(s) could not be independently verified (check out submodules locally)",

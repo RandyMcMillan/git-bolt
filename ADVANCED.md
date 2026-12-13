@@ -2,9 +2,23 @@
 
 > Status: **Official 1.0** (Servil Software Factory). The `git-bolt-blake3-v1` format is frozen; see [README.md](README.md) and [QUALITY.md](QUALITY.md) for status and caveats.
 
-You do not need anything on this page to get immediate value from `git-bolt`. Default transparent mode (`git bolt enable`) already anchors every carrying commit and its ancestry under 256-bit BLAKE3 with zero workflow changes.
+You do not need anything on this page to get immediate value from `git-bolt`. Default transparent mode (`git bolt enable`) already records every commit's canonical 256-bit BLAKE3 ID in a git note (`refs/notes/bolt`) with zero workflow changes and without touching any commit hash.
 
-When a team wants stronger guarantees later — or eventually wants to drop SHA-1 altogether — these optional patterns layer on top of the exact same commit headers without changing the format.
+When a team wants stronger guarantees later — or eventually wants to drop SHA-1 altogether — these optional patterns layer on top of the same BLAKE3 commit IDs without changing the format.
+
+## 0. Choosing how commits record their BLAKE3 ID (`bolt.stamp`)
+
+```sh
+git bolt policy --stamp notes        # default: hooks write `blake3 <64-hex>` to refs/notes/bolt; commits are never rewritten
+git bolt policy --stamp headers      # opt-in: hooks rewrite each commit to embed bolt-tree/bolt-parent/bolt-gitlink headers
+```
+
+`git bolt policy --stamp` writes `bolt.stamp` to repository config by default (`--local`), or pass `--global`. The two modes differ as follows:
+
+- **`notes` (default):** `post-commit`, `post-merge`, `post-rewrite`, and `post-applypatch` compute the commit's canonical BLAKE3 ID (the value `git bolt id` prints) and store it as `blake3 <64-hex>` in `refs/notes/bolt` without changing the commit or its signature, so every commit created by `git commit`, `git merge`, `git cherry-pick`, `git rebase`, and `git am` gets a note. Merge notes do not depend on reflogs (`core.logAllRefUpdates=false` is fine); only a merge commit already contained in a remote-tracking ref is skipped. `git bolt fsck` verifies every note against the commit it annotates (a note whose commit is not present, or whose ID is unavailable past a shallow boundary, is skipped; malformed or mismatching notes fail). Notes are not transferred by Git automatically: share them with `git push origin refs/notes/bolt` and `git fetch origin refs/notes/bolt:refs/notes/bolt`. Repositories that ran `git bolt enable` before `post-applypatch` existed must re-run it to register the new hook.
+- **`headers`:** the original behaviour. Each new local commit is rewritten to carry `bolt-*` headers (changing its object ID, re-signing signed commits per `bolt.resign`), which lets fetch-time chain verification and `bolt.missing` enforcement work for every teammate with git-bolt installed. `git am` commits stay plain in this mode (`post-applypatch` does nothing), and `post-merge` requires reflog evidence of a freshly created local merge.
+
+`bolt.missing` enforcement (section 1) and `bolt.resign` only apply to commits that carry `bolt-*` headers, so use `bolt.stamp = headers` on repositories that enforce them. Switching modes is safe at any time: existing notes and headers remain valid.
 
 ## 1. Measuring coverage and enforcing `bolt-*` headers
 
@@ -38,12 +52,12 @@ git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-s
 git bolt fsck [--no-shallow]                               # verify all refs in the repository
 ```
 
-- `--strict` requires the target commit itself to have `CommitmentStatus::Verified` (failing on `absent`, `stale`, or `unsupported` commits, and when combined with `--verify-submodules`, failing if any asserted BLAKE3 gitlink remains unverified).
+- `--strict` requires the target commit itself to have `CommitmentStatus::Verified` (failing on `absent`, `stale`, or `unsupported` commits, and when combined with `--verify-submodules`, failing if any asserted BLAKE3 gitlink remains unverified). The one exception is an `absent` (plain) commit whose `refs/notes/bolt` note (section 0) equals its recomputed canonical BLAKE3 ID: `--strict`, `git bolt tag`, and `git bolt tag --verify` accept it, and reject it if the note mismatches.
 - `--no-shallow` fails if verification encounters any commit listed in `.git/shallow` whose parent history is truncated.
 - `--verify-submodules` independently verifies locally checked-out submodules referenced by `bolt-gitlink` headers.
 - `--json` emits a machine-readable JSON report including `status`, `ancestry`, and `submodules` coverage.
 - `git bolt id` only *computes* an ID: the output is meaningful solely when compared against an expectation obtained through a channel you can verify (a `+blake3-` pin, `--expect`, or a release note). An ID printed for a plain or unsupported commit attests to nothing by itself.
-- Hook limitation: `post-commit` stamps the commit synchronously inside `git commit`. An external process rewriting refs concurrently with a commit is outside what Git's hook protocol can make atomic; run one writer at a time in stamped repositories.
+- Hook limitation: `post-commit` records the BLAKE3 ID (a note, or headers when `bolt.stamp = headers`) synchronously inside `git commit`. An external process rewriting refs concurrently with a commit is outside what Git's hook protocol can make atomic; run one writer at a time in stamped repositories.
 - Rejected-fetch cleanup: `git fetch` writes received objects into `.git/objects` before `reference-transaction` aborts the ref update; run `git gc --prune=now --no-cruft` (or re-clone) to purge dangling objects from a rejected fetch — see [SECURITY.md](SECURITY.md#clearing-objects-from-a-rejected-fetch).
 
 ## 3. Bound identifiers
