@@ -7,7 +7,7 @@ use crate::chain::{
     verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
 };
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, Oid, resolve_real_git, scrubbed_git_cmd};
-use crate::hex::{agree, extract_blake3_pin_from_refname, to_hex};
+use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use std::env;
 use std::fs;
 use std::io::{self, Read};
@@ -43,6 +43,35 @@ impl MissingPolicy {
     }
 }
 
+/// Git notes ref holding one `blake3 <64-hex>` note per commit while `bolt.stamp = notes` (the default).
+pub const BOLT_NOTES_REF: &str = "refs/notes/bolt";
+
+/// How the commit hooks record a new commit's canonical BLAKE3 ID (Git's `bolt.stamp` config key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StampMode {
+    /// Attach the ID as a Git note under [`BOLT_NOTES_REF`]; the commit and its Git object ID stay untouched.
+    Notes,
+    /// Rewrite the commit with `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers (`bolt.resign` applies).
+    Headers,
+}
+
+impl StampMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "notes" => Ok(Self::Notes),
+            "headers" => Ok(Self::Headers),
+            other => Err(format!("invalid bolt.stamp mode {other:?} (expected notes or headers)")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Notes => "notes",
+            Self::Headers => "headers",
+        }
+    }
+}
+
 /// Enforce `bolt.missing` for an unpinned ref whose tip carries no BLAKE3 headers.
 /// Returns `Ok(Some(warning))` under `Warn`, `Ok(None)` under `Ignore`, or `Err` under `Error`.
 pub fn enforce_missing_policy(policy: MissingPolicy, refname: &str) -> Result<Option<String>, String> {
@@ -53,7 +82,7 @@ pub fn enforce_missing_policy(policy: MissingPolicy, refname: &str) -> Result<Op
     }
 }
 
-const HOOK_EVENTS: [&str; 4] = ["post-commit", "post-merge", "post-rewrite", "reference-transaction"];
+const HOOK_EVENTS: [&str; 5] = ["post-commit", "post-merge", "post-rewrite", "post-applypatch", "reference-transaction"];
 
 fn normalize_hook_exe_path(raw: &str, windows_style: bool) -> String {
     if !windows_style {
@@ -103,8 +132,8 @@ pub fn enable_bolt(global: bool) -> Result<(), String> {
     let real_git = resolve_real_git()?;
     if !supports_native_config_hooks(&real_git) {
         return Err("git-bolt enable requires Git 2.56+ native config hooks (`git hook list`); \
-             upgrade Git or wire the four hooks (`__hook-post-commit`, `__hook-post-merge`, \
-             `__hook-post-rewrite`, `__hook-reference-transaction`) in your hook runner"
+             upgrade Git or wire the five hooks (`__hook-post-commit`, `__hook-post-merge`, \
+             `__hook-post-rewrite`, `__hook-post-applypatch`, `__hook-reference-transaction`) in your hook runner"
             .into());
     }
     let exe = current_exe_str()?;
@@ -116,7 +145,7 @@ pub fn enable_bolt(global: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the four `hook.bolt-*` config entries.
+/// Remove every `hook.bolt-*` config entry that [`enable_bolt`] installs.
 pub fn disable_bolt(global: bool) -> Result<(), String> {
     for event in HOOK_EVENTS {
         run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.event")], &[5])?;
@@ -129,6 +158,20 @@ pub fn disable_bolt(global: bool) -> Result<(), String> {
 pub fn set_missing_policy(global: bool, policy: &str) -> Result<(), String> {
     let parsed = MissingPolicy::parse(policy)?;
     run_git_config(global, &["bolt.missing", parsed.as_str()], &[])
+}
+
+/// Set how the commit hooks record BLAKE3 IDs (`notes` | `headers`) via `bolt.stamp`.
+pub fn set_stamp_mode(global: bool, mode: &str) -> Result<(), String> {
+    let parsed = StampMode::parse(mode)?;
+    run_git_config(global, &["bolt.stamp", parsed.as_str()], &[])
+}
+
+/// Read and strictly validate `bolt.stamp` (`notes` | `headers`, default `notes`).
+pub fn load_stamp_mode(repo: &GitRepo) -> Result<StampMode, String> {
+    match repo.config_get_checked("bolt.stamp")? {
+        None => Ok(StampMode::Notes),
+        Some(raw) => StampMode::parse(&raw),
+    }
 }
 
 /// Read up to `limit` bytes from stdin, failing closed if more bytes are present.
@@ -161,7 +204,115 @@ fn hook_disabled() -> bool {
     env::var("GIT_BOLT_SKIP_HOOK").as_deref() == Ok("1")
 }
 
+fn parse_bolt_note(raw: &[u8]) -> Option<B3Digest> {
+    let text = std::str::from_utf8(raw).ok()?;
+    decode_lower_hex::<32>(text.trim_end().strip_prefix("blake3 ")?).ok()
+}
+
+/// Read the `blake3 <64-hex>` note recorded for `oid` under [`BOLT_NOTES_REF`]; `None` when no note exists.
+fn read_bolt_note(repo: &GitRepo, oid: &GitOid) -> Result<Option<B3Digest>, String> {
+    let oid_hex = oid.to_hex();
+    let out = repo.run_output(["notes", &format!("--ref={BOLT_NOTES_REF}"), "show", &oid_hex])?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    parse_bolt_note(&out.stdout).map(Some).ok_or_else(|| format!("malformed BLAKE3 note for commit {oid_hex} in {BOLT_NOTES_REF}"))
+}
+
+/// [`VerifyReportOid::require_verified`], except that a plain (`absent`) commit also passes when its
+/// [`BOLT_NOTES_REF`] note equals the recomputed canonical BLAKE3 ID (the default `bolt.stamp = notes` record).
+pub fn require_verified_or_noted(repo: &GitRepo, report: &VerifyReportOid) -> Result<B3Digest, String> {
+    let err = match report.require_verified() {
+        Ok(digest) => return Ok(digest),
+        Err(e) => e,
+    };
+    let (CommitmentStatus::Absent, Some(actual)) = (&report.status, report.digest) else {
+        return Err(err);
+    };
+    match read_bolt_note(repo, &report.commit_oid)? {
+        Some(recorded) if recorded == actual => Ok(actual),
+        Some(recorded) => Err(format!(
+            "BLAKE3 note for commit {} in {BOLT_NOTES_REF} records {} but the commit's canonical BLAKE3 ID is {}",
+            report.commit_oid.to_hex(),
+            to_hex(&recorded),
+            to_hex(&actual)
+        )),
+        None => Err(format!("{err}; no BLAKE3 note in {BOLT_NOTES_REF} either (commit with the hooks enabled, or set bolt.stamp = headers)")),
+    }
+}
+
+/// Record commit `oid`'s canonical BLAKE3 ID as a `blake3 <64-hex>` note under [`BOLT_NOTES_REF`], leaving the
+/// commit (and its Git object ID) untouched. Idempotent: an identical existing note is left alone silently.
+fn note_commit(repo: &mut GitRepo, oid: &GitOid, session: &mut VerifySession) -> Result<(), String> {
+    if !matches!(repo.object_info_oid(oid), Ok((ObjKind::Commit, _))) {
+        return Ok(());
+    }
+    let oid_hex = oid.to_hex();
+    let report = verify_commit_chain_in_session_oid(repo, &ContextKeys::new(), oid, None, true, session)?;
+    let Some(digest) = report.digest else {
+        eprintln!("git-bolt: skipped note for commit {} (shallow boundary reached; canonical BLAKE3 ID unavailable)", &oid_hex[..7]);
+        return Ok(());
+    };
+    let b3_hex = to_hex(&digest);
+    let note = format!("blake3 {b3_hex}");
+    let notes_ref = format!("--ref={BOLT_NOTES_REF}");
+    let existing = repo.run_output(["notes", &notes_ref, "show", &oid_hex])?;
+    if existing.status.success() && String::from_utf8_lossy(&existing.stdout).trim() == note {
+        return Ok(());
+    }
+    // Skip our own `reference-transaction` hook: the notes ref only ever points at plain commits.
+    let out = repo
+        .cmd()
+        .env("GIT_BOLT_SKIP_HOOK", "1")
+        .args(["notes", &notes_ref, "add", "-f", "-m", &note, &oid_hex])
+        .output()
+        .map_err(|e| format!("git notes add: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git notes add failed for commit {}: {}", &oid_hex[..7], String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    eprintln!("git-bolt: blake3 {b3_hex} ({} {}, noted in {BOLT_NOTES_REF})", repo.object_format.as_str(), &oid_hex[..7]);
+    Ok(())
+}
+
+/// Note every commit named as a rewrite result in `post-rewrite` stdin (or `HEAD` when it lists none).
+fn note_rewritten_commits(repo: &mut GitRepo, stdin_text: &str) -> Result<(), String> {
+    let mut targets: Vec<GitOid> = Vec::new();
+    for line in stdin_text.lines() {
+        let Some(new_hex) = line.split(' ').nth(1) else {
+            continue;
+        };
+        let oid = GitOid::from_hex(new_hex, repo.object_format)?;
+        if !targets.contains(&oid) {
+            targets.push(oid);
+        }
+    }
+    if targets.is_empty() {
+        targets.push(repo.rev_parse_oid("HEAD")?);
+    }
+    let mut session = VerifySession::new_with_disk_cache(true);
+    for oid in &targets {
+        note_commit(repo, oid, &mut session)?;
+    }
+    session.persist_cache();
+    Ok(())
+}
+
+/// Note commit `head_oid` (the commit `HEAD` just moved onto) using a fresh, disk-cache-backed verification session.
+fn note_head(repo: &mut GitRepo, head_oid: &GitOid) -> Result<(), String> {
+    let mut session = VerifySession::new_with_disk_cache(true);
+    note_commit(repo, head_oid, &mut session)?;
+    session.persist_cache();
+    Ok(())
+}
+
 fn stamp_head(repo: &mut GitRepo, head_oid: GitOid, parsed: Option<&ParsedCommitOid>) -> Result<(), String> {
+    match load_stamp_mode(repo)? {
+        StampMode::Notes => note_head(repo, &head_oid),
+        StampMode::Headers => stamp_head_with_headers(repo, head_oid, parsed),
+    }
+}
+
+fn stamp_head_with_headers(repo: &mut GitRepo, head_oid: GitOid, parsed: Option<&ParsedCommitOid>) -> Result<(), String> {
     let resign_enabled = load_resign_enabled(repo)?;
     let mut cache = DigestCache::open_disk(&repo.common_dir, repo.object_format);
     let outcome = match parsed {
@@ -243,11 +394,20 @@ pub fn run_post_merge_hook() -> Result<(), String> {
     if parsed.parents.len() < 2 {
         return Ok(());
     }
+    let head_hex = head_oid.to_hex();
+    if load_stamp_mode(&repo)? == StampMode::Notes {
+        // Noting never rewrites the commit, so (unlike header stamping) it needs no reflog evidence of a freshly created
+        // merge and works with `core.logAllRefUpdates=false`; only a merge already contained in a remote-tracking ref
+        // (a fast-forwarded foreign merge commit) is left alone.
+        if head_on_remote(&repo, &head_hex)? {
+            return Ok(());
+        }
+        return note_head(&mut repo, &head_oid);
+    }
     let reflog = repo.run_output(["log", "-g", "-1", "--format=%gs", "HEAD"])?;
     // Require positive reflog evidence of a freshly created local merge commit so disabled
     // reflogs cannot fail open and rewrite (or re-sign) a fast-forwarded foreign merge commit.
     let reflog_subj = String::from_utf8_lossy(&reflog.stdout);
-    let head_hex = head_oid.to_hex();
     if !reflog.status.success() || !reflog_subj.contains(": Merge made by ") {
         if reflog.status.success() && reflog_subj.trim().is_empty() && !head_on_remote(&repo, &head_hex)? {
             eprintln!("git-bolt: skipped merge commit {} (reflog unavailable; enable core.logAllRefUpdates to stamp merges automatically)", &head_hex[..7]);
@@ -260,6 +420,21 @@ pub fn run_post_merge_hook() -> Result<(), String> {
     stamp_head(&mut repo, head_oid, Some(&parsed))
 }
 
+/// `git am` (and `git rebase --apply`) runs only `post-applypatch` for the commit it just created, never `post-commit`.
+/// Under `bolt.stamp = notes` that commit (now `HEAD`) is noted; the opt-in `headers` mode keeps its historical
+/// behaviour of leaving applied patches untouched, because rewriting `HEAD` mid-`am` would disturb the `am` state.
+pub fn run_post_applypatch_hook() -> Result<(), String> {
+    if hook_disabled() {
+        return Ok(());
+    }
+    let mut repo = GitRepo::open(None)?;
+    if load_stamp_mode(&repo)? != StampMode::Notes {
+        return Ok(());
+    }
+    let head_oid = repo.rev_parse_oid("HEAD")?;
+    note_head(&mut repo, &head_oid)
+}
+
 pub fn run_post_rewrite_hook() -> Result<(), String> {
     if hook_disabled() {
         return Ok(());
@@ -267,6 +442,9 @@ pub fn run_post_rewrite_hook() -> Result<(), String> {
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
     let text = std::str::from_utf8(&stdin_bytes).map_err(|_| "post-rewrite stdin is not valid UTF-8".to_string())?;
     let mut repo = GitRepo::open(None)?;
+    if load_stamp_mode(&repo)? == StampMode::Notes {
+        return note_rewritten_commits(&mut repo, text);
+    }
     let head_oid = repo.rev_parse_oid("HEAD")?;
     let head_hex = head_oid.to_hex();
     let mut saw_any = false;
@@ -325,7 +503,12 @@ pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
 /// `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/replace/*`, `refs/jj/*`, `*_HEAD`, `AUTO_MERGE`)
 /// that Git or Jujutsu updates locally without incoming remote commits; these are still verified for
 /// BLAKE3 tampering and `+blake3-` ref pins, but are exempt from `bolt.missing` rejection.
+/// `refs/notes/bolt` ([`BOLT_NOTES_REF`]) is exempt in bare repositories too.
 fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
+    // The notes ref only ever holds plain notes commits, so it never carries `bolt-*` headers, even in bare repos.
+    if refname == BOLT_NOTES_REF {
+        return true;
+    }
     if is_bare {
         return false;
     }
@@ -734,13 +917,58 @@ pub fn fsck_repo_with_options(repo: &mut GitRepo, allow_shallow: bool) -> Result
         }
     }
     let carrying_commits = session.verified_carrying_commits();
-    if carrying_commits == 0 {
-        Ok(format!("git-bolt fsck: {checked} ref(s) checked (0 carrying tips, 0 carrying commits — no BLAKE3 commitments verified)."))
+    let mut summary = if carrying_commits == 0 {
+        format!("git-bolt fsck: {checked} ref(s) checked (0 carrying tips, 0 carrying commits — no BLAKE3 commitments verified).")
     } else if carrying_tips == 0 {
-        Ok(format!("git-bolt fsck: {checked} ref(s) checked (0 carrying tips; {carrying_commits} carrying commit(s) verified in history)."))
+        format!("git-bolt fsck: {checked} ref(s) checked (0 carrying tips; {carrying_commits} carrying commit(s) verified in history).")
     } else {
-        Ok(format!("git-bolt fsck: {checked} ref(s) checked ({carrying_tips} carrying tip(s); {carrying_commits} carrying commit(s) verified)."))
+        format!("git-bolt fsck: {checked} ref(s) checked ({carrying_tips} carrying tip(s); {carrying_commits} carrying commit(s) verified).")
+    };
+    let noted = verify_bolt_notes(repo, &ctx, &mut session)?;
+    if noted > 0 {
+        summary.push_str(&format!(" {noted} BLAKE3 note(s) verified in {BOLT_NOTES_REF}."));
     }
+    Ok(summary)
+}
+
+/// Verify every `blake3 <64-hex>` note under [`BOLT_NOTES_REF`] against its commit's recomputed canonical
+/// BLAKE3 ID, failing closed on malformed or mismatching notes. Returns the number of notes verified; notes
+/// whose commit is absent from the object store, or whose ID is unavailable past a shallow boundary, are skipped.
+pub fn verify_bolt_notes(repo: &mut GitRepo, ctx: &ContextKeys, session: &mut VerifySession) -> Result<usize, String> {
+    if repo.for_each_ref_oid(Some(BOLT_NOTES_REF))?.is_empty() {
+        return Ok(0);
+    }
+    let out = repo.run_output(["notes", &format!("--ref={BOLT_NOTES_REF}"), "list"])?;
+    if !out.status.success() {
+        return Err(format!("git notes list failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let listing = String::from_utf8(out.stdout).map_err(|_| "non-UTF-8 git notes list output".to_string())?;
+    let mut verified = 0usize;
+    for line in listing.lines() {
+        let (note_hex, commit_hex) = line.split_once(' ').ok_or_else(|| format!("malformed git notes list line {:?}", sanitize_for_tty(line)))?;
+        let note_oid = GitOid::from_hex(note_hex, repo.object_format)?;
+        let commit_oid = GitOid::from_hex(commit_hex, repo.object_format)?;
+        if !matches!(repo.object_info_oid(&commit_oid), Ok((ObjKind::Commit, _))) {
+            continue;
+        }
+        let (kind, raw) = repo.read_object_oid(&note_oid)?;
+        let recorded = parse_bolt_note(&raw)
+            .filter(|_| kind == ObjKind::Blob)
+            .ok_or_else(|| format!("malformed BLAKE3 note for commit {commit_hex} in {BOLT_NOTES_REF}"))?;
+        let report = verify_commit_chain_in_session_oid(repo, ctx, &commit_oid, None, true, session)?;
+        let Some(actual) = report.digest else {
+            continue;
+        };
+        if actual != recorded {
+            return Err(format!(
+                "BLAKE3 note for commit {commit_hex} in {BOLT_NOTES_REF} records {} but the commit's canonical BLAKE3 ID is {}",
+                to_hex(&recorded),
+                to_hex(&actual)
+            ));
+        }
+        verified += 1;
+    }
+    Ok(verified)
 }
 
 const DEFAULT_COVERAGE_PLAIN_LIMIT: usize = 10;
@@ -761,6 +989,9 @@ pub fn coverage_report_verbose(repo: &mut GitRepo, verbose: bool) -> Result<Stri
     let mut carrying_refs = 0usize;
     let mut plain_refs: Vec<String> = Vec::new();
     for (refname, oid) in &refs {
+        if refname.as_str() == BOLT_NOTES_REF {
+            continue;
+        }
         let commit_oid = match peel_to_commit_oid(repo, oid) {
             Ok(c) => c,
             Err(e) if e.kind == ChainErrorKind::NotACommit => continue,
@@ -832,7 +1063,7 @@ pub fn parse_digest_bound_tag_name(tag: &str) -> Result<(&str, B3Digest), String
 pub fn format_bolt_tag(repo: &mut GitRepo, prefix: &str, rev: &str) -> Result<(String, GitOid, B3Digest), String> {
     validate_tag_prefix(prefix)?;
     let report = inspect_revision_oid(repo, rev, None, true, false)?;
-    let dig = report.require_verified()?;
+    let dig = require_verified_or_noted(repo, &report)?;
     let tag = format!("{prefix}+blake3-{}", to_hex(&dig));
     Ok((tag, report.commit_oid, dig))
 }
@@ -849,7 +1080,7 @@ pub fn verify_bolt_tag(repo: &mut GitRepo, tag: &str) -> Result<B3Digest, String
         return Err(format!("tag {:?} does not exist", sanitize_for_tty(bare)));
     }
     let report = inspect_revision_oid(repo, &full_ref, Some(&expected), true, false)?;
-    report.require_verified()
+    require_verified_or_noted(repo, &report)
 }
 
 /// Create (or verify if already pointing to the exact same commit) a digest-bound

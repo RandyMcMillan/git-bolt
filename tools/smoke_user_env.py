@@ -15,7 +15,8 @@ runs `git bolt enable` once globally, and exercises real-user Git workflows:
   8. `git worktree add` + commits inside linked worktree
   9. Digest-bound tag (`v1.0.0+blake3-<64-hex>`) acceptance and mismatched-pin rejection
  10. Native SHA-256 repo (`--object-format=sha256`): commit, clone from SHA-1 repo, rebase
- 11. `git bolt disable` clean teardown
+ 11. Default `bolt.stamp = notes`: `git am` (post-applypatch) and merge commits get `blake3 <git bolt id>` notes, commit IDs untouched
+ 12. `git bolt disable` clean teardown
 """
 
 import argparse
@@ -120,6 +121,9 @@ def run_smoke(bin_path: Path) -> None:
 
         # 1. Global enable + plain SHA-1 commits.
         run(["git", "bolt", "enable"], non_repo, env)
+        # This smoke test exercises header stamping and fetch-time header verification; both are opt-in
+        # (the default records the BLAKE3 ID in a git note and leaves commits untouched).
+        run(["git", "config", "--global", "bolt.stamp", "headers"], non_repo, env)
         hooks_path = run(["git", "config", "--global", "--get", "core.hooksPath"], non_repo, env, check=False)
         require(hooks_path.returncode != 0, "git bolt enable must not touch core.hooksPath")
 
@@ -132,7 +136,7 @@ def run_smoke(bin_path: Path) -> None:
         require("\nbolt-tree " in raw_head and "\nbolt-parent " in raw_head, f"missing bolt headers:\n{raw_head}")
         run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], upstream, env)
         run(["git", "bolt", "fsck", "--no-shallow"], upstream, env)
-        print("  [1/11] global enable + SHA-1 commits: OK")
+        print("  [1/12] global enable + SHA-1 commits: OK")
 
         # 2. Normal `git clone` from non-Git dir AND from inside another Git repo (#75).
         other_repo = tmp / "other-repo"
@@ -147,7 +151,7 @@ def run_smoke(bin_path: Path) -> None:
         clone_from_other = tmp / "clone-from-other-repo"
         run(["git", "clone", file_url(upstream), str(clone_from_other)], other_repo, env)
         run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], clone_from_other, env)
-        print("  [2/11] global git clone (non-repo & inside another repo): OK")
+        print("  [2/12] global git clone (non-repo & inside another repo): OK")
 
         # 3. Shallow `git clone --depth=1` + strict `--no-shallow` rejection.
         clone_shallow = tmp / "clone-shallow"
@@ -155,7 +159,7 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "bolt", "verify", "HEAD", "--strict"], clone_shallow, env)
         strict_shallow = run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], clone_shallow, env, check=False)
         require(strict_shallow.returncode != 0, "expected --no-shallow to fail closed on shallow clone")
-        print("  [3/11] shallow clone + --no-shallow rejection: OK")
+        print("  [3/12] shallow clone + --no-shallow rejection: OK")
 
         # 4. Submodule `git clone --recurse-submodules` + `--verify-submodules`.
         sub_up = tmp / "sub-upstream"
@@ -168,14 +172,14 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "-c", "protocol.file.allow=always", "clone", "--recurse-submodules", file_url(upstream), str(clone_sub)], non_repo, env)
         run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow", "--verify-submodules"], clone_sub, env)
         run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], clone_sub / "deps" / "sub", env)
-        print("  [4/11] clone --recurse-submodules + --verify-submodules: OK")
+        print("  [4/12] clone --recurse-submodules + --verify-submodules: OK")
 
         # 5. `git fetch` + `git pull --ff-only`.
         write_and_commit(upstream, env, "c.txt", "third file\n", "third commit")
         run(["git", "fetch", "origin"], clone_non_repo, env)
         run(["git", "pull", "--ff-only", "origin", "main"], clone_non_repo, env)
         run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], clone_non_repo, env)
-        print("  [5/11] git fetch + pull --ff-only: OK")
+        print("  [5/12] git fetch + pull --ff-only: OK")
 
         # 6. Fail-closed rejection of tampered upstream `bolt-tree` header on BOTH clone and fetch.
         bad_up = tmp / "tampered-upstream"
@@ -206,7 +210,7 @@ def run_smoke(bin_path: Path) -> None:
         require(bad_fetch.returncode != 0 and "bolt-tree mismatch" in bad_fetch_err, f"global hook MUST reject tampered fetch with bolt-tree mismatch, got:\n{bad_fetch_err}")
         ref_check = run(["git", "show-ref", "--verify", "refs/remotes/tampered/main"], clone_non_repo, env, check=False)
         require(ref_check.returncode != 0, "rejected tampered fetch MUST NOT create destination ref")
-        print("  [6/11] tampered upstream clone & fetch rejected (fail-closed): OK")
+        print("  [6/12] tampered upstream clone & fetch rejected (fail-closed): OK")
 
         # 7. `git rebase` re-stamping via `post-rewrite`.
         run(["git", "checkout", "-b", "feature", "HEAD~2"], clone_non_repo, env)
@@ -214,7 +218,7 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "rebase", "main"], clone_non_repo, env)
         run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], clone_non_repo, env)
         run(["git", "checkout", "main"], clone_non_repo, env)
-        print("  [7/11] git rebase post-rewrite re-stamping: OK")
+        print("  [7/12] git rebase post-rewrite re-stamping: OK")
 
         # 8. `git worktree add` + commits inside linked worktree.
         wt = tmp / "linked-worktree"
@@ -222,7 +226,7 @@ def run_smoke(bin_path: Path) -> None:
         write_and_commit(wt, env, "wt.txt", "worktree edit\n", "worktree commit")
         run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], wt, env)
         run(["git", "bolt", "fsck", "--no-shallow"], clone_non_repo, env)
-        print("  [8/11] git worktree add + commit + fsck: OK")
+        print("  [8/12] git worktree add + commit + fsck: OK")
 
         # 9. Native `git bolt tag` + digest-bound tag acceptance & mismatched-pin rejection.
         tip_b3 = run(["git", "bolt", "id", "HEAD"], upstream, env).stdout.decode().strip()
@@ -246,7 +250,7 @@ def run_smoke(bin_path: Path) -> None:
             bad_tag_res.returncode != 0 and "BLAKE3 digest mismatch" in bad_tag_err,
             f"global hook MUST reject mismatched digest-bound tag with mismatch diagnostic, got:\n{bad_tag_err}",
         )
-        print("  [9/11] native git bolt tag accepted & mismatched pin rejected: OK")
+        print("  [9/12] native git bolt tag accepted & mismatched pin rejected: OK")
 
         # 10. Native SHA-256 repository: commit, clone from SHA-1 repo, rebase.
         up256 = tmp / "upstream-sha256"
@@ -264,15 +268,42 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "rebase", "main"], clone256, env)
         run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], clone256, env)
         run(["git", "bolt", "fsck", "--no-shallow"], clone256, env)
-        print("  [10/11] native SHA-256 commit, cross-format clone, rebase, fsck: OK")
+        print("  [10/12] native SHA-256 commit, cross-format clone, rebase, fsck: OK")
 
-        # 11. Global disable clean teardown.
+        # 11. Default notes mode: `git am` (post-applypatch) and a merge commit each get a note equal to `git bolt id`,
+        # and recording it must not rewrite the commit.
+        run(["git", "config", "--global", "bolt.stamp", "notes"], non_repo, env)
+        notes_repo = tmp / "notes-repo"
+        notes_repo.mkdir()
+        run(["git", "init", "-b", "main"], notes_repo, env)
+        write_and_commit(notes_repo, env, "base.txt", "base\n", "base")
+        run(["git", "checkout", "-b", "side"], notes_repo, env)
+        write_and_commit(notes_repo, env, "side.txt", "side\n", "side work")
+        mbox = run(["git", "format-patch", "--stdout", "main..side"], notes_repo, env).stdout
+        run(["git", "checkout", "main"], notes_repo, env)
+        run(["git", "checkout", "-b", "feature"], notes_repo, env)
+        write_and_commit(notes_repo, env, "feature.txt", "feature\n", "feature work")
+        run(["git", "checkout", "main"], notes_repo, env)
+        write_and_commit(notes_repo, env, "main.txt", "main\n", "main work")
+        run(["git", "am"], notes_repo, env, stdin_data=mbox)
+        run(["git", "merge", "--no-ff", "-m", "merge feature", "feature"], notes_repo, env)
+        for rev in ("HEAD~1", "HEAD"):  # the commit created by `git am`, then the merge commit
+            b3 = run(["git", "bolt", "id", rev], notes_repo, env).stdout.decode().strip()
+            note = run(["git", "notes", "--ref=refs/notes/bolt", "show", rev], notes_repo, env).stdout.decode().strip()
+            require(note == f"blake3 {b3}", f"{rev}: expected note 'blake3 {b3}', got {note!r}")
+            raw = run(["git", "cat-file", "-p", rev], notes_repo, env).stdout.decode("utf-8", errors="replace")
+            require("\nbolt-tree " not in raw, f"notes mode must not add bolt-* headers to {rev}:\n{raw}")
+        run(["git", "bolt", "fsck", "--no-shallow"], notes_repo, env)
+        run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], notes_repo, env)
+        print("  [11/12] default notes mode: `git am` + merge commit noted, commit IDs untouched: OK")
+
+        # 12. Global disable clean teardown.
         run(["git", "bolt", "disable"], non_repo, env)
         left = run(["git", "config", "--global", "--get-regexp", r"^hook\.bolt-"], non_repo, env, check=False)
         require(left.returncode != 0, f"hook.bolt-* entries remained after disable:\n{left.stdout.decode()}")
-        print("  [11/11] global disable clean teardown: OK")
+        print("  [12/12] global disable clean teardown: OK")
 
-        print("PASS: all 11 clean-$HOME real-user smoke scenarios succeeded.")
+        print("PASS: all 12 clean-$HOME real-user smoke scenarios succeeded.")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

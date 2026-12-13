@@ -73,6 +73,8 @@ fn init_ssh_repo(label: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     fs::write(&allowed, format!("sign@example.org {pub_key}\n")).unwrap();
 
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    // Header stamping and re-signing are opt-in (the default records a git note instead).
+    run_git_ok(&repo_dir, &home, &["config", "bolt.stamp", "headers"]);
     run_git_ok(&repo_dir, &home, &["config", "user.name", "Sign Test"]);
     run_git_ok(&repo_dir, &home, &["config", "user.email", "sign@example.org"]);
     run_git_ok(&repo_dir, &home, &["config", "gpg.format", "ssh"]);
@@ -345,6 +347,7 @@ fn openpgp_mock_program_resigns_enforces_key_match_and_handles_failure() {
     }
 
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "bolt.stamp", "headers"]);
     run_git_ok(&repo_dir, &home, &["config", "user.name", "PGP Test"]);
     run_git_ok(&repo_dir, &home, &["config", "user.email", "pgp@example.org"]);
     run_git_ok(&repo_dir, &home, &["config", "gpg.format", "openpgp"]);
@@ -437,6 +440,7 @@ fn x509_mock_program_resigns_and_enforces_signer_id_match() {
     }
 
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "bolt.stamp", "headers"]);
     run_git_ok(&repo_dir, &home, &["config", "user.name", "X509 Test"]);
     run_git_ok(&repo_dir, &home, &["config", "user.email", "x509@example.org"]);
     run_git_ok(&repo_dir, &home, &["config", "gpg.format", "x509"]);
@@ -548,6 +552,7 @@ fn openpgp_unhashed_subpacket_spoof_and_x509_nested_ber_dos_and_shell_cmd_reject
     let spoofed_pgp = format!("-----BEGIN PGP SIGNATURE-----\n\n{}\n=AAAA\n-----END PGP SIGNATURE-----", base64_encode(&pkt));
 
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "bolt.stamp", "headers"]);
     run_git_ok(&repo_dir, &home, &["config", "user.name", "Hardening"]);
     run_git_ok(&repo_dir, &home, &["config", "user.email", "h@example.org"]);
     run_git_ok(&repo_dir, &home, &["config", "gpg.format", "openpgp"]);
@@ -652,6 +657,7 @@ fn post_merge_with_disabled_reflog_does_not_rewrite_foreign_merge_commit() {
     fs::create_dir_all(&repo_dir).unwrap();
 
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "bolt.stamp", "headers"]);
     run_git_ok(&repo_dir, &home, &["config", "user.name", "Merge Test"]);
     run_git_ok(&repo_dir, &home, &["config", "user.email", "m@example.org"]);
     fs::write(repo_dir.join("base.txt"), "base\n").unwrap();
@@ -756,6 +762,7 @@ fn multi_signature_openpgp_armor_is_rejected_and_subpacket_len_224_accepted() {
     }
 
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    run_git_ok(&repo_dir, &home, &["config", "bolt.stamp", "headers"]);
     run_git_ok(&repo_dir, &home, &["config", "user.name", "PGP Test"]);
     run_git_ok(&repo_dir, &home, &["config", "user.email", "p@example.org"]);
     run_git_ok(&repo_dir, &home, &["config", "gpg.format", "openpgp"]);

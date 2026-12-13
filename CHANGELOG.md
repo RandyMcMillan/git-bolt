@@ -2,6 +2,42 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## Unreleased
+
+### Changed
+- **Default stamping now records the BLAKE3 commit ID in a git note instead of rewriting the commit.**
+  The `post-commit`, `post-merge`, `post-rewrite`, and new `post-applypatch` hooks write
+  `blake3 <64-hex>` (the value `git bolt id` prints) to `refs/notes/bolt` and leave the commit —
+  its object ID and any signature — untouched. `git bolt fsck` verifies every note against its
+  recomputed commit ID and fails on malformed or mismatching notes; `git bolt coverage` ignores the
+  notes ref. `git bolt tag`, `git bolt tag --verify`, and `git bolt check --strict` accept a plain
+  commit whose note matches its recomputed canonical ID, and `refs/notes/bolt` is exempt from
+  `bolt.missing` in bare repositories too.
+- Every new commit gets a note, including the two paths the commit hook alone misses: `git am`
+  (and `git rebase --apply`) commits, and merge commits created with `core.logAllRefUpdates=false`
+  (notes mode needs no reflog evidence; only `--squash` merges and merge commits already contained
+  in a remote-tracking ref are skipped).
+- Notes are local until shared: `git push origin refs/notes/bolt` /
+  `git fetch origin refs/notes/bolt:refs/notes/bolt`.
+
+### Added
+- **`bolt.stamp = notes|headers` (`git bolt policy --stamp notes|headers [--global | --local]`).**
+  `notes` is the new default; `headers` restores the previous behaviour of rewriting each commit
+  to carry `bolt-tree`/`bolt-parent`/`bolt-gitlink` headers (required for `bolt.missing`
+  enforcement, `bolt.resign`, and fetch-time chain anchoring of teammates' commits).
+- **`post-applypatch` hook (`hook.bolt-post-applypatch`, `git-bolt __hook-post-applypatch`).**
+  `git am` runs only this hook, never `post-commit`, so it records the note for each applied patch.
+  It does nothing under `bolt.stamp = headers`, matching the old behaviour where `git am` commits
+  stayed plain.
+
+### Migration
+- Repositories that relied on header stamping by default should run
+  `git bolt policy --stamp headers --global` (or `--local`). Existing carrying commits and notes
+  stay valid in either mode.
+- Re-run `git bolt enable` (idempotent; use `--global` or `--local` as before) to register the new
+  `post-applypatch` entry; until then `git am` commits are not noted. Hook runners wired by hand on
+  Git < 2.56 should also forward `git-bolt __hook-post-applypatch`.
+
 ## 1.3.0 — 2026-12-13
 
 Minor release promoting Windows x86-64 to a first-class platform alongside Linux and

@@ -99,6 +99,8 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
 
     git_ok(&repo, &home, &["init", "--object-format=sha256", "-b", "main"]);
     bolt_ok(&repo, &home, &["enable", "--local"]);
+    // Header stamping is opt-in (the default records a git note); this lifecycle asserts carrying commits.
+    git_ok(&repo, &home, &["config", "--local", "bolt.stamp", "headers"]);
 
     fs::write(repo.join("a.txt"), "hello sha256\n").unwrap();
     git_ok(&repo, &home, &["add", "a.txt"]);
@@ -212,6 +214,8 @@ fn sha256_repo_signed_commit_resigns_gpgsig_sha256() {
     git_ok(&repo, &home, &["config", "user.signingkey", root.join("id_ed25519.pub").to_str().unwrap()]);
     git_ok(&repo, &home, &["config", "gpg.ssh.allowedSignersFile", allowed.to_str().unwrap()]);
     bolt_ok(&repo, &home, &["enable", "--local"]);
+    // Re-signing only applies to header stamping, which is opt-in (the default records a git note).
+    git_ok(&repo, &home, &["config", "--local", "bolt.stamp", "headers"]);
 
     fs::write(repo.join("s.txt"), "signed sha256\n").unwrap();
     git_ok(&repo, &home, &["add", "s.txt"]);
@@ -244,6 +248,8 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     // 1. Build a carrying SHA-1 repo with git-bolt enabled.
     git_ok(&sha1_repo, &home, &["init", "--object-format=sha1", "-b", "main"]);
     bolt_ok(&sha1_repo, &home, &["enable", "--local"]);
+    // Header stamping is opt-in (the default records a git note); this test asserts carrying commits and `bolt-parent`.
+    git_ok(&sha1_repo, &home, &["config", "--local", "bolt.stamp", "headers"]);
     fs::write(sha1_repo.join("f.txt"), "v1\n").unwrap();
     git_ok(&sha1_repo, &home, &["add", "f.txt"]);
     git_ok(&sha1_repo, &home, &["commit", "-m", "commit 1"]);
@@ -280,6 +286,7 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     // 4. Enable git-bolt in the converted SHA-256 repo and make a new commit:
     //    its `bolt-parent` anchors the converted history by that exact same BLAKE3 ID!
     bolt_ok(&sha256_repo, &home, &["enable", "--local"]);
+    git_ok(&sha256_repo, &home, &["config", "--local", "bolt.stamp", "headers"]);
     fs::write(sha256_repo.join("f.txt"), "v3 after migration\n").unwrap();
     git_ok(&sha256_repo, &home, &["add", "f.txt"]);
     git_ok(&sha256_repo, &home, &["commit", "-m", "commit 3 on sha256"]);
