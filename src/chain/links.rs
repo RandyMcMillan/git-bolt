@@ -328,13 +328,14 @@ impl Claim {
 
 // The profile is always H3; GitOid carries the format. p and g measure the same
 // kind of subject. Trees additionally require the complete, original g map.
+// BTreeMap keeps contradiction/kind-mismatch diagnostics deterministic.
 #[derive(Clone, Default)]
 pub(super) struct Evidence {
-    commits: HashMap<GitOid, Claim>,
-    trees: HashMap<(GitOid, H3GitlinkMap), Claim>,
+    commits: BTreeMap<GitOid, Claim>,
+    trees: BTreeMap<(GitOid, H3GitlinkMap), Claim>,
 }
 
-fn record<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Claim>, key: K, id: GitOid, claim: Claim) -> Result<(), ChainError> {
+fn record<K: Ord>(map: &mut BTreeMap<K, Claim>, key: K, id: GitOid, claim: Claim) -> Result<(), ChainError> {
     let prior = map.entry(key).or_insert(claim);
     if prior.digest != claim.digest {
         return Err(ChainError::mismatch(format!(
@@ -353,6 +354,13 @@ fn record<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Claim>, key: K, id: GitO
 impl Evidence {
     pub(super) fn is_empty(&self) -> bool {
         self.commits.is_empty() && self.trees.is_empty()
+    }
+
+    pub(super) fn check_commit(&self, id: GitOid, measured: H3Digest) -> Result<(), ChainError> {
+        if let Some(claim) = self.commits.get(&id) {
+            claim.check(id, measured)?;
+        }
+        Ok(())
     }
 
     pub(super) fn add(&mut self, carrier: GitOid, links: LinkRecord) -> Result<(), ChainError> {
@@ -389,7 +397,7 @@ impl Evidence {
             }
         }
         for ((id, map), claim) in self.trees {
-            if done.contains_key(&id) || cache.get_verified(&id).is_some() || cache.saw_blob(&id) || pending.commits.contains_key(&id) {
+            if done.contains_key(&id) || cache.commits.contains_key(&id) || cache.saw_blob(&id) || pending.commits.contains_key(&id) {
                 return Err(wrong_kind(id));
             }
             if cache.saw_tree(&id) {

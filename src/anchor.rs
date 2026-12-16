@@ -171,18 +171,37 @@ pub fn parse_anchor_tag_object(raw_tag: &[u8]) -> Result<ParsedAnchorTag, String
     Ok(ParsedAnchorTag { inner_name, tree_digest, commit_digest })
 }
 
+fn tag_body_mentions_bolt_anchor(raw_tag: &[u8]) -> bool {
+    let (_, Some(body_bytes)) = split_header_body(raw_tag) else {
+        return false;
+    };
+    let signed = signed_tag_body(body_bytes);
+    String::from_utf8_lossy(signed).lines().any(|raw_line| {
+        let line = raw_line.trim_end_matches('\r');
+        line.starts_with("Bolt-Tree:") || line.starts_with("Bolt-Commit:")
+    })
+}
+
 fn resolve_tag_ref(repo: &GitRepo, full_ref: &str) -> Result<Option<GitOid>, String> {
     let bare = full_ref.strip_prefix("refs/tags/").unwrap_or(full_ref);
-    let out = repo.run_output(["show-ref", "--verify", "--", full_ref])?;
+    let out = repo.run_output(["for-each-ref", "--format=%(objectname)\t%(refname)", "--", full_ref])?;
     if !out.status.success() {
         let stderr = sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim());
-        if !stderr.is_empty() && !stderr.contains("not a valid ref") {
-            return Err(format!("failed to resolve tag {:?}: {stderr}", sanitize_for_tty(bare)));
-        }
-        return Ok(None);
+        return Err(format!("failed to resolve tag {:?}: {stderr}", sanitize_for_tty(bare)));
     }
-    let hex = String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or("").to_owned();
-    GitOid::from_hex(&hex, repo.object_format).map(Some)
+    for line in out.stdout.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((hex_b, ref_b)) = line.iter().position(|&b| b == b'\t').map(|i| (&line[..i], &line[i + 1..])) else {
+            continue;
+        };
+        if ref_b == full_ref.as_bytes() {
+            let hex = std::str::from_utf8(hex_b).map_err(|_| format!("non-UTF-8 oid for tag {:?}", sanitize_for_tty(bare)))?;
+            return GitOid::from_hex(hex, repo.object_format).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 /// Create a signed (`-s`, default) or annotated (`-a`, `--unsigned`) BLAKE3 anchor tag on `rev`,
@@ -227,13 +246,13 @@ pub fn create_anchor_tag_typed(repo: &mut GitRepo, name: &str, rev: &str, opts: 
     let commit_hex = commit_oid.to_hex();
     let flag = if opts.sign { "-s" } else { "-a" };
     // Pass `--cleanup=verbatim` so Markdown `#` headings in release messages are preserved,
-    // `--no-sign` when `!opts.sign` so `tag.gpgSign=true` cannot override `--unsigned`,
-    // and stdin (`-F -`) so large release changelogs never exceed OS argv limits.
-    let mut args = vec!["tag", flag];
+    // `-c tag.gpgSign=false` when `!opts.sign` (compatible with Git 2.0+, unlike `--no-sign`)
+    // so `tag.gpgSign=true` cannot override `--unsigned`, and stdin (`-F -`) to avoid argv limits.
+    let mut args = Vec::new();
     if !opts.sign {
-        args.push("--no-sign");
+        args.extend(["-c", "tag.gpgSign=false"]);
     }
-    args.extend(["--cleanup=verbatim", "-F", "-", "--", &tag_name, &commit_hex]);
+    args.extend(["tag", flag, "--cleanup=verbatim", "-F", "-", "--", &tag_name, &commit_hex]);
     let out = repo.run_output_with_input(args, full_msg.as_bytes())?;
     if !out.status.success() {
         let detail = sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr));
@@ -338,12 +357,15 @@ impl TagAnchors {
         Self::combine(bare_tag_name(full_ref), name_commit, parsed)
     }
 
-    /// A hook checks the tag header's name only for an actual anchor.
-    /// Ordinary, unanchored tags can still be given local aliases.
+    /// A hook or scan checks the tag header's name for any actual anchor
+    /// (body `Bolt-*` trailer OR `+blake3-` refname pin). Ordinary, unanchored
+    /// tags (including non-UTF-8 tag names) can still be given local aliases.
     pub(crate) fn for_update(bare: &str, name_commit: Option<B3Digest>, raw: &[u8]) -> Result<Self, ChainError> {
+        if name_commit.is_none() && !tag_body_mentions_bolt_anchor(raw) {
+            return Ok(Self { tree: None, commit: None, name_commit: None, body_commit: None });
+        }
         let tag = parse_anchor_tag_object(raw).map_err(ChainError::malformed)?;
-        let anchored = tag.tree_digest.is_some() || tag.commit_digest.is_some();
-        Self::combine(bare, name_commit, anchored.then_some(tag))
+        Self::combine(bare, name_commit, Some(tag))
             .map_err(|err| if err.is_collision() { ChainError::mismatch(err.message) } else { ChainError::malformed(err.message) })
     }
 
@@ -451,7 +473,14 @@ fn verify_anchor_tag_oid(
             match (anchors.commit, anchors.tree) {
                 (Some(exp_commit), _) => {
                     let dig = report.digest.ok_or_else(|| BoltError::policy("missing computed canonical BLAKE3 commit digest"))?;
-                    debug_assert_eq!(dig, exp_commit);
+                    if dig != exp_commit {
+                        return Err(BoltError::collision(format!(
+                            "COLLISION / DIGEST MISMATCH on tag {:?} Bolt-Commit: expected {}, got {}",
+                            sanitize_for_tty(bare),
+                            to_hex(&exp_commit),
+                            to_hex(&dig)
+                        )));
+                    }
                     (Some(dig), dig)
                 }
                 (None, Some(td)) => (None, td),
@@ -622,6 +651,29 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
     }
 }
 
+/// Peel `oid` under `refname`, extracting any `+blake3-` refname pin and outer `Bolt-Tree:` /
+/// `Bolt-Commit:` tag anchors so hooks, `fsck`, and `scan` enforce the exact same anchor rules.
+pub(crate) fn peel_ref_with_anchors(
+    repo: &mut GitRepo,
+    refname: &str,
+    oid: &GitOid,
+    allow_refname_pin: bool,
+) -> Result<(ObjKind, GitOid, Option<B3Digest>, Option<B3Digest>), BoltError> {
+    let safe_ref = sanitize_for_tty(refname);
+    let mut b3_pin: Option<B3Digest> = if allow_refname_pin { extract_blake3_pin_from_refname(refname)? } else { None };
+    let mut tree_pin: Option<B3Digest> = None;
+    let (kind, target_oid) = crate::chain::peel_target_oid(repo, oid, |raw| {
+        if let Some(bare) = refname.strip_prefix("refs/tags/") {
+            let anchors = TagAnchors::for_update(bare, b3_pin, raw)?;
+            tree_pin = anchors.tree;
+            b3_pin = anchors.commit;
+        }
+        Ok(())
+    })
+    .map_err(|e| BoltError::from(e).prefix(format_args!("ref {safe_ref}")))?;
+    Ok((kind, target_oid, tree_pin, b3_pin))
+}
+
 /// Check whether `refs/tags/<bare>` carries any BLAKE3 anchor (`+blake3-`, `Bolt-Tree:`, or `Bolt-Commit:`).
 pub fn tag_has_bolt_anchor(repo: &mut GitRepo, bare: &str) -> Result<bool, String> {
     let full_ref = format!("refs/tags/{bare}");
@@ -632,7 +684,7 @@ pub fn tag_has_bolt_anchor(repo: &mut GitRepo, bare: &str) -> Result<bool, Strin
         return Ok(false);
     };
     let (kind, raw) = repo.read_object_oid(&oid)?;
-    if kind != ObjKind::Tag {
+    if kind != ObjKind::Tag || !tag_body_mentions_bolt_anchor(&raw) {
         return Ok(false);
     }
     let parsed = parse_anchor_tag_object(&raw)?;
@@ -663,10 +715,7 @@ pub fn verify_all_anchor_tags_filtered(
             TagFilter::Anchored => {
                 let has_name_pin = extract_blake3_pin_from_refname(&refname)?.is_some();
                 let (kind, raw) = repo.read_object_oid(&tag_oid).map_err(|e| BoltError::policy(e.message))?;
-                let has_body_anchor = kind == ObjKind::Tag && {
-                    let p = parse_anchor_tag_object(&raw)?;
-                    p.tree_digest.is_some() || p.commit_digest.is_some()
-                };
+                let has_body_anchor = kind == ObjKind::Tag && tag_body_mentions_bolt_anchor(&raw);
                 if !has_name_pin && !has_body_anchor {
                     continue;
                 }

@@ -87,7 +87,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         }
         "disable" => "usage: git bolt disable [--global | --local]\n\nRemove `hook.bolt-*` and `bolt.notebook` config entries (default: --global).\n",
         "verify" => {
-            "usage:\n  git bolt verify [--personal] [--full-history] [--notebook <path>] [--read-only] [--no-shallow] [--skip-pins] [--verify-sig]\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only] [--strict] [--no-shallow]\n  git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--strict|--strict-v3] [--no-shallow] [--verify-submodules] [--all-refs] [--json]\n"
+            "usage:\n  git bolt verify [--personal] [--full-history] [--notebook <path>] [--read-only] [--no-shallow] [--skip-pins] [--verify-sig]\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only|--strict] [--no-shallow]\n  git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--strict|--strict-v3] [--no-shallow] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
         }
         "tag" => {
             "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --format [--strict]\n  git bolt tag --verify <tag> [--verify-sig] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree:` and `Bolt-Commit:`. Pass `--digest-name` to append `+blake3-<64-hex>` to the tag name.\n"
@@ -108,7 +108,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "doctor" => "usage: git bolt doctor [--json]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n",
         "check" => "usage: git bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n",
         "verify history" => {
-            "usage: git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--all-refs] [--json]\n"
+            "usage:\n  git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
         }
         "fsck" => "usage: git bolt fsck [--no-shallow]\n",
         "policy" => "usage: git bolt policy --missing ignore|warn|error [--global | --local]\n",
@@ -675,7 +675,10 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     }
     if all_refs {
         if rev.is_some() || expected.is_some() || expected_v3.is_some() || strict || verify_submodules || json {
-            return Err(CliErr { code: 1, msg: "--all-refs cannot be combined with <rev>, --expect, --strict, --verify-submodules, or --json".into() });
+            return Err(CliErr {
+                code: 1,
+                msg: "--all-refs cannot be combined with <rev>, --expect, --strict, --strict-v3, --verify-submodules, or --json".into(),
+            });
         }
         let mut repo = GitRepo::open(None)?;
         println!("{}", fsck_repo_with_options_typed(&mut repo, !no_shallow)?);
@@ -816,38 +819,94 @@ fn is_local_work_ref(name: &str) -> bool {
     name.starts_with("refs/heads/") || name == "refs/stash" || name.starts_with("refs/bisect/")
 }
 
-fn checked_fetch_head_path(repo: &GitRepo) -> Result<(PathBuf, bool), String> {
-    let fh = repo.git_dir.join("FETCH_HEAD");
-    match fs::symlink_metadata(&fh) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((fh, false)),
-        Err(e) => Err(format!("stat FETCH_HEAD: {e}")),
-        Ok(meta) if meta.file_type().is_symlink() => Err(format!("refusing symlinked FETCH_HEAD {}", fh.display())),
-        Ok(_) => Ok((fh, true)),
+fn checked_git_file(path: &Path, label: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("stat {label}: {e}")),
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!("refusing symlinked {label} {}", path.display())),
+        Ok(_) => Ok(true),
     }
+}
+
+fn read_optional_git_file(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
+    if checked_git_file(path, label)? { fs::read(path).map(Some).map_err(|e| format!("read {label}: {e}")) } else { Ok(None) }
+}
+
+fn restore_optional_git_file(path: &Path, label: &str, saved: Option<&[u8]>) -> Result<(), String> {
+    let exists = checked_git_file(path, label)?;
+    match saved {
+        Some(bytes) => {
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or(label);
+            let tmp = parent.join(format!(".{stem}.bolt.restore.{}", std::process::id()));
+            let _ = fs::remove_file(&tmp);
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| format!("create temp {label}: {e}"))?;
+            use std::io::Write;
+            if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("write temp {label}: {e}"));
+            }
+            drop(f);
+            fs::rename(&tmp, path).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("restore {label}: {e}")
+            })
+        }
+        None if exists => fs::remove_file(path).map_err(|e| format!("remove {label}: {e}")),
+        None => Ok(()),
+    }
+}
+
+fn parse_fetch_head_oids(bytes: &[u8], fmt: git_bolt::git::ObjectFormat) -> BTreeSet<GitOid> {
+    let want_len = fmt.hex_len();
+    bytes
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let tok = line.split(|&b| b == b'\t' || b == b' ' || b == b'\r').next()?;
+            (tok.len() == want_len).then(|| std::str::from_utf8(tok).ok().and_then(|s| GitOid::from_hex(s, fmt).ok()))?
+        })
+        .collect()
 }
 
 struct FetchSnapshot {
     refs: BTreeMap<String, GitOid>,
     fetch_head: Option<Vec<u8>>,
+    shallow: Option<Vec<u8>>,
 }
 
 impl FetchSnapshot {
     fn capture(repo: &GitRepo) -> Result<Self, String> {
         let refs = repo.for_each_direct_ref_oid(None)?.into_iter().collect();
-        let (fh, exists) = checked_fetch_head_path(repo)?;
-        let fetch_head = if exists { Some(fs::read(&fh).map_err(|e| format!("read FETCH_HEAD: {e}"))?) } else { None };
-        Ok(Self { refs, fetch_head })
+        let fetch_head = read_optional_git_file(&repo.git_dir.join("FETCH_HEAD"), "FETCH_HEAD")?;
+        let shallow = read_optional_git_file(&repo.common_dir.join("shallow"), "shallow")?;
+        Ok(Self { refs, fetch_head, shallow })
     }
 
     fn restore(&self, repo: &GitRepo) -> Result<(), String> {
         let after: BTreeMap<String, GitOid> = repo.for_each_direct_ref_oid(None)?.into_iter().collect();
+        let post_fetch_oids: BTreeSet<GitOid> = read_optional_git_file(&repo.git_dir.join("FETCH_HEAD"), "FETCH_HEAD")
+            .ok()
+            .flatten()
+            .map(|raw| parse_fetch_head_oids(&raw, repo.object_format))
+            .unwrap_or_default();
         let mut script: Vec<u8> = Vec::new();
+        let mut unrestored_work_refs: Vec<String> = Vec::new();
         for name in self.refs.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-            if is_local_work_ref(name) {
+            let old = self.refs.get(name);
+            let cur = after.get(name);
+            if old == cur {
                 continue;
             }
-            match (self.refs.get(name), after.get(name)) {
-                (Some(old_oid), Some(cur_oid)) if old_oid != cur_oid => {
+            // In bare/mirror clones restore all refs. In non-bare worktrees restore local work
+            // refs whose post-fetch target came from this fetch (`FETCH_HEAD`); if a local work
+            // ref changed for another reason, never claim all refs were restored.
+            if is_local_work_ref(name) && !repo.is_bare && !cur.is_some_and(|oid| post_fetch_oids.contains(oid)) {
+                unrestored_work_refs.push(name.clone());
+                continue;
+            }
+            match (old, cur) {
+                (Some(old_oid), Some(cur_oid)) => {
                     script.extend_from_slice(format!("update {name}\0{}\0{}\0", old_oid.to_hex(), cur_oid.to_hex()).as_bytes());
                 }
                 (Some(old_oid), None) => {
@@ -856,7 +915,7 @@ impl FetchSnapshot {
                 (None, Some(cur_oid)) => {
                     script.extend_from_slice(format!("delete {name}\0{}\0", cur_oid.to_hex()).as_bytes());
                 }
-                _ => {}
+                (None, None) => {}
             }
         }
         let refs_res = if script.is_empty() {
@@ -883,15 +942,13 @@ impl FetchSnapshot {
                 Ok(())
             })()
         };
-        let fh_res = (|| -> Result<(), String> {
-            let (fh, exists) = checked_fetch_head_path(repo)?;
-            match &self.fetch_head {
-                Some(bytes) => fs::write(&fh, bytes).map_err(|e| format!("restore FETCH_HEAD: {e}")),
-                None if exists => fs::remove_file(&fh).map_err(|e| format!("remove FETCH_HEAD: {e}")),
-                None => Ok(()),
-            }
-        })();
-        refs_res.and(fh_res)
+        let fh_res = restore_optional_git_file(&repo.git_dir.join("FETCH_HEAD"), "FETCH_HEAD", self.fetch_head.as_deref());
+        let sh_res = restore_optional_git_file(&repo.common_dir.join("shallow"), "shallow", self.shallow.as_deref());
+        refs_res.and(fh_res).and(sh_res)?;
+        if !unrestored_work_refs.is_empty() {
+            return Err(format!("local work ref(s) changed and were not overwritten: {}", unrestored_work_refs.join(", ")));
+        }
+        Ok(())
     }
 }
 
@@ -948,8 +1005,8 @@ fn cmd_fetch(args: &[String]) -> CliResult {
     match verify_tags_then_scan(&mut repo, &path, verify_sig, true, read_only) {
         Err(mut err) => {
             let rollback_note = match snapshot.restore(&repo) {
-                Ok(()) => "Pre-fetch refs were restored; run `git gc --prune=now --no-cruft` to purge dangling fetched objects.".to_owned(),
-                Err(rb) => format!("WARNING: failed to restore pre-fetch refs ({rb}); inspect refs before running `git gc`."),
+                Ok(()) => "Pre-fetch refs were restored; fetched objects remain unreachable until normal Git maintenance reclaims them.".to_owned(),
+                Err(rb) => format!("WARNING: failed to restore pre-fetch refs ({rb}); inspect refs before running Git maintenance."),
             };
             err.message = format!("{}\n{rollback_note}", err.message);
             Err(err.into())
@@ -1061,7 +1118,8 @@ fn cmd_tag(args: &[String]) -> CliResult {
         TagMode::VerifyOne(t) => {
             let v = verify_anchor_tag_with_options_typed(&mut repo, &t, verify_sig, false, strict, false)?;
             let sig_note = if v.signature_verified { ", sig verified" } else { "" };
-            println!("OK {} ({}{sig_note})", v.tag, to_hex(&v.digest));
+            let scope = v.displayed_scope();
+            println!("OK {} ({scope}:blake3:{}{sig_note})", v.tag, to_hex(&v.digest));
         }
         TagMode::VerifyAll => {
             let filter = if only_digest_bound { TagFilter::DigestBoundOnly } else { TagFilter::All };

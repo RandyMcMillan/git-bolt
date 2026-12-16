@@ -15,6 +15,7 @@ pub(crate) use temp::TempDirGuard;
 pub use crate::canonical::{MAX_TREE_DEPTH, sanitize_for_tty, split_header_body};
 use crate::canonical::{canonicalize_mode, validate_tree_entry_name};
 use crate::hex::{decode_lower_hex, to_hex};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -235,13 +236,18 @@ pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Re
     let is_avoided = |p: &Path| avoid_canon.as_deref().is_some_and(|a| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == a);
     if let Some(explicit_raw) = env::var_os(env_override).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(explicit_raw);
-        if !is_executable_file(&p) {
-            return Err(format!("{env_override}={} is not an executable file", p.display()));
+        let resolved = if p.is_absolute() {
+            p
+        } else {
+            fs::canonicalize(&p).map_err(|_| format!("{env_override}={} must be an absolute path to an executable file", p.display()))?
+        };
+        if !is_executable_file(&resolved) {
+            return Err(format!("{env_override}={} is not an executable file", resolved.display()));
         }
-        if is_avoided(&p) {
-            return Err(format!("{env_override}={} points to the wrapper executable itself", p.display()));
+        if is_avoided(&resolved) {
+            return Err(format!("{env_override}={} points to the wrapper executable itself", resolved.display()));
         }
-        return Ok(p);
+        return Ok(resolved);
     }
     let git_name = format!("git{}", env::consts::EXE_SUFFIX);
     // When invoked as `git bolt ...`, Git prepends `GIT_EXEC_PATH` (`.../libexec/git-core`)
@@ -263,11 +269,15 @@ pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Re
             }
         }
     }
+    #[cfg(unix)]
     let fallbacks = ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"].into_iter().map(PathBuf::from);
+    #[cfg(not(unix))]
+    let fallbacks = std::iter::empty::<PathBuf>();
     normal_path
         .into_iter()
         .chain(git_core_path)
         .chain(fallbacks)
+        .filter(|p| p.is_absolute())
         .find(|p| is_executable_file(p) && !is_avoided(p))
         .ok_or_else(|| format!("could not locate `git` executable on PATH (set {env_override} to override)"))
 }
@@ -290,6 +300,19 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 fn chomp_eol(b: &[u8]) -> &[u8] {
     let b = b.strip_suffix(b"\n").unwrap_or(b);
     b.strip_suffix(b"\r").unwrap_or(b)
+}
+
+/// Strip only Git's line terminator from raw pathname output (preserving literal trailing `\r`
+/// bytes on Unix filenames).
+fn chomp_git_path_eol(b: &[u8]) -> &[u8] {
+    #[cfg(unix)]
+    {
+        b.strip_suffix(b"\n").unwrap_or(b)
+    }
+    #[cfg(not(unix))]
+    {
+        chomp_eol(b)
+    }
 }
 
 fn git_failure(what: impl std::fmt::Display, out: &Output) -> String {
@@ -346,6 +369,7 @@ pub struct GitRepo {
     pub shallow: HashSet<Oid>,
     shallow_sha256: HashSet<[u8; 32]>,
     batch: Option<BatchProc>,
+    partial_clone: Cell<Option<bool>>,
 }
 
 /// Build a hardened `git` command with inherited repo/object-store env vars scrubbed
@@ -401,6 +425,9 @@ impl GitRepo {
             return Err(git_failure("not a git repository", &out));
         }
         let stdout = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        #[cfg(unix)]
+        let raw_lines: Vec<&[u8]> = stdout.split(|&b| b == b'\n').collect();
+        #[cfg(not(unix))]
         let raw_lines: Vec<&[u8]> = stdout.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
         if raw_lines.len() != 4 {
             return Err(format!("unexpected git rev-parse output ({} lines)", raw_lines.len()));
@@ -459,14 +486,14 @@ impl GitRepo {
             wt_cmd.args(["rev-parse", "--show-toplevel"]);
             match wt_cmd.output() {
                 Ok(o) if o.status.success() => {
-                    let raw = chomp_eol(&o.stdout);
+                    let raw = chomp_git_path_eol(&o.stdout);
                     if raw.is_empty() { fallback_wt() } else { Some(path_from_bytes(raw)?) }
                 }
                 _ => fallback_wt(),
             }
         };
 
-        Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, shallow_sha256, batch: None })
+        Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, shallow_sha256, batch: None, partial_clone: Cell::new(None) })
     }
 
     /// Start the transaction's object reader against the current pack set,
@@ -618,7 +645,7 @@ impl GitRepo {
     }
 
     pub fn resolve_full_refname(&self, rev: &str) -> Result<Option<String>, String> {
-        if rev.is_empty() || rev.starts_with('-') {
+        if rev.is_empty() {
             return Ok(None);
         }
         let out = self.run_output(["rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", rev])?;
@@ -685,11 +712,15 @@ impl GitRepo {
     }
 
     fn is_partial_clone(&self) -> bool {
-        if self.config_get_checked("extensions.partialclone").ok().flatten().is_some() {
-            return true;
+        if let Some(cached) = self.partial_clone.get() {
+            return cached;
         }
-        self.run_output(["config", "--type=bool", "--get-regexp", "^remote\\..*\\.promisor$"])
-            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| l.rsplit_once(' ').is_some_and(|(_, v)| v == "true")))
+        let res = self.config_get_checked("extensions.partialclone").ok().flatten().is_some()
+            || self
+                .run_output(["config", "--type=bool", "--get-regexp", "^remote\\..*\\.promisor$"])
+                .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| l.rsplit_once(' ').is_some_and(|(_, v)| v == "true")));
+        self.partial_clone.set(Some(res));
+        res
     }
 
     fn annotate_missing(&self, mut e: StoreError) -> StoreError {
@@ -706,6 +737,14 @@ impl GitRepo {
     /// Callers re-park `self.batch = Some(proc)` ONLY after the entire reply is consumed;
     /// any early return drops `proc` -> kill + reap so streams can never desynchronize.
     fn begin_batch(&mut self, verb: &str, oid: &GitOid) -> Result<(BatchProc, ObjKind, u64), StoreError> {
+        if oid.format() != self.object_format {
+            return Err(StoreError::failed(format!(
+                "cannot query {} oid {} in {} repository",
+                oid.format().as_str(),
+                oid.to_hex(),
+                self.object_format.as_str(),
+            )));
+        }
         let mut proc = match self.batch.take() {
             Some(p) => p,
             None => BatchProc::spawn(&self.real_git, &self.git_dir)?,

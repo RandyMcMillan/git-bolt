@@ -60,17 +60,37 @@ impl SigFormat {
     }
 
     fn program(self, repo: &GitRepo) -> Result<String, String> {
-        let (keys, default): (&[&str], &str) = match self {
-            Self::Ssh => (&["gpg.ssh.program"], "ssh-keygen"),
-            Self::OpenPgp => (&["gpg.openpgp.program", "gpg.program"], "gpg"),
-            Self::X509 => (&["gpg.x509.program", "gpgsm.program"], "gpgsm"),
-        };
-        for k in keys {
-            if let Some(p) = cfg_path(repo, k)? {
-                return Ok(p);
+        match self {
+            Self::Ssh => Ok(cfg_path(repo, "gpg.ssh.program")?.unwrap_or_else(|| "ssh-keygen".to_owned())),
+            Self::X509 => Ok(cfg_path(repo, "gpg.x509.program")?.unwrap_or_else(|| "gpgsm".to_owned())),
+            Self::OpenPgp => {
+                // Respect Git's config traversal order across `gpg.program` and `gpg.openpgp.program`
+                // (last assignment in config order wins, rather than hardcoding one spelling over the other).
+                let out = repo.run_output(["config", "--null", "--get-regexp", r"^gpg\.(openpgp\.)?program$"])?;
+                match out.status.code() {
+                    Some(1) => Ok("gpg".to_owned()),
+                    Some(0) => {
+                        let raw = out.stdout.strip_suffix(b"\0").ok_or("unterminated git config output for gpg program")?;
+                        let mut last: Option<(String, String)> = None;
+                        for entry in raw.split(|&b| b == b'\0') {
+                            let Some(nl) = entry.iter().position(|&b| b == b'\n') else {
+                                continue;
+                            };
+                            let key = std::str::from_utf8(&entry[..nl]).map_err(|_| "non-UTF-8 gpg program config key")?;
+                            let val = std::str::from_utf8(&entry[nl + 1..]).map_err(|_| format!("non-UTF-8 {key} path"))?;
+                            if !val.is_empty() {
+                                last = Some((key.to_owned(), val.to_owned()));
+                            }
+                        }
+                        match last {
+                            Some((key, val)) => expand_cfg_path(repo, &key, val),
+                            None => Ok("gpg".to_owned()),
+                        }
+                    }
+                    _ => Err(format!("git config --get-regexp gpg program failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+                }
             }
         }
-        Ok(default.to_owned())
     }
 }
 
@@ -144,7 +164,11 @@ pub(crate) fn attach_gpgsig_header(unsigned_carrying: &[u8], armor: &str, fmt: O
         return Err("empty signature armor".into());
     }
     let (hdr, body_opt) = split_header_body(unsigned_carrying);
-    let hdr = if body_opt.is_none() { hdr.strip_suffix(b"\n").unwrap_or(hdr) } else { hdr };
+    let hdr = if body_opt.is_none() {
+        hdr.strip_suffix(b"\n").ok_or_else(|| "cannot attach signature to bodyless commit without trailing newline".to_string())?
+    } else {
+        hdr
+    };
     let mut out = Vec::with_capacity(unsigned_carrying.len() + norm.len() + 32);
     out.extend_from_slice(hdr);
     out.push(b'\n');
@@ -236,8 +260,9 @@ fn expand_cfg_path(repo: &GitRepo, key: &str, raw: String) -> Result<String, Str
     if !raw.starts_with('~') {
         return Ok(raw);
     }
-    let out = ok_or_stderr(repo.run_output(["config", "--type=path", "--get", "--", key])?, &format!("git config --type=path --get {key}"))?;
-    let expanded = String::from_utf8(out.stdout).map_err(|_| format!("non-UTF-8 {key} path"))?.trim_end_matches(['\r', '\n']).to_owned();
+    let out = ok_or_stderr(repo.run_output(["config", "--null", "--type=path", "--get", "--", key])?, &format!("git config --type=path --get {key}"))?;
+    let bytes = out.stdout.strip_suffix(b"\0").ok_or_else(|| format!("unterminated {key} path"))?;
+    let expanded = String::from_utf8(bytes.to_vec()).map_err(|_| format!("non-UTF-8 {key} path"))?;
     if expanded.is_empty() {
         return Err(format!("empty {key} path"));
     }
@@ -245,13 +270,14 @@ fn expand_cfg_path(repo: &GitRepo, key: &str, raw: String) -> Result<String, Str
 }
 
 fn cfg_path(repo: &GitRepo, key: &str) -> Result<Option<String>, String> {
-    cfg_nonempty(repo, key)?.map(|raw| expand_cfg_path(repo, key, raw)).transpose()
+    repo.config_get_checked(key)?.filter(|s| !s.is_empty()).map(|raw| expand_cfg_path(repo, key, raw)).transpose()
 }
 
 fn scrubbed_signer_cmd(program: &str) -> Command {
     let mut cmd = Command::new(program);
     for (k, _) in env::vars_os() {
-        if k.to_string_lossy().starts_with("GIT_") {
+        let s = k.to_string_lossy();
+        if s.len() >= 4 && s.as_bytes()[..4].eq_ignore_ascii_case(b"GIT_") {
             cmd.env_remove(k);
         }
     }
@@ -487,8 +513,11 @@ fn dearmor(armor: &str, fmt: SigFormat) -> Result<Vec<u8>, String> {
     let is_pgp = fmt == SigFormat::OpenPgp;
     let mut body = &rest[..end];
     if is_pgp {
-        let blank = body.iter().position(|l| l.is_empty()).ok_or_else(malformed)?;
+        let blank = body.iter().position(|l| l.trim().is_empty()).ok_or_else(malformed)?;
         body = &body[blank + 1..];
+    }
+    if body.iter().any(|l| l.trim().is_empty()) {
+        return Err(malformed());
     }
     let b64: Vec<u8> = body.iter().map(|l| l.trim()).filter(|l| !(is_pgp && l.starts_with('='))).flat_map(str::bytes).collect();
     if b64.is_empty() {

@@ -1047,7 +1047,7 @@ fn hook_scan_and_peel_agree_on_the_sixty_four_tag_boundary() {
                 let id = oid.to_hex();
                 let peeled = peel_to_commit_oid(&mut repo, &oid);
                 if depth > 64 {
-                    assert_eq!(peeled.unwrap_err().kind, ChainErrorKind::Mismatch);
+                    assert_eq!(peeled.unwrap_err().kind, ChainErrorKind::Malformed);
                 } else if target == "HEAD" {
                     assert_eq!(peeled.unwrap().to_hex(), tip);
                 } else {

@@ -180,6 +180,18 @@ fn is_safe_remote_refname(refname: &str) -> bool {
         && !refname.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b'?' | b'[' | b'\\'))
 }
 
+/// Redact any embedded `userinfo@` credentials from a remote URL before printing in logs/errors.
+fn redact_url_for_tty(url: &str) -> String {
+    let redacted = if let Some(scheme_end) = url.find("://") {
+        let rest = &url[scheme_end + 3..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if let Some(at_pos) = rest[..auth_end].rfind('@') { format!("{}***@{}", &url[..scheme_end + 3], &rest[at_pos + 1..]) } else { url.to_owned() }
+    } else {
+        url.to_owned()
+    };
+    sanitize_for_tty(&redacted)
+}
+
 /// Query `git ls-remote [--tags]` to find safe remote ref(s) pointing to `oid_hex`.
 fn ls_remote_matching_refs(real_git: &Path, dir: &Path, remote_url: &str, oid_hex: &str, tags_only: bool) -> Result<Vec<String>, String> {
     let mut args = vec!["ls-remote"];
@@ -187,7 +199,7 @@ fn ls_remote_matching_refs(real_git: &Path, dir: &Path, remote_url: &str, oid_he
         args.push("--tags");
     }
     args.extend(["--", remote_url]);
-    let ctx = format!("git ls-remote {}", sanitize_for_tty(remote_url));
+    let ctx = format!("git ls-remote {}", redact_url_for_tty(remote_url));
     let out = run_temp_git(real_git, dir, &args, &ctx)?;
     ensure_git_ok(&out, &ctx)?;
     let mut refs = BTreeSet::new();
@@ -217,7 +229,7 @@ fn run_temp_fetch(real_git: &Path, dir: &Path, remote_url: &str, shallow: bool, 
     }
     args.extend(["--", remote_url]);
     args.extend(refspecs.iter().map(String::as_str));
-    run_temp_git(real_git, dir, &args, &format!("git fetch {}", sanitize_for_tty(remote_url)))
+    run_temp_git(real_git, dir, &args, &format!("git fetch {}", redact_url_for_tty(remote_url)))
 }
 
 fn map_chain_err(safe_url: &str, oid_hex: &str, e: ChainError) -> PinError {
@@ -230,7 +242,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
     let tmp = TempDirGuard::create("pins-fetch").map_err(PinError::policy)?;
     init_bare_temp(&real_git, tmp.path(), oid.format()).map_err(PinError::policy)?;
     let oid_hex = oid.to_hex();
-    let safe_url = sanitize_for_tty(remote_url);
+    let safe_url = redact_url_for_tty(remote_url);
     let shallow = scope == PinScope::Tree;
 
     if need_signed_tag {
@@ -560,8 +572,9 @@ pub fn verify_pins(
 /// Compute and atomically update `.bolt/pins.lock` for all non-signed-tag SHA-pinned
 /// workflow `uses:` lines (never touching `.github/workflows/*.yml`).
 ///
-/// - Preserves standalone lockfile entries for repos not present in workflows, adds newly
-///   referenced workflow SHAs, and prunes stale SHAs of workflow repos.
+/// - Preserves standalone lockfile entries for repositories not referenced by any scanned
+///   workflow (and signed-only repos), adds newly referenced workflow SHAs, and prunes stale
+///   SHAs of lock-governed workflow repos (Dependabot upgrades).
 /// - Acquires an exclusive lock when writing, refuses symlinked `.bolt/` parent dirs, and
 ///   verifies existing entries at their recorded scope **even when scope changes** — refusing
 ///   to overwrite a differing digest (exit code `2`) or silently downgrade `commit` to `tree`.
@@ -616,16 +629,18 @@ pub fn lock_pins(
                 }
                 continue;
             };
-            workflow_repos.insert(pin.repo.clone());
             if policy.is_signed_only() {
+                // Keep any pre-existing lockfile rows for signed-only repos intact rather than
+                // dropping them without verification.
                 continue;
             }
+            workflow_repos.insert(pin.repo.clone());
+            let key = (pin.repo.clone(), oid);
             let scope = policy.scope;
             let url = resolve_remote_url(&pin.repo, opts).map_err(PinError::policy)?;
             let fetched_digest = computed.get_or_fetch(&url, oid, scope, false)?.digest;
             checked += 1;
 
-            let key = (pin.repo.clone(), oid);
             let entry = LockEntry { scope, digest: fetched_digest };
             if let Some(&prev) = existing.get(&key) {
                 // Always verify against the previously recorded scope even when upgrading scope!
@@ -657,7 +672,7 @@ pub fn lock_pins(
     }
     unpinned_errors.finish()?;
 
-    // Preserve standalone lockfile entries for repositories not referenced by any workflow file.
+    // Preserve standalone lockfile entries for repositories not rewritten by scanned workflows.
     for (k, &v) in &existing {
         if !workflow_repos.contains(&k.0) {
             desired.entry(k.clone()).or_insert(v);

@@ -27,17 +27,33 @@ pub fn insert_link_record(raw: &[u8], record: &LinkRecord) -> Result<Vec<u8>, Ch
     let (headers, body) = split_header_body(raw);
     let mut chunks = Vec::new();
     let mut insert_at = None;
+    let mut has_foreign_bolt_sub = false;
+    let mut has_foreign_bolt_tree = false;
     for block in HeaderBlocks::new(headers) {
         if block.first.is_some_and(owned_header) {
             continue;
+        }
+        if let Some((kind, BoltHeaderAlgo::Other(_))) = block.first.and_then(split_bolt_header) {
+            match kind {
+                super::parse::BoltHeaderKind::Tree => has_foreign_bolt_tree = true,
+                super::parse::BoltHeaderKind::Parent | super::parse::BoltHeaderKind::Gitlink => has_foreign_bolt_sub = true,
+            }
         }
         chunks.push(block.raw);
         if block.first.is_some_and(|l| l.starts_with(b"committer ")) {
             insert_at.get_or_insert(chunks.len());
         }
     }
+    if has_foreign_bolt_sub && !has_foreign_bolt_tree {
+        return Err(ChainError::incomplete(
+            "cannot replace legacy blake3 headers while non-blake3 bolt-parent/bolt-gitlink companion lacks a bolt-tree header",
+        ));
+    }
     // Keep a single trailing LF on a body-less input out of the header payload.
     let at = insert_at.unwrap_or_else(|| chunks.len() - usize::from(body.is_none() && chunks.last().is_some_and(|l| l.is_empty())));
+    if body.is_none() && at == chunks.len() {
+        return Err(ChainError::incomplete("cannot emit LF-terminated bolt-links record on bodyless commit without trailing newline"));
+    }
     let existing = chunks.iter().map(|l| l.len() + 1).sum::<usize>() + body.map_or(0, |b| b.len() + 2);
     if existing.saturating_add(record.encoded_len()) > MAX_METADATA_OBJECT_BYTES {
         return Err(ChainError::malformed("stamped commit exceeds metadata limit"));
@@ -135,20 +151,21 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     if !cache.used_frontier() && !cache.coverage_trial {
         cache.pending = Evidence::default();
     }
-    let input = verify_tip(repo, &ctx, oid, None, true, cache, true)?;
-    // A newly resolved submodule may itself be a commit behind a checkpoint.
-    if cache.needs_replay() || (cache.used_frontier() && input.submodules.legacy_gitlinks() > 0) {
+    let mut input = verify_tip(repo, &ctx, oid, None, true, cache, true)?;
+    let has_legacy_asserted = parsed.class.legacy_gitlinks().is_some_and(|m| !m.is_empty());
+    // A newly resolved submodule (native OR legacy bolt-gitlink) may itself be a commit behind a checkpoint.
+    if cache.needs_replay() || (cache.used_frontier() && (input.submodules.legacy_gitlinks() > 0 || has_legacy_asserted)) {
         *cache = DigestCache::memory_only();
         repo.reset_batch();
         cache.preloaded = Some((*oid, parsed.raw.clone()));
-        verify_tip(repo, &ctx, oid, None, true, cache, true)?;
+        input = verify_tip(repo, &ctx, oid, None, true, cache, true)?;
     }
-    let prior = &cache.get_verified(oid).expect("verified input").links;
+    let prior = &cache.get_verified(oid).ok_or_else(|| ChainError::store_failure("verified input missing from session cache"))?.links;
     if prior.verified() {
         return Ok(StampOutcome::Unchanged);
     }
     if prior.is_ambiguous() {
-        return Err(ChainError::malformed("ambiguous gitlink context"));
+        return Err(ChainError::incomplete("ambiguous gitlink context"));
     }
     let stripped = if has_gpgsig_header(&parsed.raw) {
         if !resign_signed {
@@ -173,6 +190,9 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     let empty = GitlinkOidMap::new();
     let legacy = parsed.class.legacy_gitlinks().unwrap_or(&empty);
     let gitlinks = resolve_v3_gitlinks_cached(repo, &ctx, &parsed.tree, cache, legacy)?;
+    for (&id, &actual) in &gitlinks {
+        cache.pending.check_commit(id, actual)?;
+    }
     for r in records.iter().filter(|r| r.tree.0 == parsed.tree) {
         for (id, expected) in &r.gitlinks {
             let actual = gitlinks.get(id).ok_or_else(|| ChainError::incomplete(format!("cannot reverify submodule {}", id.to_hex())))?;

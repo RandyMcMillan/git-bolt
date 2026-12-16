@@ -223,7 +223,19 @@ impl Seal {
         }
         let mut budget = MAX_RECENT_BYTES;
         let mut loose = BTreeMap::new();
-        for (&oid, &fp) in &files.loose {
+        // Deterministic two-pass witness allocation: mandatory re-witnesses and unstable
+        // files consume budget before optional witnesses for stable files.
+        let mut ordered: Vec<(GitOid, FileFingerprint)> = files.loose.iter().map(|(&oid, &fp)| (oid, fp)).collect();
+        ordered.sort_unstable_by_key(|&(oid, fp)| {
+            let prev = old.and_then(|s| s.loose.get(&oid).map(|item| (s.cutoff, *item)));
+            let needs_mandatory = match prev {
+                Some((t, (p, _))) if fp == p && t.stable(fp) => false,
+                Some(_) => true,
+                None => !cutoff.stable(fp),
+            };
+            (!needs_mandatory, oid)
+        });
+        for (oid, fp) in ordered {
             let prev = old.and_then(|s| s.loose.get(&oid).map(|item| (s.cutoff, *item)));
             let digest = match prev {
                 Some((t, (p, d))) if fp == p && t.stable(fp) => d,
@@ -538,6 +550,7 @@ impl Frontier {
         let Some((seal, _)) = Seal::capture(&self.common, &files, self.seal.cutoff, Some(&self.seal)) else {
             return false;
         };
+        self.budget = budget;
         self.seal = seal;
         true
     }
@@ -552,6 +565,9 @@ impl Frontier {
             return None;
         }
         drop(self.sources);
+        if self.seal.loose.len() > self.budget.retain || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?) {
+            return None;
+        }
         let mut facts = facts.peekable();
         if facts.peek().is_none() {
             if !self.changed && self.prior == book {
@@ -584,7 +600,7 @@ impl Frontier {
         let checksum = hash_with_context_key(CONTEXT, &buf);
         buf.extend_from_slice(&checksum);
         if buf.len() as u64 > MAX_MANIFEST
-            || self.seal.loose.len() > MAX_LOOSE
+            || self.seal.loose.len() > self.budget.retain
             || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?)
         {
             return None;

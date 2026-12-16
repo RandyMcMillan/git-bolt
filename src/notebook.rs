@@ -9,11 +9,12 @@
 mod continuity;
 pub(crate) use continuity::HookMerge;
 
+use crate::anchor::peel_ref_with_anchors;
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
-use crate::chain::{VerifySession, peel_target_oid, verify_ref_commit_in_session};
+use crate::chain::{VerifySession, verify_ref_commit_in_session};
 use crate::error::BoltError;
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind};
-use crate::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
+use crate::hex::{decode_lower_hex, to_hex};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -102,9 +103,10 @@ pub(crate) fn check_notebook_writable(path: &Path) -> Result<(), String> {
     // Walk up to the nearest existing ancestor if the notebook directory hasn't been created yet.
     let mut cur = probe_dir;
     while fs::symlink_metadata(cur).is_err() {
-        match cur.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(p) => cur = p,
-            None => break,
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            Some(_) if cur != Path::new(".") => cur = Path::new("."),
+            _ => break,
         }
     }
     let meta = fs::metadata(cur).map_err(|e| with_notebook_hint(format!("inspect {}: {e}", cur.display())))?;
@@ -594,16 +596,24 @@ impl Notebook {
         let mut saw_collision = false;
 
         for (target_path, items) in targets {
-            let mut nb = Self::load(&target_path)?;
+            let mut nb = match Self::load(&target_path) {
+                Ok(n) => n,
+                Err(e) => {
+                    all_errors.push(e);
+                    continue;
+                }
+            };
             let before = nb.len();
             match nb.merge_iter(items) {
                 Ok((added, matched)) => {
                     total_added += added;
                     total_matched += matched;
                     total_persisted += if read_only { before } else { nb.len() };
-                    if !read_only && added > 0 {
-                        nb.validate_serializable()?;
-                        dirty.push((target_path, nb));
+                    if !read_only && added > 0 && all_errors.is_empty() {
+                        match nb.validate_serializable() {
+                            Ok(()) => dirty.push((target_path, nb)),
+                            Err(e) => all_errors.push(e),
+                        }
                     }
                 }
                 Err(err) => {
@@ -651,14 +661,24 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
 
     for (refname, oid) in &refs {
         let safe_ref = sanitize_for_tty(refname);
-        let pin = if refname == "FETCH_HEAD" { None } else { extract_blake3_pin_from_refname(refname)? };
-        let (target_kind, target_oid) = peel_target_oid(repo, oid, |_| Ok(())).map_err(|e| BoltError::from(e).prefix(format_args!("scan ref {safe_ref}")))?;
+        let (target_kind, target_oid, tree_pin, pin) = peel_ref_with_anchors(repo, refname, oid, refname != "FETCH_HEAD")?;
         match target_kind {
             ObjKind::Commit => {
+                if let Some(exp_tree) = tree_pin {
+                    let actual_tree =
+                        session.anchored_tree(repo, &ctx, &target_oid).map_err(|e| BoltError::from(e).prefix(format_args!("scan ref {safe_ref}")))?;
+                    if actual_tree != exp_tree {
+                        return Err(BoltError::collision(format!(
+                            "scan ref {safe_ref}: COLLISION / DIGEST MISMATCH on Bolt-Tree (expected {}, got {})",
+                            to_hex(&exp_tree),
+                            to_hex(&actual_tree)
+                        )));
+                    }
+                }
                 let _ = verify_ref_commit_in_session(repo, &ctx, &safe_ref, &target_oid, pin.as_ref(), true, &mut session)?;
             }
             ObjKind::Tree | ObjKind::Blob => {
-                if pin.is_some() {
+                if pin.is_some() || tree_pin.is_some() {
                     return Err(BoltError::policy(format!("ref {safe_ref}: pins a BLAKE3 commit digest but points to a {}", target_kind.as_str())));
                 }
                 session.standalone(repo, &ctx, target_kind, &target_oid).map_err(|e| e.prefix(format_args!("scan {} ref {safe_ref}", target_kind.as_str())))?;
@@ -701,8 +721,7 @@ pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: boo
 pub fn scan_repo_to_path_typed(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, BoltError> {
     let (report, observed) = collect_repo_digests(repo, allow_shallow)?;
     let (added, matched, merged_total) = Notebook::merge_and_save_locked_typed(notebook_path, &observed, read_only)?;
-    let total_entries =
-        if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path).unwrap_or(merged_total) };
+    let total_entries = if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path)? };
     Ok(ScanReport { added, matched, total_entries, ..report })
 }
 

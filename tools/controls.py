@@ -262,7 +262,7 @@ FRONTIER_CONTROLS = [
     ("v3_legacy_downgrade", "src/chain/hash.rs", "if legacy_pins.keys().any(|id| !out.contains_key(id)) {", "if false {", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_partial_parent", "src/chain/verify/walk.rs", "if i.links.parents[idx] == ParentCoverage::Unchecked {", "if true {", "copied_observations_follow_names_not_slots"),
     ("v3_detached_replay", "src/hooks.rs", "if memo.needs_replay() {\n            continue;\n        }", "let _ = memo.needs_replay();", "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict"),
-    ("v3_unpinned_ref_label", "src/hex.rs", "if payload.len() >= 8 && payload.starts_with(\"v3-\") {", "if false && payload.starts_with(\"v3-\") {", "emits_only_new_links_and_preserves_labels"),
+    ("v3_unpinned_ref_label", "src/hex.rs", "if let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "if false && let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "emits_only_new_links_and_preserves_labels"),
     (
         "storage_only_as_covered", "src/cache/frontier.rs",
         "scope == super::Scope::Storage || mark.is_some()", "true",
@@ -273,6 +273,12 @@ FRONTIER_CONTROLS = [
         "if report.status == CommitmentStatus::Stale && links.is_some_and(|l| l.status() == LinkStatus::Partial) {",
         "if report.status == CommitmentStatus::Stale && report.shallow_boundary_hit {",
         "shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes",
+    ),
+    (
+        "p7_yaml_unclosed_flow_quote", "src/pins/policy.rs",
+        'return Err("multi-line or unclosed quoted YAML scalar in flow collection is not supported");',
+        "break;",
+        "p7_yaml_flow_run_job_apostrophe_and_multiline_quote_bypasses",
     ),
 ]
 
@@ -306,6 +312,8 @@ def main():
             if witness:
                 if witness.startswith("cache::"):
                     command += ["--lib"]
+                elif name.startswith("p7_"):
+                    command += ["--test", "prereg_v3_audit_regressions"]
                 elif name.startswith("v3_") and witness != "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict":
                     command += ["--test", "links"]
                 else:

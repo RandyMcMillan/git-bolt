@@ -47,11 +47,18 @@ pub fn agree<T: Eq>(a: Option<T>, b: Option<T>, on_conflict: impl FnOnce(&T, &T)
 }
 
 fn looks_like_hex_pin(payload: &str) -> bool {
-    if payload.len() >= 8 && payload.starts_with("v3-") {
-        let rest = &payload[3..];
-        let seg = rest.split(['~', '^', '@', ':', '-']).next().unwrap_or("");
-        if seg.len() >= 8 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return true;
+    // Reject case/version variants of unstandardized versioned pins such as
+    // `+blake3-v3-<hex>`, `+blake3-V3-<hex>`, `+blake3-v3--<hex>`, and `+blake3-v4-<hex>`.
+    if let Some(after_v) = payload.strip_prefix(['v', 'V']) {
+        let digits = after_v.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && let Some(rest) = after_v[digits..].strip_prefix('-')
+        {
+            let rest = rest.trim_start_matches('-');
+            let seg = rest.split(['~', '^', '@', ':', '-']).next().unwrap_or("");
+            if seg.len() >= 8 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return true;
+            }
         }
     }
     let first_seg = payload.split(['~', '^', '@', ':', '-']).next().unwrap_or("");

@@ -106,7 +106,7 @@ pub fn normalize_repo_key(repo: &str) -> String {
 }
 
 pub fn validate_remote_spec(spec: &str, allow_custom_remotes: bool) -> Result<(), String> {
-    if spec.is_empty() || spec.starts_with('-') || spec.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+    if spec.is_empty() || spec.starts_with('-') || spec.chars().any(|c| c.is_control() || c.is_ascii_whitespace()) {
         return Err(format!("invalid remote repository specifier {:?}", sanitize_for_tty(spec)));
     }
     if spec.starts_with("https://") || spec.starts_with("http://") || spec.starts_with("file://") || spec.starts_with("ssh://") {
@@ -275,18 +275,43 @@ fn strip_yaml_dash(s: &str) -> &str {
 fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut i = 0usize;
+    let mut at_node_start = true;
     while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' => {
-                let (end, closed, _) = scan_yaml_quoted(bytes, i);
-                if !closed {
-                    break;
-                }
-                i = end + 1;
-            }
-            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return &line[..i],
-            _ => i += 1,
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
         }
+        if matches!(b, b'{' | b'[' | b',' | b'?') || is_yaml_colon_sep(bytes, i) {
+            at_node_start = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'}' | b']') {
+            at_node_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &line[..i];
+        }
+        if at_node_start && matches!(b, b'\'' | b'"') {
+            let (end, closed, _) = scan_yaml_quoted(bytes, i);
+            if !closed {
+                return line;
+            }
+            i = end + 1;
+            at_node_start = false;
+            continue;
+        }
+        if at_node_start && matches!(b, b'&' | b'!') {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b',' | b'{' | b'}' | b'[' | b']') {
+                i += 1;
+            }
+            continue;
+        }
+        at_node_start = false;
+        i += 1;
     }
     line
 }
@@ -354,51 +379,65 @@ fn line_opens_flow(after_dash: &str) -> bool {
     if stripped.starts_with('{') || stripped.starts_with('[') {
         return true;
     }
-    if let Some((k, v)) = stripped.split_once(':') {
-        if k.trim() != "run" {
-            let val = strip_yaml_doc_and_properties(v);
-            if val.starts_with('{') || val.starts_with('[') {
-                return true;
-            }
+    if let Some((_, v)) = stripped.split_once(':') {
+        let val = strip_yaml_doc_and_properties(v);
+        if val.starts_with('{') || val.starts_with('[') {
+            return true;
         }
     }
     false
 }
 
-/// True iff `code` (a comment-stripped workflow line in flow context) contains a mapping key
-/// (`uses:`, `"uses":`, `'uses':`, escaped quoted key, alias key `*k`, or multi-line flow key)
-/// outside string values, while NOT firing on ordinary string values such as
-/// `env: { MESSAGE: "This build uses the shared cache", URL: https://example.com }`.
-fn contains_flow_uses_key(code: &str) -> bool {
+/// Scan a comment-stripped workflow line in flow context using YAML 1.2 node-start quote rules.
+/// Returns `Ok((has_uses_key, bracket_delta))` or `Err(reason)` on unclosed/multi-line quoted
+/// scalars so continuation lines cannot hide `uses:` keys or desynchronize `flow_depth`.
+fn scan_flow_line(code: &str) -> Result<(bool, isize), &'static str> {
     let bytes = code.as_bytes();
     let mut i = 0usize;
     let mut expect_key = true;
+    let mut at_node_start = true;
+    let mut delta = 0isize;
+    let mut saw_uses = false;
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if matches!(b, b'{' | b'[' | b',' | b'?') {
+        if matches!(b, b'{' | b'[') {
+            delta += 1;
             expect_key = true;
+            at_node_start = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b',' | b'?') {
+            expect_key = true;
+            at_node_start = true;
             i += 1;
             continue;
         }
         if matches!(b, b'}' | b']') {
+            delta -= 1;
             expect_key = false;
+            at_node_start = false;
             i += 1;
             continue;
         }
         // Always consume `:` (including JSON-style `"key":"val"`) so `i` strictly advances.
         if b == b':' {
             expect_key = false;
+            at_node_start = true;
             i += 1;
             continue;
         }
-        let (tok, is_suspicious_escape, is_quoted) = if b == b'"' || b == b'\'' {
+        let (tok, is_suspicious_escape, is_quoted) = if at_node_start && (b == b'"' || b == b'\'') {
             let (end, closed, has_escape) = scan_yaml_quoted(bytes, i);
+            if !closed {
+                return Err("multi-line or unclosed quoted YAML scalar in flow collection is not supported");
+            }
             let inner = &code[i + 1..end];
-            i = if closed { end + 1 } else { bytes.len() };
+            i = end + 1;
             (inner, b == b'"' && has_escape, true)
         } else {
             let start = i;
@@ -410,89 +449,60 @@ fn contains_flow_uses_key(code: &str) -> bool {
             }
             (&code[start..i], false, false)
         };
-        if expect_key && !is_quoted && (tok.starts_with('&') || tok.starts_with('!')) {
-            // Node properties (`&anchor`, `!!str`) attach to the following key token.
+        if at_node_start && !is_quoted && (tok.starts_with('&') || tok.starts_with('!')) {
+            // Node properties (`&anchor`, `!!str`) attach to the following node token.
             continue;
         }
         let rest = code[i..].trim_start();
         let followed_by_colon = rest.starts_with(':');
         let could_colon_next_line = rest.is_empty();
         if expect_key && !is_quoted && tok.starts_with('*') && (followed_by_colon || could_colon_next_line) {
-            return true;
+            saw_uses = true;
         }
         if expect_key && (followed_by_colon || could_colon_next_line) && (tok == "uses" || is_suspicious_escape) {
-            return true;
+            saw_uses = true;
         }
         expect_key = false;
+        at_node_start = false;
     }
-    false
+    Ok((saw_uses, delta))
 }
 
-/// Update net flow-collection bracket depth (`{`/`[` vs `}`/`]`) outside quotes on a
-/// comment-stripped line, ignoring `run:` scalar lines.
-fn flow_depth_delta(code: &str) -> isize {
-    if let Some((k, _)) = strip_yaml_doc_and_properties(strip_yaml_dash(code)).split_once(':') {
-        if k.trim() == "run" {
-            return 0;
-        }
-    }
-    let bytes = code.as_bytes();
-    let mut delta = 0isize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' => {
-                let (end, closed, _) = scan_yaml_quoted(bytes, i);
-                if !closed {
-                    break;
-                }
-                i = end + 1;
-            }
-            b'{' | b'[' => {
-                delta += 1;
-                i += 1;
-            }
-            b'}' | b']' => {
-                delta -= 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    delta
-}
-
-fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Option<&'static str> {
+fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Result<Option<isize>, &'static str> {
     let stripped = strip_yaml_doc_and_properties(after_dash);
     if stripped.strip_prefix("\"uses\"").or_else(|| stripped.strip_prefix("'uses'")).is_some_and(|rest| rest.trim_start().starts_with(':')) {
-        return Some("quoted `uses` key is not supported; use plain `uses: owner/repo@<sha>`");
+        return Err("quoted `uses` key is not supported; use plain `uses: owner/repo@<sha>`");
     }
     if stripped.starts_with('"') {
         let (end, closed, has_esc) = scan_yaml_quoted(stripped.as_bytes(), 0);
         if has_esc && (!closed || stripped[end + 1..].trim_start().starts_with(':')) {
-            return Some("escaped or multi-line quoted YAML mapping key is not supported; use plain `uses: owner/repo@<sha>`");
+            return Err("escaped or multi-line quoted YAML mapping key is not supported; use plain `uses: owner/repo@<sha>`");
         }
     }
     if stripped.strip_prefix('?').is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
-        return Some("explicit YAML `?` mapping key is not supported; use plain `uses: owner/repo@<sha>`");
+        return Err("explicit YAML `?` mapping key is not supported; use plain `uses: owner/repo@<sha>`");
     }
     if stripped.starts_with('*') {
-        return Some("YAML alias mapping key (`*...`) is not supported; use plain `uses: owner/repo@<sha>`");
+        return Err("YAML alias mapping key (`*...`) is not supported; use plain `uses: owner/repo@<sha>`");
     }
     if stripped != after_dash && stripped.strip_prefix("uses").is_some_and(|r| r.trim_start().starts_with(':')) {
-        return Some("anchored, tagged, or document-prefixed `uses:` key is not supported; use plain `uses: owner/repo@<sha>`");
+        return Err("anchored, tagged, or document-prefixed `uses:` key is not supported; use plain `uses: owner/repo@<sha>`");
     }
     let is_flow_line = in_flow || line_opens_flow(after_dash);
-    if is_flow_line && contains_flow_uses_key(stripped) {
-        return Some("flow-collection `{ uses: ... }` is not supported; use standard block `uses: owner/repo@<sha>`");
+    if is_flow_line {
+        let (has_uses, delta) = scan_flow_line(stripped)?;
+        if has_uses {
+            return Err("flow-collection `{ uses: ... }` is not supported; use standard block `uses: owner/repo@<sha>`");
+        }
+        return Ok(Some(delta));
     }
-    None
+    Ok(None)
 }
 
 enum UsesLine {
     Pin(WorkflowPin),
     IgnoredUses,
-    NonUses,
+    NonUses { flow_delta: Option<isize> },
 }
 
 #[derive(Default)]
@@ -519,7 +529,12 @@ impl YamlBlockState {
         match parse_uses_after_dash(source, line_no, after_dash, self.flow_depth > 0)? {
             UsesLine::Pin(pin) => Ok(Some(pin)),
             UsesLine::IgnoredUses => Ok(None),
-            UsesLine::NonUses => {
+            UsesLine::NonUses { flow_delta } => {
+                if let Some(delta) = flow_delta {
+                    // YAML forbids block scalars inside flow collections; only update flow_depth.
+                    self.flow_depth = self.flow_depth.saturating_add_signed(delta);
+                    return Ok(None);
+                }
                 // Measure the actual mapping-key column so `- name: |` followed by sibling `uses:`
                 // at column `indent + 2` exits the block scalar cleanly instead of skipping `uses:`.
                 let key_indent = indent + (code.len() - after_dash.len());
@@ -527,16 +542,17 @@ impl YamlBlockState {
                     if key.trim() == "uses" {
                         return Ok(None);
                     }
-                    if is_yaml_block_scalar_header(rhs.trim()) {
+                    let val = strip_yaml_doc_and_properties(rhs);
+                    if is_yaml_block_scalar_header(val.trim()) {
                         self.block_indent = Some(key_indent);
                         return Ok(None);
                     }
-                }
-                // Only track flow bracket depth when already inside a flow collection or when this
-                // line actually opens a flow collection, so unbalanced `[`/`{` in plain block values
-                // like `- name: Build [linux` do not poison subsequent block `uses:` lines.
-                if self.flow_depth > 0 || line_opens_flow(after_dash) {
-                    self.flow_depth = self.flow_depth.saturating_add_signed(flow_depth_delta(code));
+                    if matches!(val.as_bytes().first(), Some(b'"' | b'\'')) && !scan_yaml_quoted(val.as_bytes(), 0).1 {
+                        return Err(format!(
+                            "{}:{line_no}: multi-line quoted YAML scalar is not supported; use a single-line string or block scalar (`|` / `>`)",
+                            source.display()
+                        ));
+                    }
                 }
                 Ok(None)
             }
@@ -546,10 +562,8 @@ impl YamlBlockState {
 
 fn parse_uses_after_dash(source: &Path, line_no: usize, after_dash: &str, in_flow: bool) -> Result<UsesLine, String> {
     let Some(rhs) = (!in_flow).then(|| after_dash.strip_prefix("uses").and_then(|s| s.trim_start().strip_prefix(':'))).flatten() else {
-        if let Some(reason) = detect_unsupported_uses_syntax(after_dash, in_flow) {
-            return Err(format!("{}:{line_no}: {reason}", source.display()));
-        }
-        return Ok(UsesLine::NonUses);
+        let flow_delta = detect_unsupported_uses_syntax(after_dash, in_flow).map_err(|reason| format!("{}:{line_no}: {reason}", source.display()))?;
+        return Ok(UsesLine::NonUses { flow_delta });
     };
     let val = split_yaml_value(rhs);
     if val.is_empty() || val.starts_with('|') || val.starts_with('>') || val.starts_with('&') || val.starts_with('*') || val.contains("${{") {
@@ -594,7 +608,7 @@ pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Re
     let after_dash = strip_yaml_dash(strip_yaml_comment_outside_quotes(trimmed));
     match parse_uses_after_dash(source, line_no, after_dash, false)? {
         UsesLine::Pin(pin) => Ok(Some(pin)),
-        UsesLine::IgnoredUses | UsesLine::NonUses => Ok(None),
+        UsesLine::IgnoredUses | UsesLine::NonUses { .. } => Ok(None),
     }
 }
 

@@ -14,6 +14,8 @@ const CONTEXT: &str = "git-bolt frontier page v3";
 const FANOUT: usize = 128;
 const PAGE_LIMIT: usize = 1 + FANOUT * (32 + 1 + 32 + 32 + 2 + 8);
 const MAX_RECORDS: usize = 3_000_000;
+// Conservative writer cap so even an all-commit SHA-256 run (107 B/row + index pages) fits MAX_BYTES.
+const MAX_WRITE_RECORDS: usize = 2_400_000;
 const MAX_BYTES: u64 = 256 << 20;
 const HOT: usize = 256;
 const RUNS: usize = 4;
@@ -31,6 +33,13 @@ pub(crate) enum Fact {
 }
 
 impl Fact {
+    fn is_valid(self) -> bool {
+        match self {
+            Self::Tree(_, height, _) => (1..=MAX_TREE_DEPTH).contains(&height),
+            _ => true,
+        }
+    }
+
     fn encode(self, out: &mut Vec<u8>) {
         let (tag, digest, h3, height, links) = match self {
             Self::Plain(d, h3, n) => (1, d, Some(h3), 0, n),
@@ -226,13 +235,14 @@ impl Catalog {
     pub(super) fn extend(&mut self, dir: &Path, facts: impl Iterator<Item = (GitOid, Fact)>) -> Option<()> {
         // Eviction is harmless. Even a transaction larger than our budget
         // can leave useful commits behind for the next operation.
-        let mut rows: Vec<_> = facts.take(MAX_RECORDS - self.hot.len()).collect();
+        let mut rows: Vec<_> = facts.filter(|&(_, f)| f.is_valid()).take(MAX_WRITE_RECORDS.saturating_sub(self.hot.len())).collect();
         if rows.len() + self.hot.len() <= HOT {
             self.hot.extend(rows);
             return Some(());
         }
+        // Keep new rows ahead of older hot entries and sort stably so the newest fact always wins.
         rows.extend(std::mem::take(&mut self.hot));
-        rows.sort_unstable_by_key(|&(oid, _)| oid);
+        rows.sort_by_key(|&(oid, _)| oid);
         rows.dedup_by_key(|row| row.0);
         // Keep the largest (usually the clone) and rotate the other slots.
         if self.runs.len() == RUNS {

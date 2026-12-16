@@ -573,13 +573,13 @@ pub(super) fn digest_only(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid, c
             Ok(d)
         }
         Some(Value::Shallow(g)) => Err(ChainError::shallow_boundary(format!("plain ancestor {} is a .git/shallow graft", g.to_hex()))),
-        _ => Err(ChainError::mismatch("failed to compute commit digest")),
+        _ => Err(ChainError::store_failure("failed to compute commit digest")),
     }
 }
 
 /// Independently verify the whole graph before returning a named H3 commit measurement.
 pub fn verify_commit_v3_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid) -> Result<H3Digest, ChainError> {
-    verify_commit_v3_with_pin(repo, ctx, oid, None)
+    verify_commit_v3_with_pin(repo, ctx, oid, None, true)
 }
 
 pub(super) fn verify_commit_v3_with_pin(
@@ -587,9 +587,13 @@ pub(super) fn verify_commit_v3_with_pin(
     ctx: &ContextKeys,
     oid: &GitOid,
     historical_pin: Option<&B3Digest>,
+    allow_shallow: bool,
 ) -> Result<H3Digest, ChainError> {
-    let mut session = VerifySession::new(true);
-    verify_commit_chain_in_session_oid(repo, ctx, oid, historical_pin, true, &mut session)?;
+    let mut session = VerifySession::new(allow_shallow);
+    let report = verify_commit_chain_in_session_oid(repo, ctx, oid, historical_pin, true, &mut session)?;
+    if report.shallow_boundary_hit {
+        return Err(ChainError::shallow_boundary(format!("shallow boundary hit while computing H3 for {}", oid.to_hex())));
+    }
     session
         .links(oid)
         .and_then(|v| v.digest)
@@ -617,7 +621,7 @@ fn verify_submodules_for_commit(
     let legacy = parsed.class.legacy_gitlinks().unwrap_or(&empty);
     let selected = if use_links { select_tree_map(&records, parsed.tree, legacy) } else { SelectedTreeMap::Historical(legacy) };
     if matches!(selected, SelectedTreeMap::Ambiguous) {
-        return Err(ChainError::malformed("ambiguous gitlink context"));
+        return Err(ChainError::incomplete("ambiguous gitlink context"));
     }
 
     let mut verified_now = 0usize;
@@ -632,7 +636,7 @@ fn verify_submodules_for_commit(
             && let Some(mut sub_repo) = open_sub().map_err(ChainError::store_failure)?
         {
             if sub_repo.object_format != gitlink_oid.format() {
-                return Err(ChainError::mismatch(format!(
+                return Err(ChainError::incomplete(format!(
                     "checked-out submodule at {} uses object format {}, expected {} for asserted gitlink {}",
                     child_path.display(),
                     sub_repo.object_format.as_str(),
@@ -641,14 +645,17 @@ fn verify_submodules_for_commit(
                 )));
             }
             if is_v3 {
-                let actual = verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy.get(&gitlink_oid))?;
+                let actual = verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy.get(&gitlink_oid), allow_shallow)?;
                 if *actual.as_bytes() != expected_bytes {
                     return Err(header_mismatch("bolt-links g", &gitlink_oid, &expected_bytes, actual.as_bytes()));
                 }
+                verified_now = checked_add_cov(verified_now, 1)?;
             } else {
-                verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, Some(&expected_bytes), allow_shallow, true)?;
+                let sub_rep = verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, Some(&expected_bytes), allow_shallow, true)?;
+                if !sub_rep.shallow_boundary_hit {
+                    verified_now = checked_add_cov(verified_now, 1)?;
+                }
             }
-            verified_now = checked_add_cov(verified_now, 1)?;
         }
         Ok(())
     })?;
