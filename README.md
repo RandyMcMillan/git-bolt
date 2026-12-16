@@ -1,8 +1,8 @@
 # git-bolt
 
-A file can keep its name and change its contents. Git is built to notice: it names every commit, folder, and file by a hash of its contents, the "SHA" you see in `git log`. Most repositories use SHA-1 for this, and SHA-1 can be fooled. An attacker can craft two different files with the same SHA-1 (a collision), and the changed file then keeps its Git ID, too.
+A file can keep its name and change its contents. Git is built to notice: it names every commit, folder, and file by a hash of its contents, the "SHA" you see in `git log`. Most repositories use SHA-1 for this, and SHA-1 has known collision techniques: ways to craft two different files with the same SHA-1. Modern Git answers them with SHA1DC, a SHA-1 that detects those known techniques. So swapping a file silently under an unchanged Git ID would take a collision technique that gets past SHA1DC or, one day, a break in SHA-256, the hash in Git's newer format.
 
-`git-bolt` gives your machine a second opinion. It remembers a 256-bit BLAKE3 digest (a second, stronger hash) of everything you have seen, and it checks each fetch against that memory.
+`git-bolt` adds a second, independent hash, so you never have to bet that any single hash or collision detector will hold up forever. It remembers a 256-bit BLAKE3 digest of everything you have seen, and it checks each fetch against that memory. It can also put that digest where it will last and travel: in a tag name, a release URL, a lockfile, a commit.
 
 ## Protect yourself in 30 seconds
 
@@ -13,9 +13,15 @@ cargo install git-bolt --locked
 git bolt enable
 ```
 
-Every ordinary `git fetch`, `git pull`, and `git clone` now checks what arrives. If a commit, a folder, or a file shows up with different contents under a Git ID you've seen before, `git-bolt` stops the update, and your branches and tags stay where they were.
+Every ordinary `git fetch`, `git pull`, and `git clone` now checks what arrives. If a commit, a folder, or a file shows up with different contents under a Git ID you've seen before, `git-bolt` raises an alarm you cannot miss:
 
-`git bolt enable` installs one Git hook for all your repositories. The hook only reads: your commits, your signatures, and your teammates' setups stay exactly as they are. The first run in a large repository reads the existing history once to fill your **Notebook** (`git-bolt`'s local record of what you have seen) and a cache of commits already verified. After that, the hooks behind routine `git branch`, `git commit`, and `git fetch` finish in single-digit milliseconds. To try it in one repository first, run `git bolt enable --local` there.
+- **It prints a `COLLISION` error** that names the exact Git ID and both conflicting 256-bit BLAKE3 digests. One Git ID with two digests is incontrovertible evidence of a collision or a substitution.
+- **It aborts the Git command** with a non-zero exit code. (`git-bolt`'s own commands exit `2`; see [Exit codes](#exit-codes).)
+- **It leaves your branches and tags untouched**, exactly where they were.
+
+`git bolt enable` is read-only by default. It installs one Git hook for all your repositories, and the hook only reads: your commits, your signatures, and your teammates' setups stay exactly as they are. If you would also like each new commit to carry its BLAKE3 digests inside the Git history, opt in with `git bolt enable --stamp-commits`; see [Put BLAKE3 hashes inside commits (opt-in)](#put-blake3-hashes-inside-commits-opt-in).
+
+The first run in a large repository reads the existing history once to fill your **Notebook** (`git-bolt`'s local record of what you have seen) and a cache of commits already verified. After that, the hooks behind routine `git branch`, `git commit`, and `git fetch` finish in single-digit milliseconds. To try it in one repository first, run `git bolt enable --local` there.
 
 **On older Git**, install as above, then run this once in each repository you care about:
 
@@ -27,21 +33,23 @@ That records what you have today. From then on, type `git bolt fetch` where you 
 
 If you'd like a prebuilt binary, [GitHub Releases](https://github.com/servil-software-factory/git-bolt/releases) publishes reproducible builds for Linux, macOS, and Windows.
 
-**That's enough. You can stop reading here and get back to work.** The rest of this page is for the day you publish a release, pin a GitHub Action, or want to see how it works.
+**That's enough. You can stop reading here and get back to work.** The rest of this page is for the day you publish a release, pin a GitHub Action, stamp your commits, or want to see how it works.
 
 ## A forgery makes no sound
 
-Git ships a detector, SHA1DC, for the SHA-1 collision tricks already known. A new trick passes it in silence. (If SHA-256 is ever broken, the same will be true there.)
+Git ships a detector, SHA1DC, for the known SHA-1 collision techniques. There is no known public attack that gets past SHA1DC today. One might exist out of public view, or one could appear tomorrow, against SHA1DC or against SHA-256. A collision that did get past would make no sound: two different files, one Git ID, and nothing to tell them apart. `git-bolt` protects you against even the possibility of such an attack, so you never have to care whether one exists.
 
-So picture an ordinary Tuesday. A server hands one CI job a backdoored file and hands everyone else the clean one. Both files carry the same Git ID, and Git accepts both without a murmur. The day ends like any other.
+So picture an ordinary Tuesday on which someone holds such an attack. A server hands one CI job a backdoored file and hands everyone else the clean one. Both files carry the same Git ID, and Git accepts both without a murmur. The day ends like any other.
 
-On that Tuesday, two things are already working for you.
+On that Tuesday, two things are already working for you. Each is a BLAKE3 hash, kept where it will last.
 
-**Your Notebook.** After `git bolt enable` or `git bolt scan`, it holds a BLAKE3 digest of every commit, folder, and file you have seen. When a different file arrives under an old ID, the digests disagree and `git-bolt` stops the update.
+**Your Notebook.** After `git bolt enable` or `git bolt scan`, it holds a BLAKE3 digest of every commit, folder, and file you have seen. It persists over time, so last year's bytes are still there to compare with today's. When a different file arrives under an old ID, the digests disagree, and `git-bolt` raises the alarm and stops the update.
 
-**Your release tag.** `git bolt tag` signs a release with two extra lines, `Bolt-Tree` and `Bolt-Commit`: BLAKE3 digests that cover every file and folder in it. Add `--digest-name` and a digest rides in the tag name itself, wherever the name goes. Any of a thousand readers, even a newcomer with a shallow clone (`git clone --depth=1`), can run `git bolt verify tag <name> --tree-only` and check every file against your signature.
+**Your digest-bound tag.** Tag a release with `git bolt tag v1.4.0 --digest-name --unsigned`, and it is named `v1.4.0+blake3-<64-hex>`. Those 64 hex digits are a BLAKE3 digest that covers every file, folder, and commit in the release's history. The digest travels between users inside the name: in the release URL, a lockfile, an announcement, a message to a colleague. When any of a thousand readers fetches that tag, `git-bolt` checks what arrives against the digest in the name. The readers need no keys at all.
 
-**You can recognize a substitution because you saw the original. Your readers can recognize it because you signed the original.** Both work on the quiet day itself, with no headline required.
+**You can recognize a substitution because you saw the original. Your readers can recognize it because the BLAKE3 hash reached them in the tag name and the release URL, with zero keys needed.** Both work on the quiet day itself, with no headline required.
+
+If you sign tags or commits with Git, `git-bolt` works with that too; see [Advanced use](ADVANCED.md).
 
 ## What your machine remembers
 
@@ -59,7 +67,7 @@ The hook that `git bolt enable` installs is Git's `reference-transaction` hook: 
 
 - **Arriving objects.** It compares every commit, folder, and file with earlier Notebook records, then records what it verified.
 - **Anchored tags.** Does the release still match the BLAKE3 digests in its tag?
-- **Commit headers.** Some commits carry a `git-bolt` stamp: a header line listing BLAKE3 digests for the commit's tree and parents (see [A stamped commit](#a-stamped-commit)). Do those digests agree with the objects they name? Are those objects still this commit's tree and parents?
+- **Commit headers.** Some commits carry a `git-bolt` stamp: a header line listing BLAKE3 digests for the commit's tree and parents (see [Put BLAKE3 hashes inside commits (opt-in)](#put-blake3-hashes-inside-commits-opt-in)). Do those digests agree with the objects they name? Are those objects still this commit's tree and parents?
 
 The hook stays fast by reusing work it has already verified; [Speed: local checkpoints](#speed-local-checkpoints) explains how.
 
@@ -69,38 +77,33 @@ To fill the Notebook for repositories already on disk, run `git bolt scan`. To c
 git bolt verify
 ```
 
-The Notebook is your own memory. A signed release tag adds an independent point of comparison: the publisher's. [The Anchor and the Notebook](ANCHOR-AND-NOTEBOOK.md) explains how the two work together.
+The Notebook is your own memory, kept on your machine. A digest-bound tag, or any shared BLAKE3 digest, adds an independent point of comparison, one that travels across people and machines. [The Anchor and the Notebook](ANCHOR-AND-NOTEBOOK.md) explains how the two kinds of record work together.
 
 ## Publish a release
 
-One command per release:
+One command per release, and no signing key needed:
 
 ```sh
-git bolt tag v1.4.0 --digest-name              # signed with `git tag -s`
-git bolt tag v1.4.0 --digest-name --unsigned   # if you don't use Git tag signing
+git bolt tag v1.4.0 --digest-name --unsigned
 ```
 
-Either one creates a **digest-bound tag** named `v1.4.0+blake3-<64-hex>` and writes `Bolt-Tree:` and `Bolt-Commit:` lines into the tag message. The 64 hex digits are the BLAKE3 commit digest. They cover the tagged commit, its tree, and its whole history, so if one byte changes anywhere, the name stops matching.
+It creates a **digest-bound tag** named `v1.4.0+blake3-<64-hex>`. The 64 hex digits are the BLAKE3 commit digest. They cover the tagged commit, its tree, and its whole history, so if one byte changes anywhere, the name stops matching.
 
-One tag then does three jobs: digest-bound integrity, tree verification in a shallow `--depth=1` clone, and Git signing. A safeguard protects only the people who use it, and this one is easy to use:
+**A BLAKE3 hash is reliable and useful all by itself.** A safeguard protects only the people who use it, and this one is easy to use:
 
-- **Zero key setup.** Readers verify with the name alone, without fetching or configuring anyone's signing keys.
-- **The hash travels with the name.** The tag name and the release URL carry it automatically.
+- **It persists over time.** The digest is fixed the day you tag. Every copy of the name, in a lockfile, an audit report, or a web archive, identifies the same files and the same history for as long as the copy lasts.
+- **It travels with the name.** The tag name and the release URL carry it automatically, anywhere a name or a URL can go.
+- **It verifies the whole history.** The integrity is transitive: one name vouches for every file, folder, and commit behind it.
+- **Zero key setup.** Readers verify with the name alone. There is no signing key, account, or authority to configure or to compromise.
 - **Checking is automatic.** `git fetch` and `git bolt verify` check it.
 
-A signature answers "who signed this?", and that answer holds while the maintainer's signing key and GitHub account stay in the maintainer's hands; an attacker who takes them over signs as the maintainer. A digest-bound tag answers a second question: "is this the same thing everyone else has?" You hold the tag name before you fetch anything. It reaches you from a colleague, a release announcement, a lockfile, an audit report, or a web archive, and each source guards against different attacks. `git-bolt` checks what arrives against the digest in the name, so the very first fetch is verified. The integrity is transitive: one name vouches for every file, folder, and commit in the history. Two machines that check out the same digest-bound tag hold the same files and the same full Git history, whatever is happening to any SSH key or GitHub account, and a silent substitution aimed at one of them is caught by the comparison. Any shared BLAKE3 digest gives the same guarantee.
+A digest-bound tag answers one question, and answers it firmly: "is this the same thing everyone else has?" You hold the tag name before you fetch anything. It reaches you from a colleague, a release announcement, a lockfile, an audit report, or a web archive, and each source guards against different attacks. `git-bolt` checks what arrives against the digest in the name, so the very first fetch is verified. Two machines that check out the same digest-bound tag hold the same files and the same full Git history, and a silent substitution aimed at one of them is caught by the comparison. Any shared BLAKE3 digest gives the same guarantee.
 
 See [Advanced use](ADVANCED.md#4-digest-bound-tags-tagblake3-64-hex) for details.
 
-### Signed anchor tags
+### The anchors inside the tag
 
-Leave `--digest-name` off only when you need a plain SemVer tag name:
-
-```sh
-git bolt tag v1.4.0
-```
-
-`git-bolt` writes two BLAKE3 lines at the end of the tag message and hands the signing to `git tag -s`. Git calls such `Key: value` lines trailers; `Signed-off-by:` is a familiar one.
+`git bolt tag` also writes two BLAKE3 lines at the end of the tag message. Git calls such `Key: value` lines trailers; `Signed-off-by:` is a familiar one.
 
 ```text
 Bolt-Tree: blake3:<64-hex>
@@ -110,23 +113,31 @@ Bolt-Commit: blake3:<64-hex>
 - **`Bolt-Tree`** covers every file, name, and mode in the tagged commit's tree, the snapshot of the project at that commit. Submodules that were not verified are excluded; see [SPEC.md §2.2](SPEC.md#22-tree-canonicaltree-and-b3_tree). A reader with a `--depth=1` clone can verify it immediately.
 - **`Bolt-Commit`** covers the commit, its tree, and its whole history, back to every first commit it descends from.
 
-These two digests are the release's **anchors**. They live in the tag and leave commits alone, so GitHub's merge button, Squash, Rebase and merge, Merge Queues, and Dependabot all work as before. Pass `--unsigned` to create an unsigned anchor tag.
+These two digests are the release's **anchors**. They live in the tag and leave commits alone, so GitHub's merge button, Squash, Rebase and merge, Merge Queues, and Dependabot all work as before.
+
+Need a plain SemVer tag name? Leave `--digest-name` off:
+
+```sh
+git bolt tag v1.4.0 --unsigned
+```
+
+A plain name carries no digest, so the anchors travel in the tag message alone.
 
 ### Check a release
 
 ```sh
-git bolt verify tag v1.4.0+blake3-<64-hex>   # digest-bound tag
-git bolt verify tag v1.4.0                   # with the full history
-git bolt verify tag v1.4.0 --tree-only       # with a shallow clone
+git bolt verify tag v1.4.0+blake3-<64-hex> --allow-unsigned   # digest-bound tag
+git bolt verify tag v1.4.0 --allow-unsigned                   # plain name, with the full history
+git bolt verify tag v1.4.0 --tree-only --allow-unsigned       # plain name, with a shallow clone
 ```
 
-Each command recomputes the BLAKE3 digests it covers. For signed tags, each also hands signature verification to Git's own `git verify-tag` and confirms that the name written inside the signed tag matches the name the tag is stored under in the repository. Git decides which signers to accept from the SSH, OpenPGP, or X.509 configuration you already maintain. `--tree-only` checks the signature and `Bolt-Tree` and leaves the history unchecked.
+Each command recomputes the BLAKE3 digests it covers. For a digest-bound tag, that includes the digest in the name. `--allow-unsigned` checks the digests alone: it confirms the files and history are exactly the ones the tag identifies. `--tree-only` checks `Bolt-Tree` and leaves the history unchecked.
 
-For an unsigned tag, add `--allow-unsigned` to check the digests alone. That confirms the contents match the tag; who made the tag is a question only a signature answers.
+**Use Git signing?** `git-bolt` works with it: `git bolt tag` signs with `git tag -s` unless you pass `--unsigned`, and `git bolt verify tag` checks the signature unless you pass `--allow-unsigned`. See [Advanced use](ADVANCED.md).
 
 ## Protect GitHub Actions pins
 
-You pin an action to a full Git SHA so tomorrow's build runs today's code. A SHA-1 collision defeats that precaution without changing a single line of YAML.
+You pin an action to a full Git SHA so tomorrow's build runs today's code. A collision that slipped past Git's detector would defeat that precaution without changing a single line of YAML.
 
 `git-bolt` keeps the second digest beside your workflows, in two files at the **top folder of your checkout**: the one that holds `.github/`, which Git calls the worktree root. It finds them there whichever subdirectory you run from.
 
@@ -139,27 +150,23 @@ Each lock entry binds the commit named in a pinned `uses: owner/repo@<commit>` l
 
 ### 1. Write the policy
 
-Here is a `.bolt/policy` for a project that locks `actions/checkout` and requires signed release tags for an in-house action:
+Here is a `.bolt/policy` for a project that locks `actions/checkout`:
 
 ```text
 # git-bolt-policy-v2
 unlisted = error
 pin actions/checkout tree
-signed-tag example/build-action tree
 ```
-
-Replace `example/build-action` with your own action, or omit that line.
 
 | Rule | Meaning |
 | --- | --- |
 | `unlisted = error` | Fail on any workflow action with no rule. |
 | `unlisted = ignore` | Skip workflow actions with no rule. |
 | `pin <owner/repo> [tree\|commit]` | Check the workflow SHA against `.bolt/pins.lock`. |
-| `signed-tag <owner/repo> [tree\|commit]` | Require a signed tag (`git verify-tag`) and verify its BLAKE3 anchor. |
 
 The last word of a rule sets how much to check. `tree`, the default, checks the action's files and folders at the pinned commit. `commit` checks the full history. `commit` also covers tags made by `git-bolt` 1.x that carry only `Bolt-Commit` and have not been re-tagged with the v2 `Bolt-Tree` line.
 
-A `signed-tag` rule passes when ordinary `git verify-tag` finds that any key Git is configured to accept signed the tag. The rule checks the key against your Git configuration, not against the repository: if your CI job accepts keys from two unrelated publishers, either publisher's key satisfies `signed-tag` for both repositories. To keep publishers separate, pin third-party actions in `.bolt/pins.lock`, or verify each publisher in its own CI job with its own Git signer config.
+If you sign releases with `git tag -s`, a `signed-tag <owner/repo> [tree|commit]` rule can require a signed tag for an action and verify its BLAKE3 anchor; see [Advanced use](ADVANCED.md).
 
 ### 2. Record the pins
 
@@ -195,77 +202,22 @@ Exit `2` is a different matter: a SHA you already locked now has different conte
 
 A new SHA needs a new entry. An old SHA with new contents needs an explanation.
 
-## Exit codes
+## Put BLAKE3 hashes inside commits (opt-in)
 
-Every `git-bolt` command uses the same three exit codes:
+Commit stamping is off by default. Plain `git bolt enable` is read-only and leaves every commit as it is. To turn stamping on, opt in:
 
-| Exit | Meaning | What to do |
-| --- | --- | --- |
-| `0` | Verified | Proceed. |
-| `1` | Policy, missing-pin, or usage error | Read the message. For a routine Dependabot SHA bump, run `git bolt lock`. |
-| `2` | **Collision or digest mismatch** | Stop the build. Investigate before accepting the object. |
+```sh
+git bolt enable --stamp-commits           # all your repositories
+git bolt enable --local --stamp-commits   # one repository
+```
 
-An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats both `1` and `2` as failure. Exit `2` exists so that CI can alert on a collision separately from a routine Dependabot bump.
+Each new local commit then carries one extra header line holding the BLAKE3 digests of its tree and its parents. The Notebook, release tags, and `.bolt/pins.lock` all keep their digests beside your history. Stamping is the fourth place, and it puts the digests in the Git history itself, where they travel with every clone and fetch.
 
-## Scope and limits
-
-- **Both formats.** `git-bolt` works on SHA-1 repositories and on repositories created in Git's newer SHA-256 format.
-- **What it catches.** Substitutions in commits, folders, files, anchored tags, digest-bound tags (`<tag>+blake3-<64-hex>`), and CI workflow pins, including SHA-1 collisions that slip past SHA1DC, Git's built-in collision detector. It catches them wherever it has something to compare against: an earlier Notebook record, an anchor, or the digest in a digest-bound tag's name.
-- **First sight.** The Notebook alone is trust-on-first-use. It catches any change to an object after you have seen it once, and it takes the first copy as given: a first copy that was already poisoned is recorded as faithfully as a clean one. Two people shown different objects from the start discover the difference only when they exchange an anchor or compare a digest-bound tag.
-- **What it leaves to you and Git.** Git remains the authority on who signed. It handles SSH, OpenPGP, and X.509 authentication with the keys you already maintain, and `git-bolt` holds no keys or key files of its own. Whether the original code is safe remains your judgment; `git-bolt` tells you it is the same code.
-- **It runs on your machine.** `git-bolt` is a local tool, with no server and no transparency log (a public ledger to publish to or consult). Your Notebook stays on your machine.
-
-[Security](SECURITY.md) lists every limit.
-
-### Assurance
-
-- Safe Rust (`#![forbid(unsafe_code)]`).
-- Machine-checked Lean 4 proofs (`lean/`) of the core hashing rules and of the v3 guarantee that a copied stamp stays true.
-- 184 tests.
-- 61 checks that plant a deliberate fault and confirm it is caught.
-- Security audits by AI models from three model families, with the audit plan fixed before the audits ran. The audits publish unedited prompts, transcripts, timings, and USD costs in [`audits/v3.0.0/REPORT.md`](audits/v3.0.0/REPORT.md), with prior v2 rounds in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) and [`audits/v2.0.0-r2/REPORT.md`](audits/v2.0.0-r2/REPORT.md). See [Quality and testing](QUALITY.md#pre-registered-and-published-ai-auditing).
-
-## Command reference
-
-| Command | Purpose |
-| --- | --- |
-| `git bolt enable` | Install the global read-only hook and Notebook on Git 2.54+. |
-| `git bolt disable` | Turn off automatic checks. Run this before uninstalling `git-bolt`. |
-| `git bolt verify` | Check the Notebook, anchored tags, and workflow pins. Narrow with `verify pins`, `verify tag <name>`, or `verify history`. |
-| `git bolt tag <name>` | Create a signed release tag with `Bolt-Tree` and `Bolt-Commit` anchors. Add `--digest-name` for a digest-bound tag name. |
-| `git bolt lock` | Update `.bolt/pins.lock` at the top of the checkout from workflow pins. |
-| `git bolt scan` | Record every commit, folder, and file in a repository's history in the Notebook. |
-| `git bolt fetch` | Run `git fetch`, verify the result, and restore branches and tags if verification fails. |
-| `git bolt id` | Print the historical digest, computed under the original v1/v2 rules (`--commit` or `--tree`); `--v3` selects a labeled v3 digest. |
-| `git bolt check HEAD --json` | Cross-check the digests recorded for a commit and report how completely it is stamped. `--strict-v3` requires the new stamp. |
-| `git bolt status` | Show active hooks, Notebook, policy, lockfile, and repository status. |
-| `git bolt doctor` | Diagnose Git version, hooks, policy, and repository compatibility. |
-
-The 1.x aliases `check`, `fsck`, `policy`, and `coverage` still work.
-
-## How `git-bolt` works
-
-Every commit, tree, and blob already has a Git ID: a SHA-1 or SHA-256 hash. `git-bolt` computes a second one, a 256-bit BLAKE3 digest, with three properties:
-
-- **Same input, same digest.** It is computed from the raw objects as Git stores them, so everyone who holds the same objects gets the same number.
-- **A hash of hashes.** A folder's digest is built from the digests of its contents, and a commit's from the digests of its tree and parents. One commit digest therefore covers every file and the whole history beneath it. Cryptographers call this a Merkle digest.
-- **A separate key for each purpose.** A digest computed for one purpose stays tied to that purpose and is rejected anywhere else.
-
-| Object | Its BLAKE3 digest covers |
-| --- | --- |
-| Blob (a file's contents) | The raw file bytes. |
-| Tree (a folder) | The folder's entries, sorted in one fixed order, with each file's or subfolder's Git ID replaced by its BLAKE3 digest. |
-| Commit | The tree's BLAKE3 digest; the parent commits' BLAKE3 digests, in order, and theirs in turn, back to the first commits; and the commit's message and the metadata that is kept (see below). |
-
-Before hashing a commit, `git-bolt` sets aside its own header lines (those beginning `bolt-`) and Git's signature blocks (`gpgsig`, `gpgsig-sha256`). Adding or verifying a stamp or a signature therefore leaves the commit's digest unchanged.
-
-The digest depends on the raw Git objects alone, so every plain, unstamped commit already has one, and anyone can recompute it offline from the repository alone.
-
-These digests are recorded and checked in five places. Four you have met, and they leave your commits untouched: the Notebook, signed anchor tags, digest-bound tag names, and `.bolt/pins.lock`. The fifth is opt-in: a header line inside each new local commit, so the digests travel in the Git history itself.
+One thing to do first: stamps use a v3 header that `git-bolt` 1.x and 2.x have never seen, so upgrade every verifier that must accept stamped commits before you turn stamping on. [Compatibility: older stamps and v3](#compatibility-older-stamps-and-v3) has the details.
 
 ### A stamped commit
 
-Turn stamping on with `git bolt enable --stamp-commits`, or with `git bolt enable --local --stamp-commits` for one repository. Each new local commit then carries one extra header line. Git lets a commit carry headers beyond the usual `tree`, `parent`, `author`, and `committer`. This one is a single line, never wrapped, immediately after `committer`. `git cat-file -p HEAD`, which prints a commit as Git stores it, shows the line:
+Git lets a commit carry headers beyond the usual `tree`, `parent`, `author`, and `committer`. The stamp is a single line, never wrapped, immediately after `committer`. `git cat-file -p HEAD`, which prints a commit as Git stores it, shows the line:
 
 ```text
 tree c6146aedb32e10d481ac7392b6ca5aab2d5575ed
@@ -338,11 +290,11 @@ This requires complete, current `bolt-links blake3-v3` coverage. It rejects inco
 
 Git writes the commit with its real `tree` and `parent` IDs. The `post-commit` hook, which Git runs after each commit, then hashes the tree and each parent with its full history. It inserts the `bolt-links blake3-v3` line right after `committer` and moves the current branch to the stamped commit.
 
-**Signed commits.** If the commit carries a Git signature (`gpgsig` / `gpgsig-sha256`) and `bolt.resign` is enabled (the default), `git-bolt` first verifies your original signature with Git. It then inserts `bolt-links` and re-signs with Git's configured signer, so the signature covers the exact `bolt-links` bytes. If re-signing is disabled or fails, your original signed commit is left untouched.
+**Sign your commits?** Stamping works with `git commit -S` too; see [Advanced use](ADVANCED.md).
 
 ### Who vouches for the commit itself
 
-A commit's Git ID is computed from its contents, so the header inside it vouches for what the commit points to: its tree, parents, and submodules. The commit itself (its author, timestamp, and message) is vouched for once it exists, by the next child's `p=`, a signed anchor tag, or your Notebook.
+A commit's Git ID is computed from its contents, so the header inside it vouches for what the commit points to: its tree, parents, and submodules. The commit itself (its author, timestamp, and message) is vouched for once it exists, by the next child's `p=`, a digest-bound tag name, a `Bolt-Commit:` anchor in a tag, or your Notebook.
 
 ### Compatibility: older stamps and v3
 
@@ -355,9 +307,31 @@ A commit's Git ID is computed from its contents, so the header inside it vouches
 
 On a plain, unstamped commit the two recipes give the same digest, and they go on agreeing through any history that holds only v1/v2 commits. They part once a commit, or any commit in its history, carries a `bolt-links blake3-v3` line. The original rules were written before `bolt-links` existed, so they hash that line like any other header. The v3 rules set it aside before hashing, so stamping a commit leaves its v3 digest unchanged. The difference is deliberate: when v3 changed how stamps are written, it took a new recipe under its own name and left the old one intact. `git-bolt` labels the two kinds of digest and stores them apart, so each is compared only with its own kind. The [v3 links specification](SPEC-v3.md) gives the exact differences.
 
-- **3.0.0 reads everything older.** `git-bolt 3.0.0` reads and verifies all historical v1/v2 `bolt-tree` / `bolt-parent` / `bolt-gitlink` commits, `+blake3-` digest-bound tags, `Bolt-Tree:` / `Bolt-Commit:` signed anchors, `.bolt/pins.lock` files, and local Notebook entries. It applies their exact original rules (`git-bolt-blake3-v1`), even in histories that mix v1, v2, and v3.
+- **3.0.0 reads everything older.** `git-bolt 3.0.0` reads and verifies all historical v1/v2 `bolt-tree` / `bolt-parent` / `bolt-gitlink` commits, `+blake3-` digest-bound tags, `Bolt-Tree:` / `Bolt-Commit:` tag anchors, `.bolt/pins.lock` files, and local Notebook entries. It applies their exact original rules (`git-bolt-blake3-v1`), even in histories that mix v1, v2, and v3.
 - **3.0.0 writes only v3 stamps.** Opt-in stamping writes only `bolt-links blake3-v3`. v3 headers are new to 1.x and 2.x readers, so upgrade every verifier that must accept stamped commits before you turn on `--stamp-commits`. The default, `git bolt enable`, remains read-only.
 - **The two digests have separate names.** `git bolt id --v3 HEAD` prints the labeled v3 commit digest (`blake3-v3:<64-hex>`). Plain `git bolt id HEAD` keeps printing the frozen historical v1/v2 digest.
+
+See the [v3 links specification](SPEC-v3.md) for the exact line format and [Advanced use](ADVANCED.md) for per-commit workflows and strict policies.
+
+## How `git-bolt` computes digests and stays fast
+
+Every commit, tree, and blob already has a Git ID: a SHA-1 or SHA-256 hash. `git-bolt` computes a second one, a 256-bit BLAKE3 digest, with three properties:
+
+- **Same input, same digest.** It is computed from the raw objects as Git stores them, so everyone who holds the same objects gets the same number.
+- **A hash of hashes.** A folder's digest is built from the digests of its contents, and a commit's from the digests of its tree and parents. One commit digest therefore covers every file and the whole history beneath it. Cryptographers call this a Merkle digest.
+- **A separate key for each purpose.** A digest computed for one purpose stays tied to that purpose and is rejected anywhere else.
+
+| Object | Its BLAKE3 digest covers |
+| --- | --- |
+| Blob (a file's contents) | The raw file bytes. |
+| Tree (a folder) | The folder's entries, sorted in one fixed order, with each file's or subfolder's Git ID replaced by its BLAKE3 digest. |
+| Commit | The tree's BLAKE3 digest; the parent commits' BLAKE3 digests, in order, and theirs in turn, back to the first commits; and the commit's message and the metadata that is kept (see below). |
+
+Before hashing a commit, `git-bolt` sets aside its own header lines (those beginning `bolt-`) and Git's signature blocks (`gpgsig`, `gpgsig-sha256`). Adding or verifying a stamp or a signature therefore leaves the commit's digest unchanged.
+
+The digest depends on the raw Git objects alone, so every plain, unstamped commit already has one, and anyone can recompute it offline from the repository alone.
+
+These digests are recorded and checked in the four places you have now met. Three leave your commits untouched: the Notebook, release tags (in the name and in the `Bolt-Tree:` / `Bolt-Commit:` trailers), and `.bolt/pins.lock`. The fourth is the opt-in `bolt-links` header inside each new local commit.
 
 ### Speed: local checkpoints
 
@@ -367,7 +341,57 @@ Each checkpoint is tied to two things. One is the exact state of the files in wh
 
 Sometimes a copied `bolt-links` line arrives naming an object the hook cannot yet account for, one that could lie behind a checkpoint. The hook then repeats the check without checkpoints before accepting the update. The explicit audit commands (`verify`, `check`, `fsck`, `scan`, `id`) always bypass the cache and hash raw objects directly.
 
-See the [v3 links specification](SPEC-v3.md) for the exact line format and [Advanced use](ADVANCED.md) for per-commit workflows and strict policies.
+## Exit codes
+
+Every `git-bolt` command uses the same three exit codes:
+
+| Exit | Meaning | What to do |
+| --- | --- | --- |
+| `0` | Verified | Proceed. |
+| `1` | Policy, missing-pin, or usage error | Read the message. For a routine Dependabot SHA bump, run `git bolt lock`. |
+| `2` | **Collision or digest mismatch** | Stop the build. Investigate before accepting the object. |
+
+An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats both `1` and `2` as failure. Exit `2` exists so that CI can alert on a collision separately from a routine Dependabot bump.
+
+## Scope and limits
+
+- **Both formats.** `git-bolt` works on SHA-1 repositories and on repositories created in Git's newer SHA-256 format.
+- **What it catches.** Substitutions in commits, folders, files, anchored tags, digest-bound tags (`<tag>+blake3-<64-hex>`), and CI workflow pins, including any SHA-1 collision that might slip past SHA1DC, Git's built-in collision detector. It catches them wherever it has something to compare against: an earlier Notebook record, an anchor, or the digest in a digest-bound tag's name.
+- **First sight.** `git-bolt` identifies data. It tells you whether these are the same bytes, whatever their source and whether the data is good or bad.
+  - Your **Notebook** checks whether today's bytes under a Git ID match the exact bytes you identified earlier under that ID. On first sight of an ID it records the digest; from then on it compares. Two people shown different bytes under one Git ID from the start each hold a consistent Notebook, and they find the difference when they exchange an anchor or compare a digest-bound tag.
+  - A **digest-bound tag** (`v1.4.0+blake3-<64-hex>`) checks whether the files and full Git history you fetched match the exact history identified by that tag name, wherever you got the name.
+  - Identifying data reliably is independent of trusting any source, account, or key.
+- **What it leaves to you and Git.** Git remains the authority on who signed, using the SSH, OpenPGP, or X.509 keys you already maintain; `git-bolt` holds no keys or key files of its own. Whether the original code is safe remains your judgment; `git-bolt` tells you it is the same code.
+- **It runs on your machine.** `git-bolt` is a local tool, with no server and no transparency log (a public ledger to publish to or consult). Your Notebook stays on your machine.
+
+[Security](SECURITY.md) lists every limit.
+
+### Assurance
+
+- Safe Rust (`#![forbid(unsafe_code)]`).
+- Machine-checked Lean 4 proofs (`lean/`) of the core hashing rules and of the v3 guarantee that a copied stamp stays true.
+- 184 tests.
+- 62 checks that plant a deliberate fault and confirm it is caught.
+- Security audits by AI models from three model families, with the audit plan fixed before the audits ran. The audits publish unedited prompts, transcripts, timings, and USD costs in [`audits/v3.0.0/REPORT.md`](audits/v3.0.0/REPORT.md), with prior v2 rounds in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) and [`audits/v2.0.0-r2/REPORT.md`](audits/v2.0.0-r2/REPORT.md). See [Quality and testing](QUALITY.md#pre-registered-and-published-ai-auditing).
+
+## Command reference
+
+| Command | Purpose |
+| --- | --- |
+| `git bolt enable` | Install the global read-only hook and Notebook on Git 2.54+. Add `--local` for one repository. |
+| `git bolt enable --stamp-commits` | Opt in to commit stamping: write a `bolt-links blake3-v3` header into each new local commit. Add `--local` for one repository. See [Put BLAKE3 hashes inside commits (opt-in)](#put-blake3-hashes-inside-commits-opt-in). |
+| `git bolt disable` | Turn off automatic checks. Run this before uninstalling `git-bolt`. |
+| `git bolt verify` | Check the Notebook, anchored tags, and workflow pins. Narrow with `verify pins`, `verify tag <name>`, or `verify history`. `verify tag` checks the Git signature unless you pass `--allow-unsigned`. |
+| `git bolt tag <name>` | Create a release tag with `Bolt-Tree` and `Bolt-Commit` anchors. Add `--digest-name` for a digest-bound tag name. Signs with `git tag -s` unless you pass `--unsigned`. |
+| `git bolt lock` | Update `.bolt/pins.lock` at the top of the checkout from workflow pins. |
+| `git bolt scan` | Record every commit, folder, and file in a repository's history in the Notebook. |
+| `git bolt fetch` | Run `git fetch`, verify the result, and restore branches and tags if verification fails. |
+| `git bolt id` | Print the historical digest, computed under the original v1/v2 rules (`--commit` or `--tree`); `--v3` selects a labeled v3 digest. |
+| `git bolt check HEAD --json` | Cross-check the digests recorded for a commit and report how completely it is stamped. `--strict-v3` requires the new stamp. |
+| `git bolt status` | Show active hooks, Notebook, policy, lockfile, and repository status. |
+| `git bolt doctor` | Diagnose Git version, hooks, policy, and repository compatibility. |
+
+The 1.x aliases `check`, `fsck`, `policy`, and `coverage` still work.
 
 ## Further reading
 
@@ -376,6 +400,6 @@ See the [v3 links specification](SPEC-v3.md) for the exact line format and [Adva
 - [Quality and testing](QUALITY.md): tests, proofs, and the published audit
 - [v3 links](SPEC-v3.md) and [the permanent v1 rules and v2 formats](SPEC.md): the exact, authoritative formats
 - [Design](DESIGN.md): why it's built this way
-- [Advanced use](ADVANCED.md): per-commit headers and strict policies
+- [Advanced use](ADVANCED.md): Git signing, per-commit headers, and strict policies
 - [Changelog](CHANGELOG.md) and [Contributing](CONTRIBUTING.md)
 - [jj-bolt for Jujutsu users](https://github.com/servil-software-factory/jj-bolt)
