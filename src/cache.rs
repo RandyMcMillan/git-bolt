@@ -20,8 +20,8 @@
 mod catalog;
 mod copies;
 mod frontier;
-pub(crate) use catalog::Fact;
-pub(crate) use frontier::{Cutoff, Frontier, Mark, witness};
+pub(crate) use catalog::{Fact, SealedClaim};
+pub(crate) use frontier::{Cutoff, Frontier, MAX_CLAIM_SETS, MAX_CLAIMS_PER_SET, MAX_GITLINKS_PER_CLAIM, Mark, witness};
 
 use crate::canonical::{B3Digest, hash_with_context_key};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
@@ -45,9 +45,9 @@ fn cache_magic_for(fmt: ObjectFormat) -> &'static [u8; 8] {
     }
 }
 const MAX_CACHE_FILE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_IDX_FILE_BYTES: usize = 128 * 1024 * 1024;
-const MAX_TOTAL_IDX_BYTES: usize = 128 * 1024 * 1024;
-const MAX_PACKS: usize = 256;
+const MAX_IDX_FILE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_TOTAL_IDX_BYTES: usize = 512 * 1024 * 1024;
+const MAX_PACKS: usize = 1024;
 const MAX_LOOSE_SCAN: usize = 200_000;
 const MAX_OVERLAP_PROBES: usize = 2_000_000;
 const MAX_CACHE_ENTRIES: usize = 500_000;
@@ -99,10 +99,10 @@ impl HookCache {
         }
     }
 
-    pub(crate) fn publish(self, receipt: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>) {
+    pub(crate) fn publish(self, receipt: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>, claim_sets: Vec<Vec<SealedClaim>>) {
         match self {
             Self::Frontier(f) => {
-                let _ = f.publish(receipt, facts);
+                let _ = f.publish(receipt, facts, claim_sets);
             }
             Self::Blobs { mut disk, .. } => disk.persist(),
         }
@@ -140,7 +140,23 @@ impl FileFingerprint {
     }
 
     fn stable_before(self, cutoff: (i64, i64)) -> bool {
-        cfg!(unix) && (self.ctime_sec, self.ctime_nsec) < cutoff && (self.mtime_sec, self.mtime_nsec) < cutoff
+        #[cfg(unix)]
+        {
+            (self.ctime_sec, self.ctime_nsec) < cutoff && (self.mtime_sec, self.mtime_nsec) < cutoff
+        }
+        #[cfg(windows)]
+        {
+            // NTFS FILETIME ticks can lag wall-clock seconds by ~15.6 ms; require a
+            // conservative 2-second margin so any recent/same-tick write is always
+            // byte-witnessed while older untouched files avoid repeated full re-hashing.
+            let safe = (cutoff.0.saturating_sub(2), cutoff.1);
+            (self.ctime_sec, self.ctime_nsec) < safe && (self.mtime_sec, self.mtime_nsec) < safe
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = cutoff;
+            false
+        }
     }
 
     #[cfg(unix)]

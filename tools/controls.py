@@ -138,12 +138,12 @@ CONTROLS = [
 FRONTIER_CONTROLS = [
     (
         "frontier_plain_as_stamped", "src/chain/cache.rs",
-        "Some(Fact::Plain(d, h3, n)) => (d, h3, n, ClosedStamp::Plain),", "Some(Fact::Plain(d, h3, n)) => (d, h3, n, ClosedStamp::Legacy),",
+        "Some(Fact::Plain(d, h3, n, c)) => (d, h3, n, 0, c, ClosedStamp::Plain),", "Some(Fact::Plain(d, h3, n, c)) => (d, h3, n, 0, c, ClosedStamp::Legacy),",
         "plain_is_not_stamped_policies_and_rejected_transactions_still_apply",
     ),
     (
         "frontier_lose_gitlink_coverage", "src/chain/cache.rs",
-        "Fact::Tree(m.digest?, m.height, m.legacy_gitlinks)", "Fact::Tree(m.digest?, m.height, 0)",
+        "Fact::Tree(d, m.height, m.legacy_gitlinks)", "Fact::Tree(d, m.height, 0)",
         "cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping",
     ),
     (
@@ -279,6 +279,12 @@ FRONTIER_CONTROLS = [
         'return Err("multi-line or unclosed quoted YAML scalar in flow collection is not supported");',
         "break;",
         "p7_yaml_flow_run_job_apostrophe_and_multiline_quote_bypasses",
+    ),
+    (
+        "frontier_drop_sealed_claims", "src/chain/verify/walk.rs",
+        "prior_claims.merge_from(rc)?;",
+        "let _ = rc;",
+        "cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping",
     ),
 ]
 

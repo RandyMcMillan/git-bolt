@@ -81,7 +81,7 @@ fn resign_cache(cache_path: &Path, mutate: impl FnOnce(&mut [u8])) {
     let mut raw = fs::read(cache_path).unwrap();
     let body_len = raw.len() - 32;
     mutate(&mut raw[..body_len]);
-    let context = "git-bolt verified frontier v3";
+    let context = "git-bolt verified frontier v4";
     initialize();
     let key = context_key(context);
     let new_mac = *convenience::hash_with(Mode::DeriveKeyWith(&key), &raw[..body_len]).as_bytes();
@@ -103,7 +103,7 @@ fn disk_cache_persists_and_verifies_packed_repo() {
 
     verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
     let bytes = fs::read(&cache_path).unwrap();
-    assert!(bytes.starts_with(b"GBFR\0\0\0\x03"));
+    assert!(bytes.starts_with(b"GBFR\0\0\0\x04"));
     assert!(bytes.windows(32).any(|w| w == head_b3.as_slice()), "catalog must record packed verified commit digest");
 
     // Second commit editing dir_a/one.txt reuses packed dir_b subtree and stamps identically to raw-byte fsck.

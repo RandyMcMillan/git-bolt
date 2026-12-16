@@ -533,19 +533,19 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
             continue;
         }
         let obs: Vec<_> = if record_notebook { memo.iter_computed_digests().collect() } else { Vec::new() };
-        if let Some((cache, facts)) = memo.into_hook() {
+        if let Some((cache, facts, claim_sets)) = memo.into_hook() {
             if !record_notebook {
                 if !cache.current() {
                     continue;
                 }
-                cache.publish(None, facts);
+                cache.publish(None, facts.into_iter(), claim_sets);
             } else if cache.prior().is_some() || !obs.is_empty() {
                 let path = Notebook::default_path()?;
                 let receipt = Notebook::merge_frontier(&path, &obs, cache.prior(), || cache.current())?;
                 drop(obs);
                 match receipt {
                     HookMerge::Recheck => continue,
-                    HookMerge::Accepted(mark) => cache.publish(mark, facts),
+                    HookMerge::Accepted(mark) => cache.publish(mark, facts.into_iter(), claim_sets),
                 }
             } else if !cache.current() {
                 continue;

@@ -112,21 +112,77 @@ struct FetchedPin {
 }
 
 #[derive(Default)]
-struct PinFetchCache(HashMap<(String, GitOid, PinScope), FetchedPin>);
+struct PinFetchCache(HashMap<(String, GitOid, PinScope), Result<FetchedPin, PinError>>);
+
+const MAX_PIN_FETCH_THREADS: usize = 6;
 
 impl PinFetchCache {
+    /// Prefetch distinct `(url, oid, scope)` targets in parallel (bounded to 6 worker threads)
+    /// while preserving 100% deterministic per-task evaluation and collision precedence.
+    fn prefetch(&mut self, requests: Vec<(String, GitOid, PinScope, bool)>) {
+        let mut merged: BTreeMap<(String, GitOid, PinScope), bool> = BTreeMap::new();
+        for (url, oid, scope, need_signed_tag) in requests {
+            let entry = merged.entry((url, oid, scope)).or_insert(false);
+            *entry |= need_signed_tag;
+        }
+        let queue: Vec<((String, GitOid, PinScope), bool)> = merged
+            .into_iter()
+            .filter(|(k, need_signed)| match self.0.get(k) {
+                Some(Ok(hit)) => *need_signed && hit.tag_status.is_none(),
+                Some(Err(_)) => false,
+                None => true,
+            })
+            .collect();
+        if queue.len() <= 1 {
+            return;
+        }
+        let workers = queue.len().min(MAX_PIN_FETCH_THREADS);
+        let work = std::sync::Mutex::new(std::collections::VecDeque::from(queue));
+        let results: std::sync::Mutex<Vec<((String, GitOid, PinScope), Result<FetchedPin, PinError>)>> = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let work = &work;
+                let results = &results;
+                s.spawn(move || {
+                    loop {
+                        let next = work.lock().ok().and_then(|mut q| q.pop_front());
+                        let Some(((url, oid, scope), need_signed)) = next else {
+                            break;
+                        };
+                        let res = fetch_and_compute(&url, oid, scope, need_signed);
+                        if let Ok(mut out) = results.lock() {
+                            out.push(((url, oid, scope), res));
+                        }
+                    }
+                });
+            }
+        });
+        if let Ok(done) = results.into_inner() {
+            for (k, v) in done {
+                self.0.insert(k, v);
+            }
+        }
+    }
+
     fn get_or_fetch(&mut self, url: &str, oid: GitOid, scope: PinScope, need_signed_tag: bool) -> Result<&FetchedPin, PinError> {
         let key = (url.to_owned(), oid, scope);
-        let need_fetch = self.0.get(&key).is_none_or(|hit| need_signed_tag && hit.tag_status.is_none());
+        let need_fetch = match self.0.get(&key) {
+            Some(Ok(hit)) => need_signed_tag && hit.tag_status.is_none(),
+            Some(Err(_)) => false,
+            None => true,
+        };
         if need_fetch {
-            let fetched = fetch_and_compute(url, oid, scope, need_signed_tag)?;
+            let fetched = fetch_and_compute(url, oid, scope, need_signed_tag);
             self.0.insert(key.clone(), fetched);
         }
-        Ok(self.0.get(&key).expect("just inserted or verified present"))
+        match self.0.get(&key).expect("just inserted or verified present") {
+            Ok(hit) => Ok(hit),
+            Err(e) => Err(e.clone()),
+        }
     }
 
     fn unique_commits(&self) -> usize {
-        self.0.keys().map(|(u, o, _)| (u.as_str(), *o)).collect::<BTreeSet<_>>().len()
+        self.0.iter().filter(|(_, v)| v.is_ok()).map(|((u, o, _), _)| (u.as_str(), *o)).collect::<BTreeSet<_>>().len()
     }
 }
 
@@ -480,6 +536,21 @@ pub fn verify_pins(
     }
 
     let mut computed = PinFetchCache::default();
+    let prefetch_reqs: Vec<_> = tasks
+        .iter()
+        .flat_map(|t| {
+            let need_signed = !t.signed_layers.is_empty();
+            let mut v = Vec::new();
+            if let Some(le) = t.expected_lock {
+                v.push((t.url.clone(), t.oid, le.scope, need_signed && le.scope == t.scope));
+            }
+            if need_signed {
+                v.push((t.url.clone(), t.oid, t.scope, true));
+            }
+            v
+        })
+        .collect();
+    computed.prefetch(prefetch_reqs);
     let mut verified_lines: Vec<String> = Vec::new();
     let mut verified_logged: BTreeSet<(String, GitOid)> = BTreeSet::new();
     let mut verified = 0usize;
@@ -610,6 +681,7 @@ pub fn lock_pins(
     let effective_unlisted = opts.effective_unlisted(layers);
     let mut unpinned_errors = ErrorCollector::default();
 
+    let mut lock_plan: Vec<(String, GitOid, PinScope, String)> = Vec::new();
     for wf in workflow_files {
         for pin in parse_workflow_file(wf).map_err(PinError::policy)? {
             let policy = RepoPolicy::resolve(&pin.repo, layers, opts.full_history);
@@ -635,42 +707,59 @@ pub fn lock_pins(
                 continue;
             }
             workflow_repos.insert(pin.repo.clone());
-            let key = (pin.repo.clone(), oid);
-            let scope = policy.scope;
             let url = resolve_remote_url(&pin.repo, opts).map_err(PinError::policy)?;
-            let fetched_digest = computed.get_or_fetch(&url, oid, scope, false)?.digest;
-            checked += 1;
-
-            let entry = LockEntry { scope, digest: fetched_digest };
-            if let Some(&prev) = existing.get(&key) {
-                // Always verify against the previously recorded scope even when upgrading scope!
-                let observed_prev = if prev.scope == entry.scope { entry.digest } else { computed.get_or_fetch(&url, oid, prev.scope, false)?.digest };
-                if observed_prev != prev.digest {
-                    return Err(PinError::collision(format!(
-                        "COLLISION / DIGEST MISMATCH: refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",
-                        lockfile_path.display(),
-                        pin.repo,
-                        oid.to_hex(),
-                        prev.scope.as_str(),
-                        to_hex(&prev.digest),
-                        prev.scope.as_str(),
-                        to_hex(&observed_prev),
-                    )));
-                }
-                if prev.scope == PinScope::Commit && entry.scope == PinScope::Tree {
-                    return Err(PinError::policy(format!(
-                        "refusing to downgrade `{}` entry for `{}@{}` from `commit` to `tree` (pass `--full-history` or set `pin {} commit`)",
-                        lockfile_path.display(),
-                        pin.repo,
-                        oid.to_hex(),
-                        pin.repo
-                    )));
-                }
-            }
-            desired.insert(key, entry);
+            lock_plan.push((pin.repo, oid, policy.scope, url));
         }
     }
     unpinned_errors.finish()?;
+
+    let lock_prefetch: Vec<_> = lock_plan
+        .iter()
+        .flat_map(|(repo, oid, scope, url)| {
+            let mut v = vec![(url.clone(), *oid, *scope, false)];
+            if let Some(&prev) = existing.get(&(repo.clone(), *oid))
+                && prev.scope != *scope
+            {
+                v.push((url.clone(), *oid, prev.scope, false));
+            }
+            v
+        })
+        .collect();
+    computed.prefetch(lock_prefetch);
+
+    for (repo, oid, scope, url) in lock_plan {
+        let key = (repo.clone(), oid);
+        let fetched_digest = computed.get_or_fetch(&url, oid, scope, false)?.digest;
+        checked += 1;
+
+        let entry = LockEntry { scope, digest: fetched_digest };
+        if let Some(&prev) = existing.get(&key) {
+            // Always verify against the previously recorded scope even when upgrading scope!
+            let observed_prev = if prev.scope == entry.scope { entry.digest } else { computed.get_or_fetch(&url, oid, prev.scope, false)?.digest };
+            if observed_prev != prev.digest {
+                return Err(PinError::collision(format!(
+                    "COLLISION / DIGEST MISMATCH: refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",
+                    lockfile_path.display(),
+                    repo,
+                    oid.to_hex(),
+                    prev.scope.as_str(),
+                    to_hex(&prev.digest),
+                    prev.scope.as_str(),
+                    to_hex(&observed_prev),
+                )));
+            }
+            if prev.scope == PinScope::Commit && entry.scope == PinScope::Tree {
+                return Err(PinError::policy(format!(
+                    "refusing to downgrade `{}` entry for `{}@{}` from `commit` to `tree` (pass `--full-history` or set `pin {} commit`)",
+                    lockfile_path.display(),
+                    repo,
+                    oid.to_hex(),
+                    repo
+                )));
+            }
+        }
+        desired.insert(key, entry);
+    }
 
     // Preserve standalone lockfile entries for repositories not rewritten by scanned workflows.
     for (k, &v) in &existing {

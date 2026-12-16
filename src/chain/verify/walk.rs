@@ -5,11 +5,12 @@ use super::{CommitmentStatus, VerifiedCommitInfo, WalkScratch, header_mismatch};
 use crate::canonical::{B3Digest, ContextKeys, H3Digest, build_canonical_commit, build_canonical_commit_v3, hash_with_context_key};
 use crate::chain::cache::{CommitMemo, Value};
 use crate::chain::hash::{GitlinkLookup, compute_tree_digest_with_lookup, ensure_oid_matches_repo, scan_tree_gitlink_coverage};
-use crate::chain::links::{SelectedTreeMap, TreeCoverage, select_tree_map};
+use crate::chain::links::{Evidence, LinkRecord, SelectedTreeMap, TreeCoverage, select_tree_map};
 use crate::chain::parse::{ParseView, parse_commit_detailed};
 use crate::chain::{ChainError, CommitClassOid, DigestCache, GitlinkOidMap, LinkReport, ParentCoverage};
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind};
 use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
 
 // Bound retained bodies across *all* pending frames. Re-read and compare the
 // exact object on the way back up if a deep history would exceed the budget.
@@ -64,6 +65,7 @@ struct Pending {
     graft: bool,
     measure: Option<(Body, B3Digest)>,
     expected_h1: Option<Vec<B3Digest>>,
+    open_records: Vec<LinkRecord>,
     info: Option<VerifiedCommitInfo>,
 }
 
@@ -77,10 +79,12 @@ impl Pending {
         scratch: &mut WalkScratch,
         room: &mut usize,
     ) -> Result<(), ChainError> {
-        let Self { parents, graft, measure, expected_h1, mut info } = self;
+        let Self { parents, graft, measure, expected_h1, open_records, mut info } = self;
         let mut h1 = Vec::new();
         let mut h3 = Vec::new();
         let mut blocked = None;
+        let mut inherited_single: Option<Rc<Evidence>> = None;
+        let mut merged_claims: Option<Evidence> = None;
         if graft {
             if let Some(i) = &mut info {
                 i.reachable_grafts.insert(oid);
@@ -95,6 +99,19 @@ impl Pending {
                     let checked = parent.verified().ok_or_else(|| ChainError::malformed("unverified parent"))?;
                     i.reachable_grafts.extend(&checked.reachable_grafts);
                     i.closed &= checked.closed;
+                    if let Some(pc) = &checked.open_claims {
+                        if let Some(m) = &mut merged_claims {
+                            m.merge_from(pc)?;
+                        } else if let Some(prev) = &inherited_single {
+                            if !Rc::ptr_eq(prev, pc) && prev != pc {
+                                let mut m = (**prev).clone();
+                                m.merge_from(pc)?;
+                                merged_claims = Some(m);
+                            }
+                        } else {
+                            inherited_single = Some(Rc::clone(pc));
+                        }
+                    }
                     if measure.is_some()
                         && let Some(d) = checked.links.digest
                     {
@@ -152,6 +169,50 @@ impl Pending {
             if i.links.verified() {
                 i.status = CommitmentStatus::Verified;
             }
+            // Capture bounded ancestral unresolved claims (`g=` submodule assertions or copied
+            // v3 headers) so descendant commits stay checkpointable without losing conflict checks.
+            if i.closed {
+                if merged_claims.is_none() && open_records.is_empty() {
+                    if let Some(rc) = inherited_single {
+                        // Fast O(1) path: reuse parent's Rc<Evidence> when this commit resolves
+                        // none of its keys (true for 99.9% of commits atop a submodule/copied ancestor).
+                        let mut ev = (*rc).clone();
+                        ev.retain_unresolved(cache, &scratch.done);
+                        if let Some(d) = i.links.digest {
+                            ev.check_commit(oid, d)?;
+                        }
+                        if ev == *rc {
+                            i.open_claims = Some(rc);
+                        } else if !ev.is_empty() {
+                            if ev.to_sealed().is_some() {
+                                i.open_claims = Some(Rc::new(ev));
+                            } else {
+                                i.closed = false;
+                            }
+                        }
+                    }
+                } else {
+                    let mut ev = merged_claims.unwrap_or_else(|| inherited_single.as_ref().map(|r| (**r).clone()).unwrap_or_default());
+                    for rec in &open_records {
+                        ev.add_ref(oid, rec)?;
+                    }
+                    ev.retain_unresolved(cache, &scratch.done);
+                    if let Some(d) = i.links.digest {
+                        ev.check_commit(oid, d)?;
+                    }
+                    if !ev.is_empty() {
+                        if let Some(rc) = inherited_single
+                            && ev == *rc
+                        {
+                            i.open_claims = Some(rc);
+                        } else if ev.to_sealed().is_some() {
+                            i.open_claims = Some(Rc::new(ev));
+                        } else {
+                            i.closed = false;
+                        }
+                    }
+                }
+            }
             if !scratch.done.contains_key(&oid) {
                 if i.status == CommitmentStatus::Verified {
                     scratch.carrying_commits += 1;
@@ -181,7 +242,9 @@ pub(super) fn walk(
     let mut stack = vec![(*tip, Step::Enter(demand))];
     let mut room = MAX_METADATA_OBJECT_BYTES;
     let mut active = HashSet::new();
+    let mut prior_claims = cache.prior_claims.clone();
     let mut observations = cache.pending.clone();
+    observations.merge_from(&prior_claims)?;
     let empty = GitlinkOidMap::new();
     while let Some((oid, step)) = stack.pop() {
         let requested = match step {
@@ -199,6 +262,12 @@ pub(super) fn walk(
             && (requested == Demand::Historical || m.verified().is_some())
             && (requested == Demand::Coverage || !matches!(m.value(), Value::CoverageOnly))
         {
+            if requested != Demand::Historical
+                && let Some(rc) = m.verified().and_then(|v| v.open_claims.as_ref())
+            {
+                observations.merge_from(rc)?;
+                prior_claims.merge_from(rc)?;
+            }
             continue;
         }
         if !active.insert(oid) {
@@ -256,8 +325,12 @@ pub(super) fn walk(
             (Some(d1), tree_cov, cov)
         };
         let links = LinkReport::plan(&parsed, &records, tree_coverage);
-        let closed = records.is_empty() || (links.current && records[0].gitlinks.is_empty());
+        let needs_open = !(records.is_empty() || (links.current && records[0].gitlinks.is_empty()));
+        let mut open_records = Vec::new();
         for record in records {
+            if needs_open {
+                open_records.push(record.clone());
+            }
             observations.add(oid, record)?;
         }
         let mut unknown = parsed.unknown_algorithms;
@@ -279,7 +352,8 @@ pub(super) fn walk(
             status,
             reachable_grafts: BTreeSet::new(),
             tip_submodules,
-            closed,
+            closed: true,
+            open_claims: None,
             unknown_companion_algorithms: unknown,
         });
         let pos = stack.len();
@@ -288,10 +362,12 @@ pub(super) fn walk(
             stack.extend(parsed.parents.iter().rev().map(|&p| (p, Step::Enter(next))));
         }
         let measure = h1.map(|t| (Body::save(parsed.raw, &mut room), t));
-        stack[pos].1 = Step::Exit(Pending { parents: parsed.parents, graft: is_graft, measure, expected_h1, info });
+        stack[pos].1 = Step::Exit(Pending { parents: parsed.parents, graft: is_graft, measure, expected_h1, open_records, info });
     }
     if demand != Demand::Historical {
-        scratch.pending = Some(observations.reconcile(repo, ctx, cache, &scratch.done)?);
+        let reconciled = observations.reconcile(repo, ctx, cache, &scratch.done)?;
+        scratch.pending = Some(reconciled.subtract_identical(&prior_claims));
+        scratch.prior_claims = Some(prior_claims);
     }
     Ok(())
 }

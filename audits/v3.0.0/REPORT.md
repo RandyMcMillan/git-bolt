@@ -86,7 +86,7 @@ Every finding raised across all 21 completed reports was verified at primary sou
 | `p1` | Neon | `F4` | Low | **`FIXED`** | Covered by `src/hex.rs` case-insensitive versioned pin rejection (see Fable `P1-03`). |
 | `p1` | Astra | `P1-001` | Medium | **`FIXED`** | `insert_link_record` rejects bodyless commits lacking a trailing LF at EOF instead of emitting an unterminated record. |
 | `p2` | Fable | `M1` | Medium | **`FIXED`** | `load_tree_frame` now runs `validate_sorted_unique` unconditionally and `verify_commit_v3_with_pin` threads `allow_shallow` and rejects `shallow_boundary_hit`. |
-| `p2` | Fable | `M2` | Medium | **`ACCEPTED-LIMIT`** | Link-closed `GBFR` v3 checkpoints deliberately require a complete link-closed chain with zero unresolved claims; incomplete histories safely fall back to full walk. |
+| `p2` | Fable | `M2` | Medium | **`FIXED`** | Extended `GBFR` v4 frontier checkpoints with a bounded, deduplicated per-ancestry `ClaimSet` table (`claims_id`), so commits descending from v3 `g=` submodule assertions or copied v3 headers stay checkpointed in `O(1)` without cross-branch bleed while still catching any contradiction with exit 2. |
 | `p2` | Fable | `M3` | Medium | **`FIXED`** | `compute_tree_digest_with_lookup` reuses gitlink-free plain `TreeMemo` entries (`legacy_gitlinks == 0`) under overlay gitlink maps. |
 | `p2` | Fable | `M4` | Medium | **`FIXED`** | `verify_submodules_for_commit` returns `ChainError::incomplete` (exit 1) rather than collision (exit 2) for checkout-state / ambiguity errors. |
 | `p2` | Fable | `L1` | Low | **`FIXED`** | Shallow legacy submodules are no longer counted as independently verified. |

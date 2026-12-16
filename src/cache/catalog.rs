@@ -10,25 +10,91 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 
-const CONTEXT: &str = "git-bolt frontier page v3";
+const CONTEXT: &str = "git-bolt frontier page v4";
 const FANOUT: usize = 128;
-const PAGE_LIMIT: usize = 1 + FANOUT * (32 + 1 + 32 + 32 + 2 + 8);
+const PAGE_LIMIT: usize = 1 + FANOUT * (32 + 1 + 32 + 32 + 2 + 8 + 8 + 4);
 const MAX_RECORDS: usize = 3_000_000;
-// Conservative writer cap so even an all-commit SHA-256 run (107 B/row + index pages) fits MAX_BYTES.
-const MAX_WRITE_RECORDS: usize = 2_400_000;
+// Conservative writer cap so even an all-commit SHA-256 run (119 B/row + index pages) fits MAX_BYTES.
+const MAX_WRITE_RECORDS: usize = 2_000_000;
 const MAX_BYTES: u64 = 256 << 20;
 const HOT: usize = 256;
 const RUNS: usize = 4;
 const MAX_LEVEL: u8 = 3; // 128^4 records
 
-/// Only closed histories can supply a commit checkpoint. The two IDs have
-/// separate slots even where their numerical values happen to coincide.
+/// Canonical unresolved v3 `bolt-links` claim carried by a checkpointed commit's ancestry.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub(crate) enum SealedClaim {
+    Commit { id: GitOid, carrier: GitOid, is_gitlink: bool, digest: H3Digest },
+    Tree { id: GitOid, carrier: GitOid, gitlinks: BTreeMap<GitOid, H3Digest>, digest: H3Digest },
+}
+
+impl SealedClaim {
+    pub(super) fn encode(&self, out: &mut Vec<u8>) -> Option<()> {
+        match self {
+            Self::Commit { id, carrier, is_gitlink, digest } => {
+                out.push(1);
+                out.extend_from_slice(id.as_bytes());
+                out.extend_from_slice(carrier.as_bytes());
+                out.push(u8::from(*is_gitlink));
+                out.extend_from_slice(digest.as_bytes());
+            }
+            Self::Tree { id, carrier, gitlinks, digest } => {
+                out.push(2);
+                out.extend_from_slice(id.as_bytes());
+                out.extend_from_slice(carrier.as_bytes());
+                put_u32_count(out, gitlinks.len())?;
+                for (sub_id, sub_h3) in gitlinks {
+                    out.extend_from_slice(sub_id.as_bytes());
+                    out.extend_from_slice(sub_h3.as_bytes());
+                }
+                out.extend_from_slice(digest.as_bytes());
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn decode(r: &mut Reader<'_>, fmt: ObjectFormat, max_gitlinks: usize) -> Option<Self> {
+        match r.arr::<1>()?[0] {
+            1 => {
+                let id = r.oid(fmt)?;
+                let carrier = r.oid(fmt)?;
+                let is_gitlink = match r.arr::<1>()?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                let digest = H3Digest::from_bytes(r.arr()?);
+                Some(Self::Commit { id, carrier, is_gitlink, digest })
+            }
+            2 => {
+                let id = r.oid(fmt)?;
+                let carrier = r.oid(fmt)?;
+                let count = r.count(max_gitlinks)?;
+                let mut gitlinks = BTreeMap::new();
+                for _ in 0..count {
+                    let sub_id = r.oid(fmt)?;
+                    let sub_h3 = H3Digest::from_bytes(r.arr()?);
+                    if gitlinks.insert(sub_id, sub_h3).is_some() {
+                        return None;
+                    }
+                }
+                let digest = H3Digest::from_bytes(r.arr()?);
+                Some(Self::Tree { id, carrier, gitlinks, digest })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Verified checkpoints store H1 and H3 digests separately alongside an optional
+/// 1-based index (`claims_id`, `0` = empty) into the manifest's deduplicated
+/// ancestral unresolved-claim table (`g=` submodule assertions or copied v3 headers).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Fact {
-    Plain(B3Digest, H3Digest, usize),
-    Carrying(B3Digest, H3Digest, usize),
-    Named(B3Digest, H3Digest, usize),
-    Tree(B3Digest, usize, usize), // digest, height, legacy gitlink count
+    Plain(B3Digest, H3Digest, usize, u32),
+    Carrying(B3Digest, H3Digest, usize, u32),
+    Named(B3Digest, H3Digest, usize, usize, u32), // h1, h3, legacy_gitlinks, asserted_gitlinks, claims_id
+    Tree(B3Digest, usize, usize),                 // digest, height, legacy gitlink count
     Blob(B3Digest),
 }
 
@@ -40,18 +106,27 @@ impl Fact {
         }
     }
 
+    pub(super) fn claims_id(self) -> u32 {
+        match self {
+            Self::Plain(_, _, _, c) | Self::Carrying(_, _, _, c) | Self::Named(_, _, _, _, c) => c,
+            Self::Tree(..) | Self::Blob(..) => 0,
+        }
+    }
+
     fn encode(self, out: &mut Vec<u8>) {
-        let (tag, digest, h3, height, links) = match self {
-            Self::Plain(d, h3, n) => (1, d, Some(h3), 0, n),
-            Self::Carrying(d, h3, n) => (2, d, Some(h3), 0, n),
+        let (tag, digest, commit_extra, height, links) = match self {
+            Self::Plain(d, h3, n, c) => (1, d, Some((h3, 0usize, c)), 0, n),
+            Self::Carrying(d, h3, n, c) => (2, d, Some((h3, 0usize, c)), 0, n),
             Self::Tree(d, h, n) => (3, d, None, h, n),
             Self::Blob(d) => (4, d, None, 0, 0),
-            Self::Named(d, h3, n) => (5, d, Some(h3), 0, n),
+            Self::Named(d, h3, n, a, c) => (5, d, Some((h3, a, c)), 0, n),
         };
         out.push(tag);
         out.extend_from_slice(&digest);
-        if let Some(d) = h3 {
-            out.extend_from_slice(d.as_bytes());
+        if let Some((h3, asserted, claims_id)) = commit_extra {
+            out.extend_from_slice(h3.as_bytes());
+            out.extend_from_slice(&(asserted as u64).to_le_bytes());
+            out.extend_from_slice(&claims_id.to_le_bytes());
         }
         out.extend_from_slice(&(height as u16).to_le_bytes()); // MAX_TREE_DEPTH = 4096
         out.extend_from_slice(&(links as u64).to_le_bytes());
@@ -60,15 +135,22 @@ impl Fact {
     fn decode(r: &mut Reader<'_>) -> Option<Self> {
         let tag = r.arr::<1>()?[0];
         let dig = r.arr()?;
-        let h3 = if matches!(tag, 1 | 2 | 5) { Some(H3Digest::from_bytes(r.arr()?)) } else { None };
+        let commit_extra = if matches!(tag, 1 | 2 | 5) {
+            let h3 = H3Digest::from_bytes(r.arr()?);
+            let asserted = usize::try_from(r.u64()?).ok()?;
+            let claims_id = r.u32()?;
+            Some((h3, asserted, claims_id))
+        } else {
+            None
+        };
         let height = usize::from(r.u16()?);
         let links = usize::try_from(r.u64()?).ok()?;
-        match (tag, height, links) {
-            (1, 0, n) => Some(Self::Plain(dig, h3?, n)),
-            (2, 0, n) => Some(Self::Carrying(dig, h3?, n)),
-            (5, 0, n) => Some(Self::Named(dig, h3?, n)),
-            (3, 1..=MAX_TREE_DEPTH, n) => Some(Self::Tree(dig, height, n)),
-            (4, 0, 0) => Some(Self::Blob(dig)),
+        match (tag, height, links, commit_extra) {
+            (1, 0, n, Some((h3, 0, c))) => Some(Self::Plain(dig, h3, n, c)),
+            (2, 0, n, Some((h3, 0, c))) => Some(Self::Carrying(dig, h3, n, c)),
+            (5, 0, n, Some((h3, a, c))) => Some(Self::Named(dig, h3, n, a, c)),
+            (3, 1..=MAX_TREE_DEPTH, n, None) => Some(Self::Tree(dig, height, n)),
+            (4, 0, 0, None) => Some(Self::Blob(dig)),
             _ => None,
         }
     }

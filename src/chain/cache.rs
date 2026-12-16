@@ -3,10 +3,11 @@
 
 use super::links::Evidence;
 use super::verify::{ClosedStamp, VerifiedCommitInfo};
-use crate::cache::{Fact, HookCache, Scope};
+use crate::cache::{Fact, HookCache, MAX_CLAIM_SETS, Scope, SealedClaim};
 use crate::canonical::B3Digest;
 use crate::git::{GitOid, GitRepo, ObjKind, Oid};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PlainTreeMemo {
@@ -70,6 +71,8 @@ pub struct DigestCache {
     pub(super) commits: HashMap<GitOid, CommitMemo>,
     backing: Option<HookCache>,
     pub(super) pending: Evidence,
+    pub(super) prior_claims: Evidence,
+    loaded_claim_sets: HashMap<u32, Rc<Evidence>>,
     pub(super) coverage_trial: bool,
     pub(super) preloaded: Option<(GitOid, Vec<u8>)>,
 }
@@ -82,6 +85,8 @@ impl DigestCache {
             commits: HashMap::new(),
             backing: None,
             pending: Evidence::default(),
+            prior_claims: Evidence::default(),
+            loaded_claim_sets: HashMap::new(),
             coverage_trial: false,
             preloaded: None,
         }
@@ -102,13 +107,25 @@ impl DigestCache {
     }
 
     pub(super) fn load_cut(&mut self, oid: &GitOid) {
-        let (d, h3, legacy, stamp) = match self.lookup(oid) {
-            Some(Fact::Carrying(d, h3, n)) => (d, h3, n, ClosedStamp::Legacy),
-            Some(Fact::Named(d, h3, n)) => (d, h3, n, ClosedStamp::Named),
-            Some(Fact::Plain(d, h3, n)) => (d, h3, n, ClosedStamp::Plain),
+        let (d, h3, legacy, asserted, claims_id, stamp) = match self.lookup(oid) {
+            Some(Fact::Carrying(d, h3, n, c)) => (d, h3, n, 0, c, ClosedStamp::Legacy),
+            Some(Fact::Named(d, h3, n, a, c)) => (d, h3, n, a, c, ClosedStamp::Named),
+            Some(Fact::Plain(d, h3, n, c)) => (d, h3, n, 0, c, ClosedStamp::Plain),
             _ => return,
         };
-        self.commits.insert(*oid, CommitMemo::Cut(d, VerifiedCommitInfo::complete(legacy, stamp, h3)));
+        let open_claims = if claims_id == 0 {
+            None
+        } else if let Some(cached) = self.loaded_claim_sets.get(&claims_id) {
+            Some(Rc::clone(cached))
+        } else {
+            let Some(HookCache::Frontier(f)) = &self.backing else { return };
+            let Some(sealed) = f.claim_set(claims_id) else { return };
+            let Some(ev) = Evidence::from_sealed(sealed) else { return };
+            let rc = Rc::new(ev);
+            self.loaded_claim_sets.insert(claims_id, Rc::clone(&rc));
+            Some(rc)
+        };
+        self.commits.insert(*oid, CommitMemo::Cut(d, VerifiedCommitInfo::complete(legacy, asserted, stamp, h3, open_claims)));
     }
 
     pub(super) fn get_verified(&self, oid: &GitOid) -> Option<&VerifiedCommitInfo> {
@@ -135,17 +152,49 @@ impl DigestCache {
 
     /// Consume this operation, prioritizing cuts over trees and blobs when
     /// a run fills up. Digest-only, incomplete and restored entries stay out.
-    pub(crate) fn into_hook(self) -> Option<(HookCache, impl Iterator<Item = (GitOid, Fact)>)> {
-        let commits = self.commits.into_iter().filter_map(|(oid, m)| match m {
-            CommitMemo::Checked(Value::Known(d), info) => Some((oid, info.fact(d)?)),
-            _ => None,
-        });
-        let trees = self.trees.into_iter().filter_map(|(oid, m)| match m {
-            TreeMemo::Computed(m) => Some((oid, Fact::Tree(m.digest?, m.height, m.legacy_gitlinks))),
-            TreeMemo::Cut(_) => None,
-        });
-        let blobs = self.blobs.into_iter().map(|(oid, d)| (oid, Fact::Blob(d)));
-        Some((self.backing?, commits.chain(trees).chain(blobs)))
+    pub(crate) fn into_hook(self) -> Option<(HookCache, Vec<(GitOid, Fact)>, Vec<Vec<SealedClaim>>)> {
+        let backing = self.backing?;
+        let mut claim_sets: Vec<Vec<SealedClaim>> = match &backing {
+            HookCache::Frontier(f) => f.existing_claim_sets().to_vec(),
+            HookCache::Blobs { .. } => Vec::new(),
+        };
+        let mut claim_index: HashMap<Vec<SealedClaim>, u32> = claim_sets.iter().enumerate().map(|(i, s)| (s.clone(), (i + 1) as u32)).collect();
+
+        let mut facts = Vec::new();
+        for (oid, m) in self.commits {
+            let CommitMemo::Checked(Value::Known(d), info) = m else { continue };
+            let claims_id = match &info.open_claims {
+                None => 0,
+                Some(ev) if ev.is_empty() => 0,
+                Some(ev) => {
+                    let Some(sealed) = ev.to_sealed() else { continue };
+                    if let Some(&id) = claim_index.get(&sealed) {
+                        id
+                    } else if claim_sets.len() < MAX_CLAIM_SETS {
+                        let id = (claim_sets.len() + 1) as u32;
+                        claim_sets.push(sealed.clone());
+                        claim_index.insert(sealed, id);
+                        id
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            if let Some(fact) = info.fact(d, claims_id) {
+                facts.push((oid, fact));
+            }
+        }
+        for (oid, m) in self.trees {
+            if let TreeMemo::Computed(m) = m
+                && let Some(d) = m.digest
+            {
+                facts.push((oid, Fact::Tree(d, m.height, m.legacy_gitlinks)));
+            }
+        }
+        for (oid, d) in self.blobs {
+            facts.push((oid, Fact::Blob(d)));
+        }
+        Some((backing, facts, claim_sets))
     }
 
     pub(super) fn write_stamp(&mut self, repo: &GitRepo, bytes: &[u8]) -> Result<GitOid, super::ChainError> {
@@ -170,8 +219,8 @@ impl DigestCache {
     }
 
     pub(crate) fn persist_stamp(self) {
-        if let Some((cache, facts)) = self.into_hook() {
-            cache.publish(None, facts);
+        if let Some((cache, facts, claim_sets)) = self.into_hook() {
+            cache.publish(None, facts.into_iter(), claim_sets);
         }
     }
 

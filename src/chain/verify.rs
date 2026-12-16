@@ -221,40 +221,37 @@ pub(super) struct VerifiedCommitInfo {
     unknown_companion_algorithms: Vec<String>,
     reachable_grafts: BTreeSet<GitOid>,
     pub(super) tip_submodules: SubmoduleCoverage,
-    // Every named observation in this entire subtree was resolved by its own
-    // direct links. A later walk cannot inherit any hidden, detached claims.
+    // Every named observation in this subtree was either resolved by direct
+    // links or captured cleanly in `open_claims` (bounded for manifest storage).
     closed: bool,
+    pub(super) open_claims: Option<std::rc::Rc<Evidence>>,
 }
 
 impl VerifiedCommitInfo {
-    pub(super) fn fact(&self, digest: B3Digest) -> Option<Fact> {
-        if !self.closed
-            || !self.reachable_grafts.is_empty()
-            || !self.unknown_companion_algorithms.is_empty()
-            || self.tip_submodules.asserted_blake3_gitlinks != 0
-            || self.tip_submodules.verified_submodules != 0
-        {
+    pub(super) fn fact(&self, digest: B3Digest, claims_id: u32) -> Option<Fact> {
+        if !self.closed || !self.reachable_grafts.is_empty() || !self.unknown_companion_algorithms.is_empty() || self.tip_submodules.verified_submodules != 0 {
             return None;
         }
         let n = self.tip_submodules.legacy_sha1_gitlinks;
+        let a = self.tip_submodules.asserted_blake3_gitlinks;
         let h3 = self.links.digest?;
         match self.status {
-            CommitmentStatus::Absent => Some(Fact::Plain(digest, h3, n)),
-            CommitmentStatus::Verified if self.links.verified() => Some(Fact::Named(digest, h3, n)),
-            CommitmentStatus::Verified if self.links.legacy_verified => Some(Fact::Carrying(digest, h3, n)),
+            CommitmentStatus::Absent if a == 0 => Some(Fact::Plain(digest, h3, n, claims_id)),
+            CommitmentStatus::Verified if self.links.verified() => Some(Fact::Named(digest, h3, n, a, claims_id)),
+            CommitmentStatus::Verified if self.links.legacy_verified && a == 0 => Some(Fact::Carrying(digest, h3, n, claims_id)),
             _ => None,
         }
     }
 
     // Only hook-internal sessions can take this shortcut. Public reports always
     // read the actual carrier so they can enumerate its individual links.
-    pub(super) fn complete(n: usize, stamp: ClosedStamp, h3: H3Digest) -> Self {
+    pub(super) fn complete(n: usize, asserted: usize, stamp: ClosedStamp, h3: H3Digest, open_claims: Option<std::rc::Rc<Evidence>>) -> Self {
         let (legacy, named) = match stamp {
             ClosedStamp::Plain => (false, false),
             ClosedStamp::Legacy => (true, false),
             ClosedStamp::Named => (false, true),
         };
-        let cov = SubmoduleCoverage { legacy_sha1_gitlinks: n, ..Default::default() };
+        let cov = SubmoduleCoverage { legacy_sha1_gitlinks: n, asserted_blake3_gitlinks: asserted, verified_submodules: 0 };
         Self {
             links: LinkReport {
                 digest: Some(h3),
@@ -269,6 +266,7 @@ impl VerifiedCommitInfo {
             reachable_grafts: BTreeSet::new(),
             tip_submodules: cov,
             closed: true,
+            open_claims,
         }
     }
 
@@ -380,6 +378,7 @@ fn chain_err_to_status(e: ChainError) -> Result<CommitmentStatus, StoreError> {
 struct WalkScratch {
     done: HashMap<GitOid, CommitMemo>,
     pending: Option<Evidence>,
+    prior_claims: Option<Evidence>,
     carrying_commits: usize,
     plain_commits: usize,
     tip_unknown: Vec<String>,
@@ -393,6 +392,9 @@ impl WalkScratch {
     fn accept(self, cache: &mut DigestCache) {
         if let Some(pending) = self.pending {
             cache.pending = pending;
+        }
+        if let Some(prior) = self.prior_claims {
+            cache.prior_claims = prior;
         }
         if cache.commits.is_empty() {
             cache.commits = self.done;

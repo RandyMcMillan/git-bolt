@@ -1158,9 +1158,50 @@ fn cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping() 
     let refs = [(plain.as_str(), "refs/heads/orig"), (stamp.as_str(), "refs/heads/main")];
     success(r.hook(&refs, false));
     success(r.hook(&refs, false));
-    r.read_again(&stamp);
+    r.reads(&[]);
     r.oracle(&refs);
     success(r.bolt().args(["check", "HEAD", "--strict", "--verify-submodules"]).output().unwrap());
+
+    // A child commit on top of the g=-stamped submodule commit hits the checkpoint
+    // in O(1) without re-reading ancestors, yet STILL catches a contradicting g= claim!
+    let mut repo = git_bolt::git::GitRepo::open(Some(&r.repo)).unwrap();
+    let (_, raw_stamp) = repo.read_object_oid(&repo.rev_parse_oid(&stamp).unwrap()).unwrap();
+    let stamp_text = String::from_utf8(raw_stamp).unwrap();
+    let g_line = stamp_text.lines().find(|l| l.starts_with("bolt-links ")).unwrap().to_owned();
+    let child_plain = r.git(&["commit-tree", "HEAD^{tree}", "-p", &stamp, "-m", "descendant"]);
+    success(r.hook(&[(child_plain.as_str(), "refs/heads/desc")], false));
+    success(r.hook(&[(child_plain.as_str(), "refs/heads/desc")], false));
+    r.reads(&[]);
+
+    // A new commit carrying the same g= assertion atop the warm checkpoint must NOT
+    // trigger a full-history replay (it reads only the new commit itself, never `stamp`).
+    let tree_hex = r.git(&["rev-parse", "HEAD^{tree}"]);
+    let same_g_raw = format!(
+        "tree {tree_hex}\nparent {child_plain}\nauthor T <t@example.org> 1700000099 +0000\ncommitter T <t@example.org> 1700000099 +0000\n{g_line}\n\nsame sub\n"
+    );
+    let same_g_oid = repo.hash_object_write_oid(git_bolt::git::ObjKind::Commit, same_g_raw.as_bytes()).unwrap().to_hex();
+    success(r.hook(&[(same_g_oid.as_str(), "refs/heads/same-g")], false));
+    // Must read only the new commit and its overlaid tree — never `stamp` or `child_plain` (zero replay!).
+    r.reads(&[&same_g_oid, &tree_hex, &tree_hex]);
+
+    // Forge a contradicting g= digest for the same submodule OID on a descendant commit:
+    // must fail closed with exit 2 even when the parent is served from the warm checkpoint!
+    let needle = format!(" g={sub}:");
+    let pos = g_line.find(&needle).unwrap() + needle.len();
+    let mut forged_line = g_line.into_bytes();
+    forged_line[pos] = if forged_line[pos] == b'0' { b'1' } else { b'0' };
+    let forged_line = String::from_utf8(forged_line).unwrap();
+    let forged_raw = format!(
+        "tree {tree_hex}\nparent {child_plain}\nauthor T <t@example.org> 1700000100 +0000\ncommitter T <t@example.org> 1700000100 +0000\n{forged_line}\n\nforged sub\n"
+    );
+    let forged_oid = repo.hash_object_write_oid(git_bolt::git::ObjKind::Commit, forged_raw.as_bytes()).unwrap().to_hex();
+    let bad = r.hook(&[(forged_oid.as_str(), "refs/heads/forged-desc")], false);
+    assert!(!bad.status.success(), "contradicting g= atop checkpointed submodule ancestor MUST fail");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("conflicting bolt-links observations"),
+        "expected conflicting bolt-links observations, got: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
 }
 
 #[test]

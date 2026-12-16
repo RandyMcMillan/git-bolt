@@ -12,7 +12,7 @@ use crate::git::{GitOid, ObjKind};
 use std::{fs, io::Write, path::Path};
 
 const TRAIL: &str = ".bolt-continuity";
-const LIMIT: usize = 256;
+const LIMIT: usize = 4096;
 const CTX: &str = "git-bolt notebook transitions v1";
 
 fn snapshot(path: &Path, single: bool, cutoff: Cutoff) -> Option<Mark> {

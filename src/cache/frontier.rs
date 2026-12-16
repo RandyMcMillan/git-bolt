@@ -2,7 +2,7 @@
 //! checked object graph still resolves to the same bytes, and the selected
 //! Notebook still covers it. Neither a branch name nor an old Git ID alone
 //! qualifies. Any uncertainty discards the acceleration, not the checks.
-use super::catalog::Catalog;
+use super::catalog::{Catalog, SealedClaim};
 use super::copies::Copies;
 use super::{Fact, FileFingerprint, LooseBudget, MAX_PACKS, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, put_u32_count};
 use super::{MAX_LOOSE_SCAN, loose_path};
@@ -15,15 +15,20 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAGIC: &[u8; 8] = b"GBFR\0\0\0\x03";
-const CONTEXT: &str = "git-bolt verified frontier v3";
-const MAX_MANIFEST: u64 = 3 << 20;
-// A changed timestamp never suffices for reuse. Cap the cost of optional
-// byte witnesses for Git's freshening of already existing packed objects.
-const MAX_PACK_WITNESS_BYTES: u64 = 8 << 30;
-const MAX_LOOSE: usize = 16_384;
+const MAGIC: &[u8; 8] = b"GBFR\0\0\0\x04";
+const CONTEXT: &str = "git-bolt verified frontier v4";
+const MAX_MANIFEST: u64 = 8 << 20;
+// A changed timestamp never suffices for reuse. Eagerly witness packs up to
+// 64 MiB so small repos tolerate Git's pack-mtime freshening without stalling
+// multi-GiB monorepo clones/repacks with full pack reads (large packs remain
+// strictly bound by PackIdentity and fail closed if freshened).
+const MAX_PACK_WITNESS_BYTES: u64 = 64 << 20;
+const MAX_LOOSE: usize = 65_536;
 const MAX_RECENT_BYTES: u64 = 32 << 20;
 const MAX_SPARSE_PROBES: usize = 256;
+pub(crate) const MAX_CLAIM_SETS: usize = 256;
+pub(crate) const MAX_CLAIMS_PER_SET: usize = 64;
+pub(crate) const MAX_GITLINKS_PER_CLAIM: usize = 64;
 
 /// A file is racy until *both* timestamps strictly precede this boundary.
 /// Never use the process clock's finer precision than a whole second. On
@@ -59,7 +64,19 @@ impl Cutoff {
     }
 
     pub(crate) fn stable(self, fp: FileFingerprint) -> bool {
-        fp.dev == self.device && fp.stable_before((self.nanos / Self::BILLION, self.nanos % Self::BILLION))
+        #[cfg(unix)]
+        {
+            fp.dev == self.device && fp.stable_before((self.nanos / Self::BILLION, self.nanos % Self::BILLION))
+        }
+        #[cfg(windows)]
+        {
+            (fp.dev & (1u64 << 63)) != 0 && fp.stable_before((self.nanos / Self::BILLION, self.nanos % Self::BILLION))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = fp;
+            false
+        }
     }
 
     fn encode(self, out: &mut Vec<u8>) {
@@ -82,6 +99,13 @@ fn only_prior_ticks_on_the_same_device_can_skip_file_bytes() {
     assert!(!cutoff.stable(FileFingerprint { mtime_nsec: 3, ..before }), "mtime tie must check bytes");
     assert!(!cutoff.stable(FileFingerprint { mtime_sec: 11, ..before }));
     assert!(!cutoff.stable(FileFingerprint { dev: 5, ..before }));
+    #[cfg(windows)]
+    {
+        let win_old = FileFingerprint { dev: 1u64 << 63, ino: 0, size: 6, mtime_sec: 7, mtime_nsec: 0, ctime_sec: 7, ctime_nsec: 0 };
+        assert!(cutoff.stable(win_old), "windows file > 2s older than cutoff is stable");
+        let win_recent = FileFingerprint { mtime_sec: 9, ctime_sec: 9, ..win_old };
+        assert!(!cutoff.stable(win_recent), "windows file within 2s safety window must check bytes");
+    }
 }
 
 // Check one bucket in an unchanged, previously validated pack index. A
@@ -434,7 +458,42 @@ pub(crate) struct Frontier {
     pub prior: Option<Mark>,
     pub used: bool,
     catalog: Catalog,
+    claim_sets: Vec<Vec<SealedClaim>>,
     new_loose: HashSet<GitOid>,
+}
+
+fn encode_claim_sets(sets: &[Vec<SealedClaim>], out: &mut Vec<u8>) -> Option<()> {
+    if sets.len() > MAX_CLAIM_SETS {
+        return None;
+    }
+    put_u32_count(out, sets.len())?;
+    for set in sets {
+        if set.is_empty() || set.len() > MAX_CLAIMS_PER_SET {
+            return None;
+        }
+        put_u32_count(out, set.len())?;
+        for claim in set {
+            claim.encode(out)?;
+        }
+    }
+    Some(())
+}
+
+fn decode_claim_sets(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Vec<Vec<SealedClaim>>> {
+    let count = r.count(MAX_CLAIM_SETS)?;
+    let mut sets = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = r.count(MAX_CLAIMS_PER_SET)?;
+        if len == 0 {
+            return None;
+        }
+        let mut set = Vec::with_capacity(len);
+        for _ in 0..len {
+            set.push(SealedClaim::decode(r, fmt, MAX_GITLINKS_PER_CLAIM)?);
+        }
+        sets.push(set);
+    }
+    Some(sets)
 }
 
 impl Frontier {
@@ -444,7 +503,7 @@ impl Frontier {
         Some(hash_with_context_key("git-bolt frontier repository v1", &key))
     }
 
-    fn load(common: &Path, fmt: ObjectFormat) -> Option<(Seal, Option<Mark>, Catalog)> {
+    fn load(common: &Path, fmt: ObjectFormat) -> Option<(Seal, Option<Mark>, Catalog, Vec<Vec<SealedClaim>>)> {
         let dir = common.join("bolt-frontier");
         if !is_real_dir(&dir) {
             return None;
@@ -465,10 +524,11 @@ impl Frontier {
             _ => return None,
         };
         let catalog = Catalog::decode(&mut r, fmt)?;
+        let claim_sets = decode_claim_sets(&mut r, fmt)?;
         if !r.is_eof() {
             return None;
         }
-        Some((seal, mark, catalog))
+        Some((seal, mark, catalog, claim_sets))
     }
 
     pub(super) fn open(repo: &GitRepo, scope: super::Scope, reuse: bool) -> Option<Self> {
@@ -489,7 +549,7 @@ impl Frontier {
         // Only a covered generation may omit observations. A stamp or a
         // Notebook-disabled update needs storage evidence alone.
         if reuse
-            && let Some((old, mark, catalog)) = Self::load(common, fmt)
+            && let Some((old, mark, catalog, claim_sets)) = Self::load(common, fmt)
             && (scope == super::Scope::Storage || mark.is_some())
             && let Some((seal, sources)) = Seal::capture(common, &files, cutoff, Some(&old))
         {
@@ -499,7 +559,7 @@ impl Frontier {
             let changed = seal.packs != old.packs
                 || (scope == super::Scope::Notebook && seal.loose != old.loose)
                 || (cutoff != old.cutoff && old.loose.values().any(|(p, _)| !old.cutoff.stable(*p) && cutoff.stable(*p)));
-            return Some(Self { common: common.clone(), fmt, budget, seal, sources, changed, prior: mark, used: false, catalog, new_loose });
+            return Some(Self { common: common.clone(), fmt, budget, seal, sources, changed, prior: mark, used: false, catalog, claim_sets, new_loose });
         }
         let (seal, sources) = Seal::capture(common, &files, cutoff, None)?;
         Some(Self {
@@ -512,6 +572,7 @@ impl Frontier {
             prior: None,
             used: false,
             catalog: Catalog::default(),
+            claim_sets: Vec::new(),
             new_loose: HashSet::new(),
         })
     }
@@ -527,8 +588,23 @@ impl Frontier {
             return None;
         }
         let fact = self.catalog.lookup(&self.common, oid)?;
+        let cid = fact.claims_id() as usize;
+        if cid > self.claim_sets.len() {
+            return None;
+        }
         self.used = true;
         Some(fact)
+    }
+
+    pub(crate) fn claim_set(&self, claims_id: u32) -> Option<&[SealedClaim]> {
+        if claims_id == 0 {
+            return Some(&[]);
+        }
+        self.claim_sets.get(claims_id as usize - 1).map(Vec::as_slice)
+    }
+
+    pub(crate) fn existing_claim_sets(&self) -> &[Vec<SealedClaim>] {
+        &self.claim_sets
     }
 
     /// Under the Notebook lock, never enroll packs or open pack views.
@@ -555,7 +631,7 @@ impl Frontier {
         true
     }
 
-    pub(super) fn publish(mut self, book: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>) -> Option<()> {
+    pub(super) fn publish(mut self, book: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>, claim_sets: Vec<Vec<SealedClaim>>) -> Option<()> {
         // Storage-only operations may consume a marked generation, but
         // must not extend it with unobserved facts or discard its receipt.
         if book.is_none() && self.prior.is_some() {
@@ -568,17 +644,24 @@ impl Frontier {
         if self.seal.loose.len() > self.budget.retain || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?) {
             return None;
         }
+        // Claim sets only grow monotonically within a frontier generation so existing
+        // catalog runs' 1-based claim_set IDs always remain valid.
+        if claim_sets.len() < self.claim_sets.len() || claim_sets.len() > MAX_CLAIM_SETS || claim_sets[..self.claim_sets.len()] != self.claim_sets[..] {
+            return None;
+        }
+        let claims_changed = claim_sets.len() != self.claim_sets.len();
+        self.claim_sets = claim_sets;
         let mut facts = facts.peekable();
         if facts.peek().is_none() {
-            if !self.changed && self.prior == book {
+            if !self.changed && !claims_changed && self.prior == book {
                 return Some(());
             }
         } else {
-            // Reading whole packs buys tolerance of future timestamp changes.
-            // Do that only for a generation with new facts worth preserving.
+            // Reading small packs (<= 64 MiB) buys tolerance of future timestamp changes
+            // without stalling multi-GiB monorepo clones or repacks with full-pack reads.
             let mut budget = MAX_PACK_WITNESS_BYTES;
             for (id, digest) in &mut self.seal.packs {
-                if digest.is_none() {
+                if digest.is_none() && id.pack_fp.size <= MAX_PACK_WITNESS_BYTES {
                     *digest = witness(&index_path(&self.common, id).with_extension("pack"), id.pack_fp, &mut budget);
                 }
             }
@@ -597,6 +680,7 @@ impl Frontier {
             mark.encode(&mut buf);
         }
         self.catalog.encode(&mut buf)?;
+        encode_claim_sets(&self.claim_sets, &mut buf)?;
         let checksum = hash_with_context_key(CONTEXT, &buf);
         buf.extend_from_slice(&checksum);
         if buf.len() as u64 > MAX_MANIFEST

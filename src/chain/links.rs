@@ -302,7 +302,7 @@ impl LinkReport {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Claim {
     carrier: GitOid,
     role: &'static str,
@@ -329,7 +329,7 @@ impl Claim {
 // The profile is always H3; GitOid carries the format. p and g measure the same
 // kind of subject. Trees additionally require the complete, original g map.
 // BTreeMap keeps contradiction/kind-mismatch diagnostics deterministic.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Evidence {
     commits: BTreeMap<GitOid, Claim>,
     trees: BTreeMap<(GitOid, H3GitlinkMap), Claim>,
@@ -356,11 +356,81 @@ impl Evidence {
         self.commits.is_empty() && self.trees.is_empty()
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.commits.len() + self.trees.len()
+    }
+
+    pub(super) fn contains_commit_claim(&self, id: &GitOid, digest: H3Digest) -> bool {
+        self.commits.get(id).is_some_and(|c| c.digest == digest)
+    }
+
+    pub(super) fn contains_tree_claim(&self, id: &GitOid, map: &H3GitlinkMap, digest: H3Digest) -> bool {
+        self.trees.get(&(*id, map.clone())).is_some_and(|c| c.digest == digest)
+    }
+
     pub(super) fn check_commit(&self, id: GitOid, measured: H3Digest) -> Result<(), ChainError> {
         if let Some(claim) = self.commits.get(&id) {
             claim.check(id, measured)?;
         }
         Ok(())
+    }
+
+    pub(super) fn merge_from(&mut self, other: &Self) -> Result<(), ChainError> {
+        for (&id, &claim) in &other.commits {
+            record(&mut self.commits, id, id, claim)?;
+        }
+        for ((id, map), &claim) in &other.trees {
+            record(&mut self.trees, (*id, map.clone()), *id, claim)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn subtract_identical(&self, prior: &Self) -> Self {
+        let mut out = Self::default();
+        for (&id, &claim) in &self.commits {
+            if !prior.contains_commit_claim(&id, claim.digest) {
+                out.commits.insert(id, claim);
+            }
+        }
+        for ((id, map), &claim) in &self.trees {
+            if !prior.contains_tree_claim(id, map, claim.digest) {
+                out.trees.insert((*id, map.clone()), claim);
+            }
+        }
+        out
+    }
+
+    pub(super) fn from_sealed(sealed: &[crate::cache::SealedClaim]) -> Option<Self> {
+        let mut ev = Self::default();
+        for item in sealed {
+            match item {
+                crate::cache::SealedClaim::Commit { id, carrier, is_gitlink, digest } => {
+                    let role = if *is_gitlink { "g" } else { "p" };
+                    record(&mut ev.commits, *id, *id, Claim { carrier: *carrier, role, digest: *digest }).ok()?;
+                }
+                crate::cache::SealedClaim::Tree { id, carrier, gitlinks, digest } => {
+                    record(&mut ev.trees, (*id, gitlinks.clone()), *id, Claim { carrier: *carrier, role: "t", digest: *digest }).ok()?;
+                }
+            }
+        }
+        Some(ev)
+    }
+
+    pub(super) fn to_sealed(&self) -> Option<Vec<crate::cache::SealedClaim>> {
+        if self.len() > crate::cache::MAX_CLAIMS_PER_SET {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.len());
+        for (&id, &claim) in &self.commits {
+            out.push(crate::cache::SealedClaim::Commit { id, carrier: claim.carrier, is_gitlink: claim.role == "g", digest: claim.digest });
+        }
+        for ((id, map), &claim) in &self.trees {
+            if map.len() > crate::cache::MAX_GITLINKS_PER_CLAIM {
+                return None;
+            }
+            out.push(crate::cache::SealedClaim::Tree { id: *id, carrier: claim.carrier, gitlinks: map.clone(), digest: claim.digest });
+        }
+        Some(out)
     }
 
     pub(super) fn add(&mut self, carrier: GitOid, links: LinkRecord) -> Result<(), ChainError> {
@@ -372,6 +442,23 @@ impl Evidence {
         }
         let (id, digest) = links.tree;
         record(&mut self.trees, (id, links.gitlinks), id, Claim { carrier, role: "t", digest })
+    }
+
+    pub(super) fn add_ref(&mut self, carrier: GitOid, links: &LinkRecord) -> Result<(), ChainError> {
+        for &(id, digest) in &links.parents {
+            record(&mut self.commits, id, id, Claim { carrier, role: "p", digest })?;
+        }
+        for (&id, &digest) in &links.gitlinks {
+            record(&mut self.commits, id, id, Claim { carrier, role: "g", digest })?;
+        }
+        let (id, digest) = links.tree;
+        record(&mut self.trees, (id, links.gitlinks.clone()), id, Claim { carrier, role: "t", digest })
+    }
+
+    /// Discharge claims already resolved by objects verified in this walk, returning remaining open claims.
+    pub(super) fn retain_unresolved(&mut self, cache: &DigestCache, done: &HashMap<GitOid, CommitMemo>) {
+        self.commits.retain(|id, _| done.get(id).or_else(|| cache.commits.get(id)).and_then(CommitMemo::verified).and_then(|v| v.links.digest).is_none());
+        self.trees.retain(|(id, _), _| !cache.saw_tree(id));
     }
 
     /// Join only against objects in the checked graph. A detached name never
