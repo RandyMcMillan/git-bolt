@@ -6,7 +6,8 @@ All notable changes to `git-bolt` are documented in this file.
 
 - Opt-in stamping writes only [named `bolt-links` observations](SPEC-v3.md), on both SHA1DC and SHA-256 Git. A header copied by a rebase still describes its original objects. Parent count and order are checked separately from agreement with those named subjects.
 - V3 reads v1/v2 artifacts without relabeling them. Old readers are not supported on new stamps: upgrade required verifiers before enabling the new writer. The read-only default is unchanged.
-- `git bolt id --v3` prints a labeled H3 commit digest; `check --expect` accepts it alongside historical pins. `check --strict-v3` requires a current v3 stamp. `check --json` reports v3 measurements and partial coverage separately from historical H1 values. Earlier profiles, tags, locks and Notebook rows retain H1.
+- **Hooks keep closed checkpoints** (`GBFR` v3 catalog with separate H1 and H3 fields, plus Notebook continuity receipts), replaying without checkpoints whenever a detached v3 observation could name an object behind a cut. Explicit audits remain memory-only.
+- `git bolt id --v3` prints a labeled H3 commit digest; `check --expect` accepts it alongside historical pins (and `+blake3-v3-<hex>` refname pins fail closed rather than silently going unpinned). `check --strict-v3` requires a current v3 stamp; shallow v3 tips report partial coverage rather than "no BLAKE3 headers". `check --json` keeps top-level H1 fields (including H1 submodule counters) separate from the `v3` block. Retained 1.x parsers and gitlink resolvers stay on H1.
 
 ## 2.0.0 — 2026-12-15
 

@@ -6,9 +6,12 @@
 //! an explicit collision report if any already-recorded Git object ID ever
 //! appears with a different canonical 256-bit BLAKE3 digest.
 
+mod continuity;
+pub(crate) use continuity::HookMerge;
+
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
-use crate::chain::VerifySession;
-use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind, parse_tag_target_oid};
+use crate::chain::{VerifySession, peel_target_oid};
+use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind};
 use crate::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use crate::hooks::verify_ref_commit_in_session;
 use std::collections::BTreeMap;
@@ -21,7 +24,6 @@ use std::time::Duration;
 
 const HEADER: &str = "# git-bolt-notebook-v1";
 const MAX_NOTEBOOK_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_TAG_PEEL_DEPTH: usize = 64;
 const NOTEBOOK_RECOVERY_HINT: &str = " (hint: set GIT_BOLT_NOTEBOOK=<writable-dir>, set GIT_BOLT_NO_NOTEBOOK=1, or run `git bolt disable`)";
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -158,7 +160,7 @@ fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: &str) -> Re
 }
 
 /// Read raw bytes of a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` on `NotFound`.
-fn read_bounded_regular_bytes_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read_bounded_regular_bytes_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(file) = open_bounded_regular_file_opt(path, max_bytes, label)? else {
         return Ok(None);
     };
@@ -286,6 +288,22 @@ pub struct ScanReport {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Notebook {
     entries: BTreeMap<GitOid, (ObjKind, B3Digest)>,
+}
+
+/// Compared under the writer lock, but not written yet. A hook can still
+/// discard this merge and repeat a cold walk when the storage check misses.
+struct PreparedMerge {
+    counts: (usize, usize, usize),
+    dirty: Vec<(PathBuf, Notebook)>,
+}
+
+impl PreparedMerge {
+    fn save(self) -> Result<(usize, usize, usize), String> {
+        for (target, nb) in self.dirty {
+            nb.write_validated(&target)?;
+        }
+        Ok(self.counts)
+    }
 }
 
 impl Notebook {
@@ -532,13 +550,21 @@ impl Notebook {
     /// is true, creates no lockfiles so verification works on read-only mounts.
     pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), String> {
         let single_file = Self::is_single_file_path(path);
+        let _lock = if read_only { None } else { Some(Self::write_lock(path, single_file)?) };
+        let prepared = Self::prepare_merge(path, single_file, observed, read_only)?;
+        if read_only { Ok(prepared.counts) } else { continuity::append(path, single_file, prepared) }
+    }
+
+    fn write_lock(path: &Path, single_file: bool) -> Result<FileLock, String> {
+        refuse_symlink(path)?;
+        if single_file { FileLock::acquire(path).map_err(with_notebook_hint) } else { FileLock::acquire(&path.join("notebook")).map_err(with_notebook_hint) }
+    }
+
+    fn prepare_merge(path: &Path, single_file: bool, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<PreparedMerge, String> {
         let targets: Vec<(PathBuf, Vec<(ObjKind, GitOid, B3Digest)>)> = if single_file {
             vec![(path.to_path_buf(), observed.to_vec())]
         } else {
             refuse_symlink(path)?;
-            if !read_only {
-                ensure_private_dir(path).map_err(with_notebook_hint)?;
-            }
             let mut by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest)>> = BTreeMap::new();
             for &(kind, oid, dig) in observed {
                 if kind != ObjKind::Tag {
@@ -546,14 +572,6 @@ impl Notebook {
                 }
             }
             by_shard.into_iter().map(|(b, items)| (path.join(format!("{b:02x}.tsv")), items)).collect()
-        };
-
-        let _lock = if read_only {
-            None
-        } else if single_file {
-            Some(FileLock::acquire(path).map_err(with_notebook_hint)?)
-        } else {
-            Some(FileLock::acquire(&path.join("notebook")).map_err(with_notebook_hint)?)
         };
 
         let mut dirty: Vec<(PathBuf, Notebook)> = Vec::new();
@@ -579,11 +597,7 @@ impl Notebook {
         if !all_errors.is_empty() {
             return Err(all_errors.join("\n"));
         }
-        for (target_path, nb) in &dirty {
-            nb.write_validated(target_path)?;
-        }
-        drop(_lock);
-        Ok((total_added, total_matched, total_persisted))
+        Ok(PreparedMerge { counts: (total_added, total_matched, total_persisted), dirty })
     }
 }
 
@@ -602,34 +616,8 @@ fn read_fetch_head_oids(repo: &GitRepo) -> Result<Vec<GitOid>, String> {
         .collect())
 }
 
-pub(crate) fn peel_tag_chain(repo: &mut GitRepo, start: &GitOid) -> Result<(ObjKind, GitOid), String> {
-    let mut cur = *start;
-    let mut expected_kind: Option<ObjKind> = None;
-    for _ in 0..MAX_TAG_PEEL_DEPTH {
-        // Probe type first without reading full body so huge blob refs never hit metadata size caps.
-        let (kind, _) = repo.object_info_oid(&cur)?;
-        if let Some(exp) = expected_kind {
-            if kind != exp {
-                return Err(format!("tag target {} declared type {} but actual type is {}", cur.to_hex(), exp.as_str(), kind.as_str()));
-            }
-        }
-        if kind != ObjKind::Tag {
-            return Ok((kind, cur));
-        }
-        let (_, raw) = repo.read_object_oid(&cur)?;
-        let (next_oid, declared_kind) = parse_tag_target_oid(&raw, repo.object_format)?;
-        expected_kind = Some(declared_kind);
-        cur = next_oid;
-    }
-    Err(format!("tag chain exceeded depth {MAX_TAG_PEEL_DEPTH}"))
-}
-
 fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(ScanReport, Vec<(ObjKind, GitOid, B3Digest)>), String> {
-    if !allow_shallow && repo.has_shallow_grafts() {
-        return Err("repository is a shallow clone (pass without --no-shallow or unshallow first)".into());
-    }
-
-    let mut refs = crate::hooks::refs_with_detached_head(repo)?;
+    let mut refs = crate::hooks::refs_with_detached_head(repo, allow_shallow)?;
     for oid in read_fetch_head_oids(repo)? {
         match repo.object_info_oid(&oid) {
             Ok(_) => refs.push(("FETCH_HEAD".to_owned(), oid)),
@@ -645,7 +633,7 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
     for (refname, oid) in &refs {
         let safe_ref = sanitize_for_tty(refname);
         let pin = if refname == "FETCH_HEAD" { None } else { extract_blake3_pin_from_refname(refname)? };
-        let (target_kind, target_oid) = peel_tag_chain(repo, oid).map_err(|e| format!("scan ref {safe_ref}: {e}"))?;
+        let (target_kind, target_oid) = peel_target_oid(repo, oid, |_| Ok(())).map_err(|e| format!("scan ref {safe_ref}: {}", e.message))?;
         match target_kind {
             ObjKind::Commit => {
                 let _ = verify_ref_commit_in_session(repo, &ctx, &safe_ref, &target_oid, pin.as_ref(), true, &mut session)?;

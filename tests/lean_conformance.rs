@@ -75,12 +75,9 @@ fn lean_model_canonical_bytes_match_rust() {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("LINK_CURRENT ") {
             let fmt = if oid_len == 40 { ObjectFormat::Sha1 } else { ObjectFormat::Sha256 };
-            let parsed = git_bolt::chain::parse_commit_oid(raw.clone(), fmt).unwrap();
-            let current = match parsed.class {
-                git_bolt::chain::CommitClassOid::Carrying { .. } => true,
-                git_bolt::chain::CommitClassOid::Stale => false,
-                _ => panic!("{id}: expected v3 observations"),
-            };
+            let (parsed, records) = git_bolt::chain::parse_commit_links_oid(raw.clone(), fmt).unwrap();
+            assert_eq!(records.len(), 1);
+            let current = records[0].matches(&parsed);
             assert_eq!(current.to_string(), rest, "{id}: v3 structural coverage");
             link_cases += 1;
         } else if let Some(rest) = line.strip_prefix("TREE_CASE ") {

@@ -69,7 +69,7 @@ To seed the Notebook for repositories you already have on disk, run `git bolt sc
 git bolt verify
 ```
 
-The Notebook records what you saw, not where the next check can stop. A cached digest alone does not tell us which earlier link observations need comparing. Explicit `git bolt verify` and `git bolt scan` read objects afresh rather than using the hook's disk cache.
+The Notebook records what you saw, not where the next check can stop. When the hook can validate the local object store and the Notebook's continuity, it reuses closed checkpoints so ordinary `git branch`, `git commit`, and `git fetch` commands stay near constant time. If a detached v3 observation arrives that could match an object behind a checkpoint, the hook replays the check without checkpoints before accepting the update. Explicit `git bolt verify`, `git bolt check`, `git bolt fsck`, and `git bolt scan` always read objects afresh.
 
 The first time you see an object, the Notebook has nothing to compare it with. If that first copy already carries malware, recording it won't tell you so. A signed release tag gives you an independent point of comparison.
 

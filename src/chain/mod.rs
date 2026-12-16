@@ -2,7 +2,7 @@
 //!
 //! The legacy `blake3` digest API always returns H1, never an unlabelled v3 measurement.
 //! - `links`: v3 named observations, gitlink contexts, and current coverage
-//! - `cache`: per-operation `MemoCache` and optional `DiskCache` (`DigestCache`)
+//! - `cache`: per-operation facts and optional hook checkpoints (`DigestCache`)
 //! - `parse`: `bolt-*` header parsing, commit classification, and `ChainError`
 //! - `hash`: canonical blob, tree, gitlink, and commit digest computation
 //! - `verify`: chain inspection, `VerifySession`, and submodule verification
@@ -15,18 +15,21 @@ mod parse;
 mod stamp;
 mod verify;
 
-use crate::cache::PackDeps;
 use crate::canonical::B3Digest;
 use crate::git::{GitOid, Oid};
-use std::collections::{BTreeMap, HashMap};
+pub(crate) use hash::peel_target_oid;
+use std::collections::BTreeMap;
 
 pub use cache::DigestCache;
 pub use hash::{
     compute_commit_digest, compute_commit_digest_oid, compute_commit_tree_digest_oid, compute_tree_digest, compute_tree_digest_oid, hash_blob_streaming,
-    hash_blob_streaming_oid, peel_to_commit, peel_to_commit_oid, resolve_local_gitlinks, resolve_local_gitlinks_oid,
+    hash_blob_streaming_oid, peel_to_commit, peel_to_commit_oid, resolve_local_gitlinks, resolve_local_gitlinks_oid, resolve_v3_gitlinks_oid,
 };
 pub use links::{LinkRecord, LinkReport, ParentCoverage};
-pub use parse::{ChainError, ChainErrorKind, CommitClass, CommitClassOid, ParsedCommit, ParsedCommitOid, parse_commit, parse_commit_oid, parse_link_records};
+pub use parse::{
+    ChainError, ChainErrorKind, CommitClass, CommitClassOid, ParsedCommit, ParsedCommitOid, parse_commit, parse_commit_links_oid, parse_commit_oid,
+    parse_link_records,
+};
 pub(crate) use stamp::{StampOutcome, stamp_commit_in_cache};
 pub use stamp::{
     add_blake3_headers_to_commit, add_blake3_headers_to_commit_oid, add_blake3_headers_to_commit_oid_typed, insert_bolt_headers, insert_bolt_headers_oid,
@@ -36,10 +39,8 @@ pub use verify::{
     AncestryCoverage, AncestryCoverageOid, CommitmentStatus, SubmoduleCoverage, VerifyReport, VerifyReportOid, VerifySession, inspect_commit_chain,
     inspect_commit_chain_in_session, inspect_commit_chain_in_session_oid, inspect_commit_chain_oid, verify_checked_out_submodules,
     verify_checked_out_submodules_oid_with_options, verify_checked_out_submodules_with_options, verify_commit_chain, verify_commit_chain_in_session,
-    verify_commit_chain_in_session_oid, verify_commit_chain_oid, verify_commit_v3_oid,
+    verify_commit_chain_in_session_oid, verify_commit_chain_oid, verify_commit_v3_oid, verify_link_submodules_oid,
 };
-
-pub(super) type StagedDigests = HashMap<GitOid, (B3Digest, Option<PackDeps>)>;
 
 pub use crate::canonical::{HEADER_GITLINK_PREFIX, HEADER_PARENT_PREFIX, HEADER_TREE_PREFIX};
 

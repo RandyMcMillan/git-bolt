@@ -2,6 +2,7 @@
 
 use super::cache::DigestCache;
 use super::hash::{compute_tree_digest_oid, resolve_local_gitlinks_cached};
+use super::links::Evidence;
 use super::parse::{BoltHeaderAlgo, ChainError, CommitClassOid, parse_commit_detailed, split_bolt_header};
 use super::verify::verify_tip;
 use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map};
@@ -68,13 +69,16 @@ pub fn try_insert_bolt_headers_oid(
     Ok(parsed.raw)
 }
 
-/// Source-compatible byte formatter; emits v3 only. Invalid or signed inputs
-/// are unchanged. Use [`try_insert_bolt_headers_oid`] for explicit diagnostics.
+/// Source-compatible, **v3-only** byte formatter. This is not a verifier.
+/// Parent and submodule values MUST be H3, for example from `verify_commit_v3_oid`,
+/// NOT `compute_commit_digest_oid` or an old `blake3:` expectation. Invalid or
+/// signed inputs are unchanged. Prefer [`add_blake3_headers_to_commit_oid_typed`]
+/// to derive all measurements, or [`try_insert_bolt_headers_oid`] for diagnostics.
 pub fn insert_bolt_headers_oid(raw: &[u8], tree: &GitOid, td: &B3Digest, parents: &[B3Digest], gitlinks: &GitlinkOidMap) -> Vec<u8> {
     try_insert_bolt_headers_oid(raw, tree, td, parents, gitlinks).unwrap_or_else(|_| raw.to_vec())
 }
 
-/// SHA-1 compatibility entry point, with the same v3-only output.
+/// SHA-1 byte formatter. **H3 inputs only**, as for [`insert_bolt_headers_oid`].
 pub fn insert_bolt_headers(raw: &[u8], tree: &Oid, td: &B3Digest, parents: &[B3Digest], gitlinks: &GitlinkMap) -> Vec<u8> {
     insert_bolt_headers_oid(raw, &GitOid::Sha1(*tree), td, parents, &gitlinks_to_oid_map(gitlinks))
 }
@@ -95,10 +99,10 @@ pub(crate) enum StampOutcome {
 /// Build an authorized new v3 candidate without moving a ref. Returns the input
 /// ID for an already current v3 commit, a non-commit or a signed object.
 pub fn add_blake3_headers_to_commit_oid_typed(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, ChainError> {
-    let mut cache = DigestCache::open_disk(&repo.common_dir, repo.object_format);
+    let mut cache = DigestCache::for_hook(repo, crate::cache::Scope::Storage, true);
     match stamp_commit_in_cache(repo, oid, &mut cache, false)? {
         StampOutcome::Stamped { new_oid, .. } => {
-            cache.persist();
+            cache.persist_stamp();
             Ok(new_oid)
         }
         StampOutcome::Unchanged | StampOutcome::SkippedSigned | StampOutcome::ResignFailed(_) => Ok(*oid),
@@ -125,7 +129,18 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     let ctx = ContextKeys::new();
     // A syntactically current record is not a verified record. Check even
     // apparently stale candidates before replacing any existing evidence.
-    verify_tip(repo, &ctx, oid, None, true, cache, true)?;
+    cache.preloaded = Some((*oid, parsed.raw.clone()));
+    if !cache.used_frontier() && !cache.coverage_trial {
+        cache.pending = Evidence::default();
+    }
+    let input = verify_tip(repo, &ctx, oid, None, true, cache, true)?;
+    // A newly resolved submodule may itself be a commit behind a checkpoint.
+    if cache.needs_replay() || (cache.used_frontier() && input.submodules.legacy_gitlinks() > 0) {
+        *cache = DigestCache::memory_only();
+        repo.reset_batch();
+        cache.preloaded = Some((*oid, parsed.raw.clone()));
+        verify_tip(repo, &ctx, oid, None, true, cache, true)?;
+    }
     let prior = &cache.get_verified(oid).expect("verified input").links;
     if prior.verified() {
         return Ok(StampOutcome::Unchanged);
@@ -147,10 +162,10 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     };
     let mut parents = Vec::with_capacity(parsed.parents.len());
     for id in &parsed.parents {
-        let d = cache
-            .get_verified(id)
-            .and_then(|p| p.links.digest)
-            .ok_or_else(|| ChainError::shallow_boundary(format!("cannot fully measure parent {}", id.to_hex())))?;
+        let d = cache.get_verified(id).and_then(|p| p.links.digest).ok_or_else(|| {
+            let reason = format!("cannot fully measure parent {}", id.to_hex());
+            if input.shallow_boundary_hit { ChainError::shallow_boundary(reason) } else { ChainError::incomplete(reason) }
+        })?;
         parents.push(d);
     }
     let empty = GitlinkOidMap::new();
@@ -158,10 +173,13 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
         CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
         _ => &empty,
     };
-    let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, cache, legacy)?;
+    let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, cache, Some(legacy))?;
     for r in records.iter().filter(|r| r.tree.0 == parsed.tree) {
-        if r.gitlinks.iter().any(|(id, d)| gitlinks.get(id) != Some(d)) {
-            return Err(ChainError::mismatch("cannot reverify bolt-links submodule assertion"));
+        for (id, expected) in &r.gitlinks {
+            let actual = gitlinks.get(id).ok_or_else(|| ChainError::incomplete(format!("cannot reverify submodule {}", id.to_hex())))?;
+            if actual != expected {
+                return Err(ChainError::mismatch(format!("submodule {} disagrees with bolt-links", id.to_hex())));
+            }
         }
     }
     let tree = compute_tree_digest_oid(repo, &ctx, &parsed.tree, &gitlinks, cache)?;
@@ -180,12 +198,16 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     if final_bytes.len() > MAX_METADATA_OBJECT_BYTES {
         return Err(ChainError::malformed("signed commit exceeds metadata limit"));
     }
-    let new_oid = repo.hash_object_write_oid(ObjKind::Commit, &final_bytes).map_err(ChainError::store_failure)?;
+    let new_oid = cache.write_stamp(repo, &final_bytes)?;
     let (kind, readback) = repo.read_object_oid(&new_oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit || readback != final_bytes {
         return Err(ChainError::mismatch("stamped object readback mismatch"));
     }
+    cache.preloaded = Some((new_oid, readback));
     let report = verify_tip(repo, &ctx, &new_oid, None, true, cache, true)?;
+    if cache.needs_replay() {
+        return Err(ChainError::store_failure("new stamp left unresolved claims behind a checkpoint"));
+    }
     let h3 = cache
         .get_verified(&new_oid)
         .filter(|v| v.links.verified())

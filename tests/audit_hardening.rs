@@ -278,10 +278,7 @@ fn m9_ancestor_carrying_tree_tamper_and_bare_repo_refs_heads_enforcement() {
     // `bolt-parent` matches `c1_forged`'s claimed digest — verify_commit_chain MUST
     // still walk into `c1_forged` and catch the ancestor forgery!
     let c1_forged_dig = git_bolt::chain::compute_commit_digest(&mut repo, &ctx, &c1_forged, &mut git_bolt::chain::DigestCache::memory_only()).unwrap();
-    let c1_tree_dig = match c1_parsed.class {
-        git_bolt::chain::CommitClass::Carrying { expected_tree, .. } => expected_tree,
-        _ => panic!("expected carrying c1"),
-    };
+    let c1_tree_dig = git_bolt::chain::parse_link_records(&c1_parsed.raw).unwrap()[0].tree().1;
     let c2_carrying_raw = format!(
         "tree {}\nparent {}\nauthor Test <test@example.com> 1700000010 +0000\ncommitter Test <test@example.com> 1700000010 +0000\nbolt-tree blake3 {} {}\nbolt-parent blake3 {}\n\nc2 child\n",
         to_hex(&c1_parsed.tree),
@@ -635,21 +632,18 @@ fn audit_a14_submodule_dotgit_steering_outside_repo_is_rejected() {
     let stamped_super = add_blake3_headers_to_commit(&mut super_repo, &tip).unwrap();
     run_git(&super_repo_dir, &home, &["reset", "--hard", "-q", &to_hex(&stamped_super)]);
     fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", external.join(".git").display())).unwrap();
-    let mut rep_outside = verify_commit_chain(&mut super_repo, &ctx, &stamped_super, None, true, true).unwrap();
-    assert_eq!(rep_outside.submodules.asserted_blake3_gitlinks, 1);
-    assert_eq!(rep_outside.submodules.verified_submodules, 0);
-    git_bolt::chain::verify_checked_out_submodules(&mut super_repo, &ctx, &mut rep_outside).unwrap();
-    assert_eq!(
-        rep_outside.submodules.verified_submodules, 0,
-        "A14 verify: outside .git steering must NOT upgrade asserted_blake3_gitlinks to verified_submodules"
-    );
-    assert_eq!(rep_outside.submodules.asserted_blake3_gitlinks, 1);
+    let coverage =
+        |repo: &mut GitRepo, check| git_bolt::hooks::inspect_revision_links(repo, "HEAD", None, None, true, check).unwrap().1.unwrap().submodules.unwrap();
+    assert_eq!(coverage(&mut super_repo, false).asserted_blake3_gitlinks, 1);
+    let outside = coverage(&mut super_repo, true);
+    assert_eq!(outside.verified_submodules, 0, "A14: an outside pointer is not a verified submodule");
+    assert_eq!(outside.asserted_blake3_gitlinks, 1);
 
     // Control: restoring `sub/.git` to `<super_common_dir>/modules/sub` verifies cleanly.
     fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", modules_sub.display())).unwrap();
-    git_bolt::chain::verify_checked_out_submodules(&mut super_repo, &ctx, &mut rep_outside).unwrap();
-    assert_eq!(rep_outside.submodules.verified_submodules, 1);
-    assert_eq!(rep_outside.submodules.asserted_blake3_gitlinks, 0);
+    let inside = coverage(&mut super_repo, true);
+    assert_eq!(inside.verified_submodules, 1);
+    assert_eq!(inside.asserted_blake3_gitlinks, 0);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -720,8 +714,8 @@ fn audit_poisoned_sha256_git_dir_cannot_bypass_post_commit_hook() {
     assert_ne!(before, after, "poisoned GIT_DIR pointing to a sha256 repo must NOT bypass post-commit stamping");
 
     let raw = run_git(&sha1_repo, &home, &["cat-file", "commit", "HEAD"]).stdout;
-    let parsed = parse_commit(raw).unwrap();
-    assert!(matches!(parsed.class, git_bolt::chain::CommitClass::Carrying { .. }));
+    let (parsed, records) = git_bolt::chain::parse_commit_links_oid(raw, git_bolt::git::ObjectFormat::Sha1).unwrap();
+    assert!(matches!(records.as_slice(), [record] if record.matches(&parsed)));
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use git_bolt::canonical::ContextKeys;
 #[cfg(target_os = "linux")]
-use git_bolt::chain::{CommitClassOid, parse_commit_oid, verify_commit_chain_oid};
+use git_bolt::chain::{VerifySession, parse_commit_links_oid, verify_commit_chain_in_session_oid};
 #[cfg(target_os = "linux")]
 use git_bolt::git::ObjKind;
 use git_bolt::git::{GitOid, GitRepo};
@@ -211,15 +211,11 @@ fn non_utf8_checked_out_submodule_path_is_resolved_on_unix() {
     let stamped_oid = GitOid::from_hex(&stamped_hex, super_repo.object_format).unwrap();
     let (kind, raw) = super_repo.read_object_oid(&stamped_oid).unwrap();
     assert_eq!(kind, ObjKind::Commit);
-    let parsed = parse_commit_oid(raw, super_repo.object_format).unwrap();
-    match parsed.class {
-        CommitClassOid::Carrying { gitlinks, .. } => {
-            assert!(gitlinks.contains_key(&sub_oid), "non-UTF-8 checked-out submodule must be bound via bolt-gitlink");
-        }
-        other => panic!("expected Carrying commit, got {other:?}"),
-    }
-    let ctx = ContextKeys::new();
-    let rep = verify_commit_chain_oid(&mut super_repo, &ctx, &stamped_oid, None, false, true).unwrap();
-    assert_eq!(rep.submodules.asserted_blake3_gitlinks, 1);
+    let (parsed, records) = parse_commit_links_oid(raw, super_repo.object_format).unwrap();
+    assert!(matches!(records.as_slice(), [r] if r.matches(&parsed) && r.gitlinks().contains_key(&sub_oid)), "non-UTF-8 checkout must be bound");
+    let mut s = VerifySession::new(false);
+    let rep = verify_commit_chain_in_session_oid(&mut super_repo, &ContextKeys::new(), &stamped_oid, None, true, &mut s).unwrap();
+    assert_eq!(rep.submodules.legacy_gitlinks(), 1);
+    assert_eq!(s.links(&stamped_oid).unwrap().submodules.unwrap().asserted_blake3_gitlinks, 1);
     let _ = fs::remove_dir_all(&root);
 }

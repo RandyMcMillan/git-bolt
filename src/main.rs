@@ -700,19 +700,26 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
         println!("{}", format_inspection_json(&report, links.as_ref()));
     }
     check_commitment_status(&report.status)?;
+    if strict && links.as_ref().is_some_and(|l| l.current && !l.verified()) {
+        return Err("current v3 record has incomplete coverage (shallow ancestry or ambiguous context)".into());
+    }
     if strict_v3 && !links.as_ref().is_some_and(|l| l.verified()) {
         return Err("target lacks one complete, verified v3 stamp".into());
     }
     if strict {
         let _ = report.require_verified()?;
-        if verify_submodules && report.submodules.asserted_blake3_gitlinks > 0 {
-            return Err(CliErr {
-                code: 1,
-                msg: format!(
-                    "{} asserted BLAKE3 submodule gitlink(s) could not be independently verified (check out submodules locally)",
-                    report.submodules.asserted_blake3_gitlinks
-                ),
-            });
+        if verify_submodules {
+            for (profile, coverage) in [("blake3", Some(report.submodules)), ("blake3-v3", links.as_ref().and_then(|l| l.submodules))] {
+                if let Some(c) = coverage
+                    && c.asserted_blake3_gitlinks > 0
+                {
+                    return Err(format!(
+                        "{profile}: {} asserted BLAKE3 submodule gitlink(s) could not be independently verified (check out submodules locally)",
+                        c.asserted_blake3_gitlinks
+                    )
+                    .into());
+                }
+            }
         }
     }
     if !json {

@@ -1,8 +1,8 @@
 //! Copyable observations (`SPEC-v3.md`). A role tells us where a measurement was made,
 //! not what to measure after the enclosing commit has been rewritten.
 
+use super::cache::CommitMemo;
 use super::hash::compute_tree_digest_oid;
-use super::verify::VerifiedCommitInfo;
 use super::{ChainError, CommitClassOid, DigestCache, GitlinkOidMap, ParsedCommitOid};
 use crate::canonical::{B3Digest, ContextKeys, LINKS_TOKEN};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
@@ -30,7 +30,8 @@ impl LinkRecord {
         &self.gitlinks
     }
 
-    pub(super) fn matches(&self, parsed: &ParsedCommitOid) -> bool {
+    /// Exact structural agreement, including parent order and multiplicity. Not verification.
+    pub fn matches(&self, parsed: &ParsedCommitOid) -> bool {
         self.tree.0 == parsed.tree && self.parents.iter().map(|p| p.0).eq(parsed.parents.iter().copied())
     }
 }
@@ -127,6 +128,8 @@ pub struct LinkReport {
     pub legacy_verified: bool,
     pub tree_checked: bool,
     pub ambiguous: bool,
+    /// Coverage under H3 only, or None when no single tree context applies.
+    pub submodules: Option<super::SubmoduleCoverage>,
     pub parents: Vec<ParentCoverage>,
 }
 
@@ -136,17 +139,26 @@ impl LinkReport {
         self.current && self.digest.is_some() && self.tree_checked && self.parents.iter().all(|p| *p == ParentCoverage::Verified)
     }
 
-    pub(super) fn plan(parsed: &ParsedCommitOid, records: &[LinkRecord], tree_digest: Option<B3Digest>) -> Self {
-        let named: HashSet<_> = records.iter().flat_map(|r| r.parents.iter().map(|p| p.0)).collect();
+    pub(super) fn plan(parsed: &ParsedCommitOid, records: &[LinkRecord], tree_digest: Option<B3Digest>, submodules: Option<super::SubmoduleCoverage>) -> Self {
+        let aligned = matches!(records, [r] if r.matches(parsed));
+        let parents = if aligned {
+            vec![ParentCoverage::Unchecked; parsed.parents.len()]
+        } else if records.is_empty() {
+            vec![ParentCoverage::Uncovered; parsed.parents.len()]
+        } else {
+            let named: HashSet<_> = records.iter().flat_map(|r| r.parents.iter().map(|p| p.0)).collect();
+            parsed.parents.iter().map(|id| if named.contains(id) { ParentCoverage::Unchecked } else { ParentCoverage::Uncovered }).collect()
+        };
         Self {
             digest: None,
             tree_digest,
             records: records.len(),
-            current: matches!(records, [r] if r.matches(parsed)) && !matches!(parsed.class, CommitClassOid::Carrying { .. } | CommitClassOid::Stale),
+            current: aligned && !matches!(parsed.class, CommitClassOid::Carrying { .. } | CommitClassOid::Stale),
             legacy_verified: matches!(parsed.class, CommitClassOid::Carrying { .. }),
             tree_checked: records.iter().any(|r| r.tree.0 == parsed.tree),
-            ambiguous: tree_digest.is_none(),
-            parents: parsed.parents.iter().map(|id| if named.contains(id) { ParentCoverage::Unchecked } else { ParentCoverage::Uncovered }).collect(),
+            ambiguous: submodules.is_none(),
+            submodules,
+            parents,
         }
     }
 }
@@ -200,6 +212,10 @@ fn record<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Claim>, key: K, id: GitO
 }
 
 impl Evidence {
+    pub(super) fn is_empty(&self) -> bool {
+        self.commits.is_empty() && self.trees.is_empty()
+    }
+
     pub(super) fn add(&mut self, carrier: GitOid, links: LinkRecord) -> Result<(), ChainError> {
         for (id, digest) in links.parents {
             record(&mut self.commits, id, id, Claim { carrier, role: "p", digest })?;
@@ -219,7 +235,7 @@ impl Evidence {
         repo: &mut GitRepo,
         ctx: &ContextKeys,
         cache: &mut DigestCache,
-        done: &HashMap<GitOid, VerifiedCommitInfo>,
+        done: &HashMap<GitOid, CommitMemo>,
     ) -> Result<Self, ChainError> {
         let mut pending = Self::default();
         let wrong_kind = |id: GitOid| ChainError::malformed(format!("bolt-links object kind mismatch for {}", id.to_hex()));
@@ -227,14 +243,14 @@ impl Evidence {
             if cache.saw_tree(&id) || cache.saw_blob(&id) {
                 return Err(wrong_kind(id));
             }
-            if let Some(measured) = done.get(&id).or_else(|| cache.get_verified(&id)).and_then(|v| v.links.digest) {
+            if let Some(measured) = done.get(&id).or_else(|| cache.commits.get(&id)).and_then(CommitMemo::verified).and_then(|v| v.links.digest) {
                 claim.check(id, measured)?;
             } else {
                 pending.commits.insert(id, claim);
             }
         }
         for ((id, map), claim) in self.trees {
-            if done.contains_key(&id) || cache.is_verified(&id) || cache.saw_blob(&id) || pending.commits.contains_key(&id) {
+            if done.contains_key(&id) || cache.get_verified(&id).is_some() || cache.saw_blob(&id) || pending.commits.contains_key(&id) {
                 return Err(wrong_kind(id));
             }
             if cache.saw_tree(&id) {

@@ -286,7 +286,20 @@ fn submodule_coverage_reports_legacy_asserted_and_independently_verified_submodu
 
     // 2. Carrying superproject commit (with bolt-gitlink): superproject-only verification reports
     //    asserted_blake3_gitlinks == 1, verified_submodules == 0!
-    let carrying_tip = add_blake3_headers_to_commit(&mut super_repo, &plain_tip).unwrap();
+    let stamped = add_blake3_headers_to_commit(&mut super_repo, &plain_tip).unwrap();
+    let (historical, v3) = git_bolt::hooks::inspect_revision_links(&mut super_repo, &to_hex(&stamped), None, None, true, true).unwrap();
+    assert_eq!(historical.submodules.legacy_gitlinks(), 1);
+    assert_eq!(v3.unwrap().submodules.unwrap().verified_submodules, 1);
+    let raw = String::from_utf8(super_repo.read_object(&plain_tip).unwrap().1).unwrap();
+    let tree = parse_commit(raw.as_bytes().to_vec()).unwrap().tree;
+    let legacy = git_bolt::chain::resolve_local_gitlinks(&mut super_repo, &ctx, &tree).unwrap();
+    let sub_h1 = verify_commit_chain(&mut sub_repo, &ctx, &sub_carrying, None, false, true).unwrap().digest.unwrap();
+    assert_eq!(legacy[&sub_carrying], sub_h1);
+    let td = compute_tree_digest(&mut super_repo, &ctx, &tree, &legacy, &mut DigestCache::memory_only()).unwrap();
+    let historical_stamp = |t: &[u8], g: &[u8]| {
+        raw.replacen("\n\n", &format!("\nbolt-tree blake3 {} {}\nbolt-gitlink blake3 {} {}\n\n", to_hex(&tree), to_hex(t), to_hex(&sub_carrying), to_hex(g)), 1)
+    };
+    let carrying_tip = super_repo.hash_object_write(ObjKind::Commit, historical_stamp(&td, &sub_h1).as_bytes()).unwrap();
     let mut rep_asserted = inspect_commit_chain(&mut super_repo, &ctx, &carrying_tip, None, true, true).unwrap();
     assert_eq!(rep_asserted.status, CommitmentStatus::Verified);
     assert_eq!(rep_asserted.submodules, SubmoduleCoverage { legacy_sha1_gitlinks: 0, asserted_blake3_gitlinks: 1, verified_submodules: 0 });
@@ -306,8 +319,12 @@ fn submodule_coverage_reports_legacy_asserted_and_independently_verified_submodu
     let forged_tree_dig = compute_tree_digest(&mut super_repo, &ctx, &parsed_plain.tree, &bad_gl, &mut c).unwrap();
     let forged_super_bytes = insert_bolt_headers(&plain_raw, &parsed_plain.tree, &forged_tree_dig, &[], &bad_gl);
     let forged_super_oid = super_repo.hash_object_write(ObjKind::Commit, &forged_super_bytes).unwrap();
-    let mut rep_forged = inspect_commit_chain(&mut super_repo, &ctx, &forged_super_oid, None, true, true).unwrap();
+    let rep_forged = inspect_commit_chain(&mut super_repo, &ctx, &forged_super_oid, None, true, true).unwrap();
     assert_eq!(rep_forged.status, CommitmentStatus::Verified);
+    assert_eq!(rep_forged.submodules.legacy_gitlinks(), 1);
+    assert!(git_bolt::hooks::inspect_revision_links(&mut super_repo, &to_hex(&forged_super_oid), None, None, true, true).is_err());
+    let bad_legacy = super_repo.hash_object_write(ObjKind::Commit, historical_stamp(&forged_tree_dig, &[0x99; 32]).as_bytes()).unwrap();
+    let mut rep_forged = inspect_commit_chain(&mut super_repo, &ctx, &bad_legacy, None, true, true).unwrap();
     assert_eq!(rep_forged.submodules.asserted_blake3_gitlinks, 1);
     assert!(
         verify_checked_out_submodules(&mut super_repo, &ctx, &mut rep_forged).is_err(),

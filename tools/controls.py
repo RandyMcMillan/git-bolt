@@ -130,20 +130,144 @@ CONTROLS = [
         "if !task.signed_layers.is_empty() {",
         "if false && !task.signed_layers.is_empty() {",
     ),
-    ("v3_comparison", "src/chain/links.rs", "if measured != self.digest {", "if false && measured != self.digest {"),
-    ("v3_conflict", "src/chain/links.rs", "if prior.digest != claim.digest {", "if false && prior.digest != claim.digest {"),
-    ("v3_lost_claims", "src/chain/links.rs", "pending.commits.insert(id, claim);", "let _ = claim;"),
-    ("v3_kind", "src/chain/links.rs", "if cache.saw_tree(&id) || cache.saw_blob(&id) {", "if false {"),
-    ("v3_parent_order", "src/chain/links.rs", "self.parents.iter().map(|p| p.0).eq(parsed.parents.iter().copied())", "self.parents.len() == parsed.parents.len()"),
-    ("v3_duplicate_records", "src/chain/links.rs", "matches!(records, [r] if r.matches(parsed))", "records.iter().any(|r| r.matches(parsed))"),
-    ("v3_sorted_gitlinks", "src/chain/links.rs", "prev >= sub", "prev > sub"),
-    ("v3_continuations", "src/chain/links.rs", "if continued {", "if false && continued {"),
-    ("v3_context", "src/chain/links.rs", "maps.all(|map| map == first).then_some(first)", "Some(first)"),
-    ("v3_tree_scope", "src/chain/links.rs", "records.iter().filter(|r| r.tree.0 == tree)", "records.iter()"),
-    ("v3_type_labels", "src/canonical.rs", "(v3 && is_links_header(line))", "is_links_header(line)"),
-    ("v3_expected_digest", "src/hooks.rs", "if &actual != expected {", "if false && &actual != expected {"),
-    ("v3_legacy_downgrade", "src/chain/hash.rs", "if legacy.keys().any(|id| !out.contains_key(id)) {", "if false {"),
-    ("v3_partial_parent", "src/chain/verify/walk.rs", "if info.links.parents[idx] == ParentCoverage::Unchecked {", "if true {"),
+]
+
+
+# Each new control has a specific runtime witness. Require that test to
+# fail, not an unrelated failure, compilation error, or empty selection.
+FRONTIER_CONTROLS = [
+    (
+        "frontier_plain_as_stamped", "src/chain/cache.rs",
+        "Some(Fact::Plain(d, h3, n)) => (d, h3, n, false, false)", "Some(Fact::Plain(d, h3, n)) => (d, h3, n, true, false)",
+        "plain_is_not_stamped_policies_and_rejected_transactions_still_apply",
+    ),
+    (
+        "frontier_lose_gitlink_coverage", "src/chain/cache.rs",
+        "Fact::Tree(m.digest?, m.height, m.legacy_gitlinks)", "Fact::Tree(m.digest?, m.height, 0)",
+        "cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping",
+    ),
+    (
+        "frontier_skip_parent_check", "src/chain/links.rs",
+        "if measured != self.digest {", "if false && measured != self.digest {",
+        "stamped_parent_checks_hold_across_a_plain_tip_and_a_warm_cut",
+    ),
+    (
+        "frontier_ignore_manifest_checksum", "src/cache/frontier.rs",
+        "if hash_with_context_key(CONTEXT, body).as_slice() != sum {", "if false && hash_with_context_key(CONTEXT, body).as_slice() != sum {",
+        "shallow_and_repacked_history_do_not_reuse_an_old_generation",
+    ),
+    (
+        "frontier_ignore_page_checksum", "src/cache/catalog.rs",
+        "if hash_with_context_key(CONTEXT, &bytes) != page.checksum {", "if false && hash_with_context_key(CONTEXT, &bytes) != page.checksum {",
+        "same_tip_empty_commit_and_changed_path_do_only_new_work",
+    ),
+    (
+        "frontier_ignore_overlap", "src/cache/frontier.rs",
+        "if pack_contains(&mut index, oid)? {", "if false && pack_contains(&mut index, oid)? {",
+        "added_loose_copy_of_packed_object_forces_full_verification",
+    ),
+    (
+        "frontier_ignore_pack_bytes", "src/cache/frontier.rs",
+        "fresh.is_none() || fresh != *d", "fresh.is_none() && fresh != *d",
+        "metadata_refresh_requires_unchanged_pack_bytes_and_index",
+    ),
+    (
+        "frontier_ignore_index_identity", "src/cache/frontier.rs",
+        "live.hash == p.hash && live.idx_fp == p.idx_fp", "live.hash == p.hash",
+        "metadata_refresh_requires_unchanged_pack_bytes_and_index",
+    ),
+    (
+        "frontier_ignore_pack_mapping", "src/cache/frontier.rs",
+        "mapping != prior.mapping", "false",
+        "catalog_rotation_keeps_the_base_and_recent_work",
+    ),
+    (
+        "frontier_accept_unbacked_input", "src/cache/frontier.rs",
+        "if matches!(self.sources, Sources::Uncovered) {", "if false && matches!(self.sources, Sources::Uncovered) {",
+        "virtual_tree_not_in_the_sealed_store_is_not_published",
+    ),
+    (
+        "frontier_ignore_removed_dependency", "src/cache/frontier.rs",
+        "prior.loose.keys().any(|k| !files.loose.contains_key(k))", "false",
+        "warm_loose_tree_missing_blob_cannot_hide_behind_commit",
+    ),
+    (
+        "frontier_ignore_concurrent_storage_change", "src/notebook/continuity.rs",
+        "if !store_covered() {", "if false && !store_covered() {",
+        "changed_store_during_verification_replays_before_recording",
+    ),
+    (
+        "frontier_ignore_notebook_change", "src/notebook/continuity.rs",
+        "if !covered {", "if false && !covered {",
+        "changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict",
+    ),
+    (
+        "frontier_ignore_history_checksum", "src/notebook/continuity.rs",
+        "if hash_with_context_key(CTX, body).as_slice() != tag {", "if false && hash_with_context_key(CTX, body).as_slice() != tag {",
+        "sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold",
+    ),
+    (
+        "frontier_skip_same_tick_comparison", "src/cache.rs",
+        "(self.ctime_sec, self.ctime_nsec) < cutoff", "(self.ctime_sec, self.ctime_nsec) <= cutoff",
+        "cache::frontier::only_prior_ticks_on_the_same_device_can_skip_file_bytes",
+    ),
+    (
+        "frontier_accept_any_valid_trail", "src/notebook/continuity.rs",
+        "Some(t) => t.latest.digest == mark.digest || t.earlier.contains(&mark.digest),", "Some(_) => true,",
+        "sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold",
+    ),
+    (
+        "frontier_skip_new_pack_against_loose", "src/cache/frontier.rs",
+        "if !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {",
+        "if false && !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {",
+        "disjoint_new_pack_reuses_history_but_overlapping_pack_does_not",
+    ),
+    (
+        "frontier_skip_comparing_pack_copies", "src/cache/frontier.rs",
+        "                copies.verify(common)?;", "                drop(copies);",
+        "normal_thin_fetch_with_a_local_delta_base_does_not_disable_future_hits",
+    ),
+    (
+        "frontier_ignore_duplicate_bytes", "src/cache/copies.rs",
+        "*e.get() == raw,", "e.get().0 == raw.0,",
+        "cache::copies::duplicate_names_require_equal_kind_and_raw_bytes",
+    ),
+    (
+        "frontier_forget_blob_observation", "src/chain/cache.rs",
+        "self.blobs.insert(*oid, d);", "// omit the observation",
+        "shallow_fallback_reobserves_a_cached_blob_without_skipping_its_tree",
+    ),
+    (
+        "reverse_plain_merge_order", "src/chain/verify/walk.rs",
+        "h1.push(actual_p);", "h1.insert(0, actual_p);",
+        "reference::independent_reference_matches_cold_warm_and_shallow_merges",
+    ),
+    (
+        "ignore_loose_names_over_budget", "src/cache.rs",
+        "check_locations(&index, names.iter(),", "check_locations(&index, std::iter::empty(),",
+        "cache::tests::idx_parser_rejects_malformed_inputs_and_loose_shadow_marks_ambiguous",
+    ),
+    ("v3_skip_check", "src/chain/links.rs", "if measured != self.digest {", "if false && measured != self.digest {", "copied_observations_follow_names_not_slots"),
+    ("v3_conflict", "src/chain/links.rs", "if prior.digest != claim.digest {", "if false && prior.digest != claim.digest {", "detached_claims_meet_later_or_earlier_without_fetching"),
+    ("v3_lost_claims", "src/chain/links.rs", "pending.commits.insert(id, claim);", "let _ = claim;", "detached_claims_meet_later_or_earlier_without_fetching"),
+    ("v3_kind", "src/chain/links.rs", "if cache.saw_tree(&id) || cache.saw_blob(&id) {", "if false {", "actual_subtrees_and_direct_refs_are_in_scope_but_unknown_names_are_not"),
+    ("v3_parent_order", "src/chain/links.rs", "self.parents.iter().map(|p| p.0).eq(parsed.parents.iter().copied())", "self.parents.len() == parsed.parents.len()", "copied_observations_follow_names_not_slots"),
+    ("v3_duplicate_records", "src/chain/links.rs", "let aligned = matches!(records, [r] if r.matches(parsed));", "let aligned = records.iter().any(|r| r.matches(parsed));", "copied_observations_follow_names_not_slots"),
+    ("v3_sorted_gitlinks", "src/chain/links.rs", "prev >= sub", "prev > sub", "reject_bad_v3_grammar_without_reinterpreting_other_headers"),
+    ("v3_continuations", "src/chain/links.rs", "if continued {", "if false && continued {", "reject_bad_v3_grammar_without_reinterpreting_other_headers"),
+    ("v3_context", "src/chain/links.rs", "maps.all(|map| map == first).then_some(first)", "Some(first)", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
+    ("v3_tree_scope", "src/chain/links.rs", "records.iter().filter(|r| r.tree.0 == tree)", "records.iter()", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
+    ("v3_type_labels", "src/canonical.rs", "(v3 && is_links_header(line))", "is_links_header(line)", "emits_only_new_links_and_preserves_labels"),
+    ("v3_expected_digest", "src/hooks.rs", "if &actual != expected {", "if false && &actual != expected {", "emits_only_new_links_and_preserves_labels"),
+    ("v3_legacy_downgrade", "src/chain/hash.rs", "if let Some(legacy) = legacy_pins_for_v3\n        && legacy.keys().any(|id| !out.contains_key(id))", "if false", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
+    ("v3_partial_parent", "src/chain/verify/walk.rs", "if i.links.parents[idx] == ParentCoverage::Unchecked {", "if true {", "copied_observations_follow_names_not_slots"),
+    ("v3_detached_replay", "src/hooks.rs", "if memo.needs_replay() {\n            continue;\n        }", "let _ = memo.needs_replay();", "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict"),
+    ("v3_unpinned_ref_label", "src/hex.rs", "if payload.len() >= 8 && payload.starts_with(\"v3-\") {", "if false && payload.starts_with(\"v3-\") {", "emits_only_new_links_and_preserves_labels"),
+    (
+        "storage_only_as_covered", "src/cache/frontier.rs",
+        "scope == super::Scope::Storage || mark.is_some()", "true",
+        "storage_only_checkpoints_do_not_imply_notebook_coverage",
+    ),
 ]
 
 
@@ -155,7 +279,6 @@ def main():
         target_dir = os.path.join(tmp, "target")
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = target_dir
-        # These are runtime controls, not a repeat of the optimized landing suite.
         env["CARGO_PROFILE_TEST_OPT_LEVEL"] = "0"
 
         base = subprocess.run(["cargo", "nextest", "run", "--locked", "--no-fail-fast"], cwd=work, env=env, capture_output=True, text=True)
@@ -166,16 +289,25 @@ def main():
             return 1
 
         caught = 0
-        for name, rel_path, old, new in CONTROLS:
+        cases = [(*case, None) for case in CONTROLS] + FRONTIER_CONTROLS
+        for name, rel_path, old, new, witness in cases:
             full = os.path.join(work, rel_path)
             orig = open(full).read()
             if orig.count(old) != 1:
                 print(f"FAIL: control {name}: pattern appeared {orig.count(old)} times in {rel_path}", file=sys.stderr)
                 return 1
+            command = ["cargo", "nextest", "run", "--locked"]
+            if witness:
+                if witness.startswith("cache::"):
+                    command += ["--lib"]
+                elif name.startswith("v3_") and witness != "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict":
+                    command += ["--test", "links"]
+                else:
+                    command += ["--test", "frontier"]
+                command += ["-E", f"test(={witness})"]
             open(full, "w").write(orig.replace(old, new, 1))
             try:
-                target = ["--test", "links"] if name.startswith("v3_") else []
-                res = subprocess.run(["cargo", "nextest", "run", "--locked", *target], cwd=work, env=env, capture_output=True, text=True)
+                res = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
             finally:
                 open(full, "w").write(orig)
 
@@ -184,6 +316,9 @@ def main():
                 return 1
             if res.returncode != 100 or "failed" not in (res.stdout + res.stderr):
                 print(f"FAIL: planted fault {name} exited {res.returncode} (expected 100):\n{res.stdout}\n{res.stderr}", file=sys.stderr)
+                return 1
+            if witness and f"test {witness} ... FAILED" not in res.stdout + res.stderr:
+                print(f"FAIL: control {name}: expected failure of {witness}:\n{res.stdout}\n{res.stderr}", file=sys.stderr)
                 return 1
             if name == "ignore_git_dir_in_ref_tx":
                 exe_name = "git-bolt.exe" if os.name == "nt" else "git-bolt"
@@ -200,9 +335,9 @@ def main():
                     print(f"FAIL: smoke suite failed for an unrelated reason on ignore_git_dir_in_ref_tx:\n{smoke_out}", file=sys.stderr)
                     return 1
             caught += 1
-            print(f"  CAUGHT ({caught}/{len(CONTROLS)}): {name}")
+            print(f"  CAUGHT ({caught}/{len(cases)}): {name}", flush=True)
 
-        print(f"PASS: all {caught}/{len(CONTROLS)} planted faults caught.")
+        print(f"PASS: all {caught}/{len(cases)} planted faults caught.")
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

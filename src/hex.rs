@@ -47,6 +47,13 @@ pub fn agree<T: Eq>(a: Option<T>, b: Option<T>, on_conflict: impl FnOnce(&T, &T)
 }
 
 fn looks_like_hex_pin(payload: &str) -> bool {
+    if payload.len() >= 8 && payload.starts_with("v3-") {
+        let rest = &payload[3..];
+        let seg = rest.split(['~', '^', '@', ':', '-']).next().unwrap_or("");
+        if seg.len() >= 8 && seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+    }
     let first_seg = payload.split(['~', '^', '@', ':', '-']).next().unwrap_or("");
     first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit())
 }

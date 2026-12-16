@@ -1,14 +1,15 @@
 //! Git 2.54+ native `[hook]` setup, hook handlers, `check`, `fsck`, and `coverage`.
 
+use crate::cache::Scope;
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, LINKS_PROFILE_ID, sanitize_for_tty};
 use crate::chain::{
     AncestryCoverageOid, ChainErrorKind, CommitClassOid, CommitmentStatus, DigestCache, LinkReport, StampOutcome, VerifyReport, VerifyReportOid, VerifySession,
-    compute_commit_tree_digest_oid, compute_tree_digest_oid, hash_blob_streaming_oid, inspect_commit_chain_in_session_oid, parse_commit_oid,
-    peel_to_commit_oid, stamp_commit_in_cache, verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
+    compute_tree_digest_oid, hash_blob_streaming_oid, inspect_commit_chain_in_session_oid, parse_commit_oid, peel_target_oid, peel_to_commit_oid,
+    stamp_commit_in_cache, verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
 };
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, Oid, is_executable_file, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, extract_blake3_pin_from_refname, to_hex};
-use crate::notebook::Notebook;
+use crate::notebook::{HookMerge, Notebook};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -243,7 +244,7 @@ fn hook_disabled() -> bool {
 
 fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), String> {
     let resign_enabled = load_resign_enabled(repo)?;
-    let mut cache = DigestCache::open_disk(&repo.common_dir, repo.object_format);
+    let mut cache = DigestCache::for_hook(repo, Scope::Storage, true);
     let outcome = stamp_commit_in_cache(repo, &head_oid, &mut cache, resign_enabled)?;
     let (new_oid, b3_commit, h3, resigned) = match outcome {
         StampOutcome::Unchanged => return Ok(()),
@@ -282,7 +283,7 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), String> {
     if !out.status.success() {
         return Err(format!("update-ref after adding BLAKE3 headers failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    cache.persist();
+    cache.persist_stamp();
     let oid_hex = new_oid.to_hex();
     let suffix = if resigned { ", re-signed" } else { "" };
     eprintln!("git-bolt: blake3-v3:{} ({} {}{suffix})", to_hex(&h3), repo.object_format.as_str(), &oid_hex[..7]);
@@ -464,46 +465,32 @@ fn verify_single_ref_inner(
     missing_policy: MissingPolicy,
     compute_plain_digest: bool,
     session: &mut VerifySession,
+    warn: impl FnOnce(String),
 ) -> Result<Option<bool>, String> {
     let safe_ref = sanitize_for_tty(refname);
     let mut b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
     let mut tree_pin: Option<B3Digest> = None;
     let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
 
-    // If this ref is an annotated/signed tag carrying `Bolt-Tree:` and/or `Bolt-Commit:`
-    // trailers, verify the signed `tag <name>` header matches the ref name and enforce
-    // both anchored BLAKE3 commitments alongside any `+blake3-` refname pin.
-    if let Some(bare_tag) = refname.strip_prefix("refs/tags/") {
-        let (kind, _) = repo.object_info_oid(new_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
-        if kind == ObjKind::Tag {
-            let (_, raw_tag) = repo.read_object_oid(new_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
-            let parsed = crate::anchor::parse_anchor_tag_object(&raw_tag)?;
-            let has_anchor = parsed.tree_digest.is_some() || parsed.commit_digest.is_some();
-            if has_anchor && parsed.inner_name != bare_tag {
-                return Err(format!("ref {safe_ref}: tag rename mismatch (signed tag header names {:?})", sanitize_for_tty(&parsed.inner_name)));
-            }
-            tree_pin = parsed.tree_digest;
-            b3_pin = agree(b3_pin, parsed.commit_digest, |a, b| {
-                format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH: conflicting +blake3- name ({}) vs Bolt-Commit body ({})", to_hex(a), to_hex(b))
-            })?;
+    let (kind, commit_oid) = peel_target_oid(repo, new_oid, |raw| {
+        if let Some(bare) = refname.strip_prefix("refs/tags/") {
+            let anchors = crate::anchor::TagAnchors::for_update(bare, b3_pin, raw)?;
+            tree_pin = anchors.tree;
+            b3_pin = anchors.commit;
         }
+        Ok(())
+    })
+    .map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
+    if kind != ObjKind::Commit {
+        if b3_pin.is_some() || tree_pin.is_some() {
+            return Err(format!("ref {safe_ref} pins a BLAKE3 commit digest but expected commit or tag, got {}", kind.as_str()));
+        }
+        session.standalone(repo, ctx, kind, &commit_oid).map_err(|e| format!("ref {safe_ref}: {e}"))?;
+        return Ok(None);
     }
 
-    let commit_oid = match peel_to_commit_oid(repo, new_oid) {
-        Ok(c) => c,
-        Err(e) if e.kind == ChainErrorKind::NotACommit => {
-            if b3_pin.is_some() || tree_pin.is_some() {
-                return Err(format!("ref {safe_ref} pins a BLAKE3 commit digest but {}", e.message));
-            }
-            let (kind, id) = crate::notebook::peel_tag_chain(repo, new_oid)?;
-            session.standalone(repo, ctx, kind, &id).map_err(|e| format!("ref {safe_ref}: {e}"))?;
-            return Ok(None);
-        }
-        Err(e) => return Err(format!("ref {safe_ref}: {}", e.message)),
-    };
-
     if let Some(exp_tree) = tree_pin {
-        let actual_tree = compute_commit_tree_digest_oid(repo, ctx, &commit_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
+        let actual_tree = session.anchored_tree(repo, ctx, &commit_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
         if actual_tree != exp_tree {
             return Err(format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH on Bolt-Tree (expected {}, got {})", to_hex(&exp_tree), to_hex(&actual_tree)));
         }
@@ -513,11 +500,19 @@ fn verify_single_ref_inner(
     // under `bolt.missing=ignore`. A Notebook record is not a stopping point for the walk.
     let report = verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin.as_ref(), compute_plain_digest, session)?;
 
-    if !report.tip_carries_lines
-        && !is_local_ref
-        && let Some(warning) = enforce_missing_policy(missing_policy, refname)?
-    {
-        eprintln!("git-bolt: warning: {warning}");
+    if !report.tip_carries_lines && !is_local_ref {
+        if let Some(links) = session.links(&commit_oid)
+            && links.records > 0
+        {
+            let why = if links.current { "current v3 record has incomplete coverage" } else { "copied v3 observations do not fully cover this tip" };
+            match missing_policy {
+                MissingPolicy::Ignore => {}
+                MissingPolicy::Warn => warn(format!("ref {safe_ref}: {why}")),
+                MissingPolicy::Error => return Err(format!("ref {safe_ref}: {why} (bolt.missing=error)")),
+            }
+        } else if let Some(warning) = enforce_missing_policy(missing_policy, refname)? {
+            warn(warning);
+        }
     }
     Ok(Some(report.tip_carries_lines))
 }
@@ -534,17 +529,68 @@ pub fn verify_single_ref(
     _skip_local_when_ignore: bool,
     session: &mut VerifySession,
 ) -> Result<Option<bool>, String> {
-    verify_single_ref_inner(repo, ctx, refname, new_oid, missing_policy, false, session)
+    verify_single_ref_inner(repo, ctx, refname, new_oid, missing_policy, false, session, print_warning)
+}
+
+fn print_warning(warning: String) {
+    eprintln!("git-bolt: warning: {warning}");
 }
 
 fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<(), String> {
     if updates.is_empty() {
         return Ok(());
     }
-    let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
     let record_notebook = bolt_notebook_enabled(repo)?;
-    let mut session = VerifySession::new_with_disk_cache(true);
+    if !updates.iter().any(|u| u.target != u.old_target && matches!(u.target, RefTargetOid::Object(_))) {
+        return check_updates(repo, updates, missing_policy, false, &mut VerifySession::new(true), print_warning);
+    }
+    let scope = if record_notebook { Scope::Notebook } else { Scope::Storage };
+    for reuse in [true, false] {
+        repo.reset_batch();
+        let mut session = VerifySession::hook(repo, scope, reuse);
+        let mut warnings = Vec::new();
+        check_updates(repo, updates, missing_policy, record_notebook, &mut session, |w| warnings.push(w))?;
+        let memo = session.into_cache();
+        // Do not omit an object that could resolve a detached observation.
+        // Retry only a tentative success, never an actual verification error.
+        if memo.needs_replay() {
+            continue;
+        }
+        let obs: Vec<_> = if record_notebook { memo.iter_computed_digests().collect() } else { Vec::new() };
+        if let Some((cache, facts)) = memo.into_hook() {
+            if !record_notebook {
+                if !cache.current() {
+                    continue;
+                }
+                cache.publish(None, facts);
+            } else if cache.prior().is_some() || !obs.is_empty() {
+                let path = Notebook::default_path()?;
+                let receipt = Notebook::merge_frontier(&path, &obs, cache.prior(), || cache.current())?;
+                drop(obs);
+                match receipt {
+                    HookMerge::Recheck => continue,
+                    HookMerge::Accepted(mark) => cache.publish(mark, facts),
+                }
+            }
+        } else if !obs.is_empty() {
+            Notebook::merge_and_save_locked(&Notebook::default_path()?, &obs, false)?;
+        }
+        warnings.into_iter().for_each(print_warning);
+        return Ok(());
+    }
+    Err("object store changed during verification; retry the ref update".into())
+}
+
+fn check_updates(
+    repo: &mut GitRepo,
+    updates: &[RefUpdateOid],
+    missing_policy: MissingPolicy,
+    record_notebook: bool,
+    session: &mut VerifySession,
+    mut warn: impl FnMut(String),
+) -> Result<(), String> {
+    let ctx = ContextKeys::new();
 
     for u in updates {
         if u.old_target == u.target {
@@ -560,20 +606,8 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
             }
             RefTargetOid::Object(oid) => *oid,
         };
-        verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, &mut session)?;
+        verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, session, &mut warn)?;
     }
-
-    if record_notebook {
-        // Record & collision-check EVERY commit, tree, and blob computed during this transaction
-        // (not just the tip commit!) BEFORE persisting DiskCache or allowing refs to move.
-        let obs: Vec<(ObjKind, GitOid, B3Digest)> = session.iter_session_digests().filter(|(k, _, _)| *k != ObjKind::Tag).collect();
-        if !obs.is_empty() {
-            let nb_path = Notebook::default_path()?;
-            let _ = Notebook::merge_and_save_locked(&nb_path, &obs, false)?;
-        }
-    }
-
-    session.persist_cache();
     Ok(())
 }
 
@@ -747,7 +781,7 @@ pub fn inspect_revision_links(
 
     let mut session = VerifySession::new(!no_shallow);
     let mut report = inspect_commit_chain_in_session_oid(repo, &ctx, &commit_oid, want_dig.as_ref(), true, &mut session)?;
-    let links = session.links(&commit_oid).cloned();
+    let mut links = session.links(&commit_oid).cloned();
     if let Some(expected) = expected_v3
         && !report.status.is_failure()
     {
@@ -766,7 +800,16 @@ pub fn inspect_revision_links(
         return Err(format!("pinned BLAKE3 digest {} could not be verified (shallow boundary?)", to_hex(&expected)));
     }
     if verify_submodules && !report.status.is_failure() {
-        verify_checked_out_submodules_oid_with_options(repo, &ctx, &mut report, !no_shallow)?;
+        let check = |e: crate::chain::ChainError| if e.kind == ChainErrorKind::Mismatch { format!("DIGEST MISMATCH: {}", e.message) } else { e.message };
+        verify_checked_out_submodules_oid_with_options(repo, &ctx, &mut report, !no_shallow).map_err(check)?;
+        if let Some(links) = links.as_mut() {
+            if links.tree_checked {
+                crate::chain::verify_link_submodules_oid(repo, &ctx, &commit_oid, links, !no_shallow).map_err(check)?;
+            } else {
+                // H3 used the legacy map; no second checkout walk is necessary.
+                links.submodules = Some(report.submodules);
+            }
+        }
     }
     Ok((report, links))
 }
@@ -811,13 +854,15 @@ pub fn format_inspection_json(report: &VerifyReportOid, links: Option<&LinkRepor
     let extra = links.map_or_else(String::new, |l| {
         let digest = |d: Option<B3Digest>| d.map_or_else(|| "null".into(), |h| json_escape(&to_hex(&h)));
         let parents = l.parents.iter().map(|p| json_escape(p.as_str())).collect::<Vec<_>>().join(", ");
-        format!(",\n  \"v3\": {{\n    \"profile\": \"{LINKS_PROFILE_ID}\", \"digest\": {}, \"tree_digest\": {},\n    \"records\": {}, \"current\": {}, \"verified\": {}, \"legacy_verified\": {},\n    \"tree_checked\": {}, \"parents\": [{parents}], \"ambiguous\": {}\n  }}", digest(l.digest), digest(l.tree_digest), l.records, l.current, l.verified(), l.legacy_verified, l.tree_checked, l.ambiguous)
+        let subs = l.submodules.map_or_else(|| "null".into(), |cov| format!("{{\"native_gitlinks\": {}, \"asserted_blake3_gitlinks\": {}, \"verified_submodules\": {}}}", cov.legacy_gitlinks(), cov.asserted_blake3_gitlinks, cov.verified_submodules));
+        format!(",\n  \"v3\": {{\n    \"profile\": \"{LINKS_PROFILE_ID}\", \"digest\": {}, \"tree_digest\": {},\n    \"records\": {}, \"current\": {}, \"verified\": {}, \"legacy_verified\": {},\n    \"tree_checked\": {}, \"parents\": [{parents}], \"ambiguous\": {},\n    \"submodules\": {subs}\n  }}", digest(l.digest), digest(l.tree_digest), l.records, l.current, l.verified(), l.legacy_verified, l.tree_checked, l.ambiguous)
     });
     let digest_json = match &report.digest {
         Some(d) => json_escape(&to_hex(d)),
         None => "null".to_owned(),
     };
     let status_detail = match &report.status {
+        CommitmentStatus::Stale if links.is_some_and(|l| l.current) => json_escape("current v3 record has incomplete coverage"),
         CommitmentStatus::Verified | CommitmentStatus::Absent | CommitmentStatus::Stale => "null".to_owned(),
         CommitmentStatus::Unsupported { algorithms } => {
             let items: Vec<String> = algorithms.iter().map(|a| json_escape(a)).collect();
@@ -856,9 +901,14 @@ pub fn format_verify_report_json(report: &VerifyReport) -> String {
 
 /// Format a non-failing [`VerifyReportOid`] for human-readable `git bolt check` output.
 pub fn format_verify_report_oid_human(rev: &str, report: &VerifyReportOid) -> Result<String, String> {
-    let header_line = match &report.status {
-        CommitmentStatus::Verified => format!("OK {}", sanitize_for_tty(rev)),
-        other => format!("UNVERIFIED ({}) {}", other.kind_name(), sanitize_for_tty(rev)),
+    let status = match (&report.status, report.shallow_boundary_hit, report.digest) {
+        (CommitmentStatus::Stale, true, None) => "partial",
+        _ => report.status.kind_name(),
+    };
+    let header_line = if report.status == CommitmentStatus::Verified {
+        format!("OK {}", sanitize_for_tty(rev))
+    } else {
+        format!("UNVERIFIED ({status}) {}", sanitize_for_tty(rev))
     };
     let digest_str = match &report.digest {
         Some(d) => to_hex(d),
@@ -886,15 +936,7 @@ pub fn format_verify_report_oid_human(rev: &str, report: &VerifyReportOid) -> Re
     };
     Ok(format!(
         "{}\n  blake3:  {}\n  status:  {}\n  ancestry: {}\n  commits: {} carrying, {} plain{}{}{}",
-        header_line,
-        digest_str,
-        report.status.kind_name(),
-        ancestry_desc,
-        report.carrying_commits,
-        report.plain_commits,
-        shallow_note,
-        sub_line,
-        companion_line
+        header_line, digest_str, status, ancestry_desc, report.carrying_commits, report.plain_commits, shallow_note, sub_line, companion_line
     ))
 }
 
@@ -909,7 +951,10 @@ pub fn format_links_human(links: &LinkReport) -> String {
     } else {
         "uncovered"
     };
-    format!("  blake3-v3: {digest}\n  v3 links: {} record(s), current: {}, tree: {tree}, parents: [{parents}]", links.records, links.current)
+    let subs = links.submodules.filter(|s| *s != Default::default()).map_or_else(String::new, |s| {
+        format!("\n  v3 submodules: {} native, {} asserted-blake3, {} verified", s.legacy_gitlinks(), s.asserted_blake3_gitlinks, s.verified_submodules)
+    });
+    format!("  blake3-v3: {digest}\n  v3 links: {} record(s), current: {}, tree: {tree}, parents: [{parents}]{subs}", links.records, links.current)
 }
 
 /// Format a non-failing [`VerifyReport`] for human-readable `git bolt check` output (SHA-1 1.x compatibility API).
@@ -932,7 +977,10 @@ pub fn fsck_repo(repo: &mut GitRepo) -> Result<String, String> {
     fsck_repo_with_options(repo, true)
 }
 
-pub(crate) fn refs_with_detached_head(repo: &GitRepo) -> Result<Vec<(String, GitOid)>, String> {
+pub(crate) fn refs_with_detached_head(repo: &GitRepo, allow_shallow: bool) -> Result<Vec<(String, GitOid)>, String> {
+    if !allow_shallow && repo.has_shallow_grafts() {
+        return Err("repository is a shallow clone (unshallow first)".into());
+    }
     let mut refs = repo.for_each_ref_oid(None)?;
     if repo.head_symref()?.is_none() {
         let head_oid = repo.rev_parse_oid("HEAD")?;
@@ -943,10 +991,7 @@ pub(crate) fn refs_with_detached_head(repo: &GitRepo) -> Result<Vec<(String, Git
 
 /// Verify all refs in a repository with explicit `allow_shallow` control.
 pub fn fsck_repo_with_options(repo: &mut GitRepo, allow_shallow: bool) -> Result<String, String> {
-    if !allow_shallow && repo.has_shallow_grafts() {
-        return Err("repository is a shallow clone (unshallow first)".into());
-    }
-    let refs = refs_with_detached_head(repo)?;
+    let refs = refs_with_detached_head(repo, allow_shallow)?;
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
     let mut session = VerifySession::new(allow_shallow);
@@ -1380,8 +1425,12 @@ fn inspect_head_state(repo: &mut GitRepo) -> HeadState {
         Err(e) => return HeadState::Invalid(e.message),
     };
     match repo.read_object_oid(&commit_oid) {
-        Ok((ObjKind::Commit, raw)) => match parse_commit_oid(raw, repo.object_format) {
-            Ok(p) => HeadState::Commit { oid: commit_oid, carrying: matches!(p.class, CommitClassOid::Carrying { .. }) },
+        Ok((ObjKind::Commit, raw)) => match crate::chain::parse_commit_links_oid(raw, repo.object_format) {
+            Ok((p, records)) => HeadState::Commit {
+                oid: commit_oid,
+                carrying: matches!(p.class, CommitClassOid::Carrying { .. })
+                    || (!matches!(p.class, CommitClassOid::Stale) && matches!(records.as_slice(), [r] if r.matches(&p))),
+            },
             Err(e) => HeadState::Invalid(format!("{} (unreadable: {})", &commit_oid.to_hex()[..7], e.message)),
         },
         Ok((kind, _)) => HeadState::Invalid(format!("{} (expected commit, got {})", &commit_oid.to_hex()[..7], kind.as_str())),

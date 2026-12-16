@@ -1,7 +1,7 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::canonical::has_gpgsig_header;
-use git_bolt::chain::{CommitClass, parse_commit};
+use git_bolt::chain::parse_commit_links_oid;
 use git_bolt::git::{GitRepo, ObjKind, resolve_real_git};
 use git_bolt::hooks::fsck_repo;
 use std::fs;
@@ -105,8 +105,8 @@ fn assert_carrying_and_verified(repo_dir: &Path, home: &Path, rev: &str) {
     let (kind, raw) = repo.read_object(&oid).unwrap();
     assert_eq!(kind, ObjKind::Commit);
     assert!(has_gpgsig_header(&raw), "{rev} must carry gpgsig");
-    let parsed = parse_commit(raw).unwrap();
-    assert!(matches!(parsed.class, CommitClass::Carrying { .. }), "{rev} must be carrying");
+    let (parsed, records) = parse_commit_links_oid(raw, git_bolt::git::ObjectFormat::Sha1).unwrap();
+    assert!(matches!(records.as_slice(), [r] if r.matches(&parsed)), "{rev} must be carrying");
 }
 
 #[test]

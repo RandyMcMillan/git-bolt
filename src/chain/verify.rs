@@ -1,18 +1,18 @@
 //! Commit-chain inspection, session caching, and submodule verification.
 
 mod walk;
-use super::cache::DigestCache;
-use super::hash::{checked_add_cov, staged_lookup, walk_checked_out_gitlinks};
+use super::LinkReport;
+use super::cache::{CommitMemo, DigestCache, Value};
+use super::hash::{checked_add_cov, walk_checked_out_gitlinks};
 use super::links::{Evidence, tree_map};
 use super::parse::{ChainError, ChainErrorKind, CommitClassOid, parse_commit_detailed};
-use super::{LinkReport, StagedDigests};
-use crate::cache::PackDeps;
+use crate::cache::{Fact, Scope};
 use crate::canonical::{B3Digest, ContextKeys};
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, Oid, StoreError};
 use crate::hex::to_hex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use walk::walk_unverified_chain;
+use walk::{Demand, walk};
 
 /// Structured commitment outcome for the target commit (`SPEC.md §3.1`, `#12`).
 /// Object-read / I/O failures are returned separately via [`StoreError`] so callers
@@ -213,11 +213,51 @@ pub(super) struct VerifiedCommitInfo {
     unknown_companion_algorithms: Vec<String>,
     reachable_grafts: BTreeSet<GitOid>,
     pub(super) tip_submodules: SubmoduleCoverage,
-    pub(super) pack_deps: Option<PackDeps>,
-    pub(super) can_cache_verified: bool,
+    // Every named observation in this entire subtree was resolved by its own
+    // direct links. A later walk cannot inherit any hidden, detached claims.
+    closed: bool,
 }
 
 impl VerifiedCommitInfo {
+    pub(super) fn fact(&self, digest: B3Digest) -> Option<Fact> {
+        if !self.closed
+            || !self.reachable_grafts.is_empty()
+            || !self.unknown_companion_algorithms.is_empty()
+            || self.tip_submodules.asserted_blake3_gitlinks != 0
+            || self.tip_submodules.verified_submodules != 0
+        {
+            return None;
+        }
+        let n = self.tip_submodules.legacy_sha1_gitlinks;
+        let h3 = self.links.digest?;
+        match self.status {
+            CommitmentStatus::Absent => Some(Fact::Plain(digest, h3, n)),
+            CommitmentStatus::Verified if self.links.verified() => Some(Fact::Named(digest, h3, n)),
+            CommitmentStatus::Verified if self.links.legacy_verified => Some(Fact::Carrying(digest, h3, n)),
+            _ => None,
+        }
+    }
+
+    // Only hook-internal sessions can take this shortcut. Public reports always
+    // read the actual carrier so they can enumerate its individual links.
+    pub(super) fn complete(n: usize, legacy: bool, named: bool, h3: B3Digest) -> Self {
+        Self {
+            links: LinkReport {
+                digest: Some(h3),
+                legacy_verified: legacy,
+                current: named,
+                tree_checked: named,
+                records: usize::from(named),
+                ..Default::default()
+            },
+            status: if legacy || named { CommitmentStatus::Verified } else { CommitmentStatus::Absent },
+            unknown_companion_algorithms: Vec::new(),
+            reachable_grafts: BTreeSet::new(),
+            tip_submodules: SubmoduleCoverage { legacy_sha1_gitlinks: n, ..Default::default() },
+            closed: true,
+        }
+    }
+
     fn to_tip_report(&self, tip: GitOid, carrying_commits: usize, plain_commits: usize) -> VerifyReportOid {
         let shallow_boundary_hit = !self.reachable_grafts.is_empty();
         let ancestry = if shallow_boundary_hit {
@@ -241,14 +281,17 @@ impl VerifiedCommitInfo {
 }
 
 enum RepoBinding {
-    Unbound { open_disk: bool },
+    Unbound,
     Bound { common_dir: PathBuf, format: ObjectFormat, shallow: HashSet<GitOid> },
 }
 
 /// Reusable multi-ref verification state bound to a single `allow_shallow` mode.
 /// Sharing one `VerifySession` across refs (e.g., `fsck`, `coverage`, `verify_ref_batch`)
 /// turns `O(refs * commits)` verification into `O(refs + unique_commits)` while preserving
-/// exact per-tip ancestry and submodule coverage on cache hits and regardless of tip order (`#13`).
+/// exact per-tip ancestry and submodule coverage on cache hits (`#13`). Named
+/// observations are cumulative across the requested roots. The aggregate verdict
+/// is order-independent; a contradiction is discovered when the second piece
+/// of evidence arrives. Accept the group only after the last check succeeds.
 pub struct VerifySession {
     cache: DigestCache,
     allow_shallow: bool,
@@ -257,16 +300,20 @@ pub struct VerifySession {
 
 impl VerifySession {
     pub fn new(allow_shallow: bool) -> Self {
-        Self { cache: DigestCache::memory_only(), allow_shallow, binding: RepoBinding::Unbound { open_disk: false } }
+        Self { cache: DigestCache::memory_only(), allow_shallow, binding: RepoBinding::Unbound }
     }
 
-    /// Create a verification session lazily backed by the pack/loose-bound local disk cache
-    /// (`<common_dir>/bolt-cache`). Used strictly by hook paths (`verify_ref_batch`), never
-    /// by `fsck` or `check`. The disk cache is opened only if a ref update actually requires
-    /// chain inspection. A local branch pointing to a plain commit still needs
-    /// inspection; deletes, symbolic updates and unchanged targets do not.
-    pub(crate) fn new_with_disk_cache(allow_shallow: bool) -> Self {
-        Self { cache: DigestCache::memory_only(), allow_shallow, binding: RepoBinding::Unbound { open_disk: true } }
+    pub(crate) fn hook(repo: &GitRepo, scope: Scope, reuse: bool) -> Self {
+        let mut session = Self::new(true);
+        session.cache = DigestCache::for_hook(repo, scope, reuse);
+        session.cache.coverage_trial = reuse && scope == Scope::Storage && !repo.has_shallow_grafts();
+        session.bind_repo(repo);
+        session
+    }
+
+    pub(crate) fn anchored_tree(&mut self, repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid) -> Result<B3Digest, ChainError> {
+        self.bind_repo(repo);
+        super::hash::compute_commit_tree_cached(repo, ctx, oid, &mut self.cache)
     }
 
     /// Measurements of a successfully inspected object in this session, including partial observations.
@@ -285,12 +332,8 @@ impl VerifySession {
         self.cache
     }
 
-    pub(crate) fn iter_session_digests(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
-        self.cache.iter_computed_digests()
-    }
-
     /// Bind the session to `repo`'s `(common_dir, object_format, effective_shallow_oids)` snapshot;
-    /// lazily attaches the disk cache on first bind when configured, and invalidates cached state
+    /// invalidate cached state
     /// if a caller reuses the session across a different repository or mutated shallow grafts.
     fn bind_repo(&mut self, repo: &GitRepo) {
         let shallow = repo.effective_shallow_oids();
@@ -299,17 +342,9 @@ impl VerifySession {
                 return;
             }
             RepoBinding::Bound { .. } => self.cache = DigestCache::memory_only(),
-            RepoBinding::Unbound { open_disk: true } => {
-                self.cache.attach_disk(&repo.common_dir, repo.object_format);
-            }
-            RepoBinding::Unbound { open_disk: false } => {}
+            RepoBinding::Unbound => {}
         }
         self.binding = RepoBinding::Bound { common_dir: repo.common_dir.clone(), format: repo.object_format, shallow };
-    }
-
-    /// Atomically persist validated entries accumulated during a successful verification run.
-    pub(crate) fn persist_cache(&mut self) {
-        self.cache.persist();
     }
 
     /// Count distinct carrying commits whose BLAKE3 headers passed verification in this session.
@@ -329,8 +364,7 @@ fn chain_err_to_status(e: ChainError) -> Result<CommitmentStatus, StoreError> {
 
 #[derive(Default)]
 struct WalkScratch {
-    verified: HashMap<GitOid, VerifiedCommitInfo>,
-    digests: StagedDigests,
+    done: HashMap<GitOid, CommitMemo>,
     pending: Option<Evidence>,
     carrying_commits: usize,
     plain_commits: usize,
@@ -338,12 +372,19 @@ struct WalkScratch {
 }
 
 impl WalkScratch {
-    fn get_verified<'a>(&'a self, cache: &'a DigestCache, oid: &GitOid) -> Option<&'a VerifiedCommitInfo> {
-        cache.get_verified(oid).or_else(|| self.verified.get(oid))
+    fn get<'a>(&'a self, cache: &'a DigestCache, oid: &GitOid) -> Option<&'a CommitMemo> {
+        self.done.get(oid).or_else(|| cache.commits.get(oid))
     }
 
-    fn is_verified(&self, cache: &DigestCache, oid: &GitOid) -> bool {
-        cache.is_verified(oid) || self.verified.contains_key(oid)
+    fn accept(self, cache: &mut DigestCache) {
+        if let Some(pending) = self.pending {
+            cache.pending = pending;
+        }
+        if cache.commits.is_empty() {
+            cache.commits = self.done;
+        } else {
+            cache.commits.extend(self.done);
+        }
     }
 
     fn fail_report(&self, tip: GitOid, status: CommitmentStatus, unknown: Vec<String>) -> VerifyReportOid {
@@ -370,8 +411,10 @@ fn finalize_tip_report(
     scratch: &WalkScratch,
 ) -> Result<VerifyReportOid, StoreError> {
     let tip = report.commit_oid;
-    let tip_digest =
-        if need_tip_digest || expected_digest.is_some() || report.tip_carries_lines { staged_lookup(&scratch.digests, cache, &tip).map(|v| v.0) } else { None };
+    let tip_digest = match scratch.get(cache, &tip).map(CommitMemo::value) {
+        Some(Value::Known(d)) if need_tip_digest || expected_digest.is_some() || report.tip_carries_lines => Some(d),
+        _ => None,
+    };
     if expected_digest.is_some() && tip_digest.is_none() {
         return Err(StoreError::missing_msg("cannot verify a pinned digest across a shallow boundary"));
     }
@@ -406,34 +449,20 @@ fn inspect_tip(
 ) -> Result<VerifyReportOid, StoreError> {
     let mut scratch = WalkScratch::default();
 
-    let report = if let Some(info) = cache.get_verified(tip) {
-        let (carrying, plain) = if info.status == CommitmentStatus::Verified { (1, 0) } else { (0, 1) };
-        scratch.carrying_commits = carrying;
-        scratch.plain_commits = plain;
-        info.to_tip_report(*tip, carrying, plain)
+    let demand = if cache.coverage_trial && !need_tip_digest && expected_digest.is_none() { Demand::Coverage } else { Demand::Full };
+    if let Err(e) = walk(repo, ctx, tip, cache, allow_shallow, demand, &mut scratch) {
+        let unknown = std::mem::take(&mut scratch.tip_unknown);
+        return Ok(scratch.fail_report(*tip, chain_err_to_status(e)?, unknown));
+    }
+    let info = scratch.get(cache, tip).and_then(CommitMemo::verified).ok_or_else(|| StoreError::failed("unverified tip"))?;
+    let counts = if scratch.done.is_empty() {
+        if info.status == CommitmentStatus::Verified { (1, 0) } else { (0, 1) }
     } else {
-        match walk_unverified_chain(repo, ctx, tip, cache, allow_shallow, &mut scratch) {
-            Ok(()) => scratch.verified.get(tip).expect("tip must be verified after clean post-order DFS").to_tip_report(
-                *tip,
-                scratch.carrying_commits,
-                scratch.plain_commits,
-            ),
-            Err(e) => {
-                let unknown = std::mem::take(&mut scratch.tip_unknown);
-                return Ok(scratch.fail_report(*tip, chain_err_to_status(e)?, unknown));
-            }
-        }
+        (scratch.carrying_commits, scratch.plain_commits)
     };
-
-    let report = finalize_tip_report(cache, report, expected_digest, need_tip_digest, &scratch)?;
-
-    // Commit verified state into `cache` (and pack-only carrying commits into the disk
-    // cache buffer) ONLY if the final report passed header and pin verification cleanly.
+    let report = finalize_tip_report(cache, info.to_tip_report(*tip, counts.0, counts.1), expected_digest, need_tip_digest, &scratch)?;
     if !report.status.is_failure() {
-        if let Some(pending) = scratch.pending {
-            cache.pending = pending;
-        }
-        cache.commit_walk(scratch.digests, scratch.verified);
+        scratch.accept(cache);
     }
 
     Ok(report)
@@ -519,6 +548,21 @@ fn header_mismatch(what: impl std::fmt::Display, oid: &GitOid, expected: &B3Dige
     ))
 }
 
+/// Historical raw-ID API, not verification. Shares the graph engine but never
+/// promotes a computed ID to a successful inspection.
+pub(super) fn digest_only(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
+    let mut scratch = WalkScratch::default();
+    walk(repo, ctx, oid, cache, true, Demand::Historical, &mut scratch)?;
+    match scratch.get(cache, oid).map(CommitMemo::value) {
+        Some(Value::Known(d)) => {
+            scratch.accept(cache);
+            Ok(d)
+        }
+        Some(Value::Shallow(g)) => Err(ChainError::shallow_boundary(format!("plain ancestor {} is a .git/shallow graft", g.to_hex()))),
+        _ => Err(ChainError::mismatch("failed to compute commit digest")),
+    }
+}
+
 /// Independently verify the whole graph before returning a named H3 commit measurement.
 pub fn verify_commit_v3_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid) -> Result<B3Digest, ChainError> {
     verify_commit_v3_with_pin(repo, ctx, oid, None)
@@ -544,6 +588,7 @@ fn verify_submodules_for_commit(
     commit_oid: &GitOid,
     mut cov: SubmoduleCoverage,
     allow_shallow: bool,
+    use_links: bool,
 ) -> Result<SubmoduleCoverage, ChainError> {
     let total_asserted = checked_add_cov(cov.asserted_blake3_gitlinks, cov.verified_submodules)?;
     if total_asserted == 0 {
@@ -559,8 +604,8 @@ fn verify_submodules_for_commit(
         CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
         _ => Default::default(),
     };
-    let named = records.iter().any(|r| r.tree.0 == parsed.tree);
-    let gitlinks = tree_map(&records, parsed.tree, &legacy).ok_or_else(|| ChainError::malformed("ambiguous gitlink context"))?;
+    let named = use_links && records.iter().any(|r| r.tree.0 == parsed.tree);
+    let gitlinks = if named { tree_map(&records, parsed.tree, &legacy).ok_or_else(|| ChainError::malformed("ambiguous gitlink context"))? } else { &legacy };
 
     let mut verified_now = 0usize;
     let mut scan_cache = DigestCache::memory_only();
@@ -603,7 +648,20 @@ pub fn verify_checked_out_submodules_oid_with_options(
     report: &mut VerifyReportOid,
     allow_shallow: bool,
 ) -> Result<(), ChainError> {
-    report.submodules = verify_submodules_for_commit(repo, ctx, &report.commit_oid, report.submodules, allow_shallow)?;
+    report.submodules = verify_submodules_for_commit(repo, ctx, &report.commit_oid, report.submodules, allow_shallow, false)?;
+    Ok(())
+}
+
+/// Verify the submodules asserted in the H3 interpretation of the specified commit.
+pub fn verify_link_submodules_oid(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    commit: &GitOid,
+    links: &mut LinkReport,
+    allow_shallow: bool,
+) -> Result<(), ChainError> {
+    let cov = links.submodules.ok_or_else(|| ChainError::incomplete("ambiguous v3 submodule context"))?;
+    links.submodules = Some(verify_submodules_for_commit(repo, ctx, commit, cov, allow_shallow, true)?);
     Ok(())
 }
 
@@ -620,7 +678,7 @@ pub fn verify_checked_out_submodules_with_options(
     allow_shallow: bool,
 ) -> Result<(), ChainError> {
     repo.require_sha1_with("verify_checked_out_submodules", "verify_checked_out_submodules_oid_with_options").map_err(ChainError::malformed)?;
-    report.submodules = verify_submodules_for_commit(repo, ctx, &GitOid::Sha1(report.commit_oid), report.submodules, allow_shallow)?;
+    report.submodules = verify_submodules_for_commit(repo, ctx, &GitOid::Sha1(report.commit_oid), report.submodules, allow_shallow, false)?;
     Ok(())
 }
 

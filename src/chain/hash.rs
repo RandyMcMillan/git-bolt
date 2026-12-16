@@ -1,13 +1,12 @@
 //! Canonical BLAKE3 blob, tree, submodule gitlink, and commit digest computation.
 
 use super::cache::{DigestCache, PlainTreeMemo};
-use super::parse::{ChainError, ChainErrorKind, CommitClassOid, ParsedCommitOid, parse_historical};
+use super::parse::{ChainError, ChainErrorKind, CommitClassOid, parse_historical};
 use super::verify::{SubmoduleCoverage, verify_commit_v3_with_pin};
-use super::{GitlinkMap, GitlinkOidMap, StagedDigests, gitlinks_to_oid_map, gitlinks_to_sha1_map};
-use crate::cache::{PackDeps, merge_pack_deps};
+use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map, gitlinks_to_sha1_map};
 use crate::canonical::{
-    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD, build_canonical_commit,
-    encode_canonical_tree_oid, validate_sorted_unique, validate_tree_entry_name,
+    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD, encode_canonical_tree_oid,
+    validate_sorted_unique, validate_tree_entry_name,
 };
 use crate::git::{GitOid, GitRepo, GitTreeEntry, ObjKind, Oid, parse_git_tree_oid, parse_tag_target_oid};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,11 +14,6 @@ use std::path::{Path, PathBuf};
 use std::vec::IntoIter;
 
 static EMPTY_GITLINKS: GitlinkOidMap = BTreeMap::new();
-
-/// Stream a blob from `git cat-file --batch-command` into single-threaded BLAKE3 (`CTX_FILE`).
-pub fn hash_blob_streaming_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
-    hash_blob_streaming_with_deps(repo, ctx, oid, cache).map(|(d, _)| d)
-}
 
 /// Stream a SHA-1 blob into single-threaded BLAKE3 (`CTX_FILE`) (1.x compatibility API).
 pub fn hash_blob_streaming(repo: &mut GitRepo, ctx: &ContextKeys, oid: &Oid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
@@ -37,14 +31,10 @@ pub(super) fn ensure_oid_matches_repo(repo: &GitRepo, oid: &GitOid) -> Result<()
     Ok(())
 }
 
-fn hash_blob_streaming_with_deps(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    oid: &GitOid,
-    cache: &mut DigestCache,
-) -> Result<(B3Digest, Option<PackDeps>), ChainError> {
+/// Stream a blob from `git cat-file --batch-command` into single-threaded BLAKE3 (`CTX_FILE`).
+pub fn hash_blob_streaming_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
     ensure_oid_matches_repo(repo, oid)?;
-    if let Some(hit) = cache.get_blob_with_deps(oid) {
+    if let Some(hit) = cache.blob(oid) {
         return Ok(hit);
     }
     let dig = repo.stream_object_oid(
@@ -72,8 +62,8 @@ fn hash_blob_streaming_with_deps(
             }
         },
     )?;
-    let deps = cache.put_blob(*oid, dig);
-    Ok((dig, deps))
+    cache.put_blob(*oid, dig);
+    Ok(dig)
 }
 
 const MAX_CHECKOUT_SCAN_NODES: usize = 100_000;
@@ -212,12 +202,16 @@ pub(super) fn walk_checked_out_gitlinks(
     Ok(())
 }
 
-/// Resolve any locally checked-out submodule gitlinks inside `root_tree` into a `GitlinkOidMap`.
-/// Verifies each submodule commit chain before recording its BLAKE3 digest so forged submodule
-/// headers are never copied into `bolt-gitlink`.
+/// Historical API: H1 values for legacy `bolt-gitlink` statements.
+/// Use [`resolve_v3_gitlinks_oid`] for new `g=` fields.
 pub fn resolve_local_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<GitlinkOidMap, ChainError> {
     let mut empty = DigestCache::memory_only();
-    resolve_local_gitlinks_cached(repo, ctx, root_tree, &mut empty, &EMPTY_GITLINKS)
+    resolve_local_gitlinks_cached(repo, ctx, root_tree, &mut empty, None)
+}
+
+/// Checked H3 values for the `g=` fields of a v3 record.
+pub fn resolve_v3_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<GitlinkOidMap, ChainError> {
+    resolve_local_gitlinks_cached(repo, ctx, root_tree, &mut DigestCache::memory_only(), Some(&EMPTY_GITLINKS))
 }
 
 /// Resolve locally checked-out SHA-1 submodule gitlinks (1.x compatibility API).
@@ -231,14 +225,20 @@ pub(super) fn resolve_local_gitlinks_cached(
     ctx: &ContextKeys,
     root_tree: &GitOid,
     cache: &mut DigestCache,
-    legacy: &GitlinkOidMap,
+    legacy_pins_for_v3: Option<&GitlinkOidMap>,
 ) -> Result<GitlinkOidMap, ChainError> {
     let mut out = BTreeMap::new();
     walk_checked_out_gitlinks(repo, root_tree, cache, |gitlink_oid, _child_path, open_sub| {
         if let Some(mut sub_repo) = open_sub().map_err(ChainError::store_failure)?
             && sub_repo.object_format == gitlink_oid.format()
         {
-            match verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy.get(&gitlink_oid)) {
+            let digest = if let Some(legacy) = legacy_pins_for_v3 {
+                verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy.get(&gitlink_oid))
+            } else {
+                super::verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, None, true, true)
+                    .and_then(|r| r.digest.filter(|_| !r.shallow_boundary_hit).ok_or_else(|| ChainError::incomplete("incomplete H1 submodule")))
+            };
+            match digest {
                 Ok(digest) => {
                     if let Some(prior) = out.insert(gitlink_oid, digest)
                         && prior != digest
@@ -252,7 +252,9 @@ pub(super) fn resolve_local_gitlinks_cached(
         }
         Ok(())
     })?;
-    if legacy.keys().any(|id| !out.contains_key(id)) {
+    if let Some(legacy) = legacy_pins_for_v3
+        && legacy.keys().any(|id| !out.contains_key(id))
+    {
         return Err(ChainError::incomplete("cannot reverify legacy submodule assertion"));
     }
     Ok(out)
@@ -266,13 +268,17 @@ pub fn compute_tree_digest_oid(
     gitlinks: &GitlinkOidMap,
     cache: &mut DigestCache,
 ) -> Result<B3Digest, ChainError> {
-    compute_tree_digest_with_coverage(repo, ctx, root_oid, gitlinks, cache).map(|(dig, _, _)| dig)
+    compute_tree_digest_with_coverage(repo, ctx, root_oid, gitlinks, cache).map(|(dig, _)| dig)
 }
 
 /// Compute the canonical pure-BLAKE3 root tree digest (`b3_tree`, `CTX_DIR` + `CTX_FILE`)
 /// for a single commit object. Works on `--depth=1` shallow clones with zero parent walk
 /// and incorporates any `bolt-gitlink` assertions carried by the commit.
 pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid) -> Result<B3Digest, ChainError> {
+    compute_commit_tree_cached(repo, ctx, commit_oid, &mut DigestCache::memory_only())
+}
+
+pub(super) fn compute_commit_tree_cached(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
     ensure_oid_matches_repo(repo, commit_oid)?;
     let (kind, raw) = repo.read_object_oid(commit_oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit {
@@ -283,8 +289,7 @@ pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, com
         CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
         _ => &EMPTY_GITLINKS,
     };
-    let mut cache = DigestCache::memory_only();
-    compute_tree_digest_oid(repo, ctx, &parsed.tree, gl, &mut cache)
+    compute_tree_digest_oid(repo, ctx, &parsed.tree, gl, cache)
 }
 
 /// Compute the canonical BLAKE3 directory digest for a SHA-1 tree (1.x compatibility API).
@@ -309,11 +314,9 @@ pub(super) fn compute_tree_digest_with_coverage(
     root_oid: &GitOid,
     gitlinks: &GitlinkOidMap,
     cache: &mut DigestCache,
-) -> Result<(B3Digest, SubmoduleCoverage, Option<PackDeps>), ChainError> {
+) -> Result<(B3Digest, SubmoduleCoverage), ChainError> {
     let res = walk_tree(repo, TreeWalkMode::Digest { ctx, gitlinks }, root_oid, cache)?;
-    let cov = res.coverage();
-    let (dig, deps) = res.digested.expect("digest walk always produces a digest");
-    Ok((dig, cov, deps))
+    Ok((res.digest.expect("digest walk always produces a digest"), res.coverage()))
 }
 
 pub(super) fn checked_add_cov(a: usize, b: usize) -> Result<usize, ChainError> {
@@ -361,9 +364,9 @@ impl<'a> TreeWalkMode<'a> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct TreeChildResult {
-    digested: Option<(B3Digest, Option<PackDeps>)>,
+    digest: Option<B3Digest>,
     height: usize,
     legacy_gl: usize,
     asserted_gl: usize,
@@ -371,7 +374,7 @@ struct TreeChildResult {
 
 impl TreeChildResult {
     fn from_plain_memo(m: PlainTreeMemo, need_digest: bool) -> Self {
-        Self { digested: if need_digest { m.digested } else { None }, height: m.height, legacy_gl: m.legacy_gitlinks, asserted_gl: 0 }
+        Self { digest: if need_digest { m.digest } else { None }, height: m.height, legacy_gl: m.legacy_gitlinks, asserted_gl: 0 }
     }
 
     const fn coverage(&self) -> SubmoduleCoverage {
@@ -384,7 +387,7 @@ fn lookup_plain_tree(mode: TreeWalkMode<'_>, cache: &mut DigestCache, oid: &GitO
         return None;
     }
     let need_digest = mode.needs_digest();
-    cache.get_plain_tree_memo(oid).filter(|m| !need_digest || m.digested.is_some()).map(|m| TreeChildResult::from_plain_memo(m, need_digest))
+    cache.get_plain_tree_memo(oid).filter(|m| !need_digest || m.digest.is_some()).map(|m| TreeChildResult::from_plain_memo(m, need_digest))
 }
 
 struct TreeFrame {
@@ -395,7 +398,6 @@ struct TreeFrame {
     max_child_height: usize,
     legacy_gl: usize,
     asserted_gl: usize,
-    deps: Option<PackDeps>,
 }
 
 impl TreeFrame {
@@ -403,8 +405,7 @@ impl TreeFrame {
         self.max_child_height = self.max_child_height.max(child.height);
         self.legacy_gl = checked_add_cov(self.legacy_gl, child.legacy_gl)?;
         self.asserted_gl = checked_add_cov(self.asserted_gl, child.asserted_gl)?;
-        if let Some((dig, deps)) = child.digested {
-            self.deps = merge_pack_deps(self.deps.take(), deps.as_ref());
+        if let Some(dig) = child.digest {
             self.canon.push(canon_entry(entry, CanonicalTreeTargetOid::Tree(dig)));
         }
         Ok(())
@@ -413,7 +414,7 @@ impl TreeFrame {
 
 fn load_tree_frame(
     repo: &mut GitRepo,
-    cache: &DigestCache,
+    cache: &mut DigestCache,
     oid: GitOid,
     incoming: Option<GitTreeEntry>,
     mode: TreeWalkMode<'_>,
@@ -429,8 +430,10 @@ fn load_tree_frame(
         // malformed tree with a missing child still surfaces `Mismatch` rather than `Incomplete`.
         validate_sorted_unique(entries.iter().map(|e| (e.name.as_slice(), e.is_dir)), entries.len()).map_err(ChainError::mismatch)?;
     }
-    let deps = if mode.needs_digest() && mode.uses_plain_cache() { cache.object_pack_deps(&oid) } else { None };
-    Ok(TreeFrame { oid, incoming, entries: entries.into_iter(), canon: Vec::new(), max_child_height: 0, legacy_gl: 0, asserted_gl: 0, deps })
+    // Include overlay-only trees too: even when a tree isn't memoizable,
+    // its bytes can contribute to the result of a later commit.
+    cache.record_input(&oid);
+    Ok(TreeFrame { oid, incoming, entries: entries.into_iter(), canon: Vec::new(), max_child_height: 0, legacy_gl: 0, asserted_gl: 0 })
 }
 
 fn walk_tree(repo: &mut GitRepo, mode: TreeWalkMode<'_>, root_oid: &GitOid, cache: &mut DigestCache) -> Result<TreeChildResult, ChainError> {
@@ -481,34 +484,32 @@ fn walk_tree(repo: &mut GitRepo, mode: TreeWalkMode<'_>, root_oid: &GitOid, cach
                     stack.push(frame);
                 }
             } else if let Some(ctx) = mode.ctx() {
-                let (d, bdeps) = hash_blob_streaming_with_deps(repo, ctx, &e.oid, cache)?;
-                top.deps = merge_pack_deps(top.deps.take(), bdeps.as_ref());
+                let d = hash_blob_streaming_oid(repo, ctx, &e.oid, cache)?;
                 top.canon.push(canon_entry(e, CanonicalTreeTargetOid::Blob(d)));
             }
         } else {
             let done = stack.pop().unwrap();
             active.remove(&done.oid);
-            let digested = match mode.ctx() {
+            let digest = match mode.ctx() {
                 Some(ctx) => {
                     let encoded = encode_canonical_tree_oid(&done.canon).map_err(ChainError::mismatch)?;
-                    Some((ctx.hash_dir(&encoded), done.deps))
+                    Some(ctx.hash_dir(&encoded))
                 }
                 None => None,
             };
             let height = done.max_child_height + 1;
-            let child = TreeChildResult { digested, height, legacy_gl: done.legacy_gl, asserted_gl: done.asserted_gl };
+            let child = TreeChildResult { digest, height, legacy_gl: done.legacy_gl, asserted_gl: done.asserted_gl };
             if mode.uses_plain_cache() {
-                cache.put_tree_plain(done.oid, PlainTreeMemo { height, legacy_gitlinks: done.legacy_gl, digested: child.digested.clone() });
+                cache.put_tree_plain(done.oid, PlainTreeMemo { height, legacy_gitlinks: done.legacy_gl, digest });
             } else {
-                let local_dig = child.digested.as_ref().map(|&(d, _)| (d, None));
-                local_trees.insert(done.oid, TreeChildResult { digested: local_dig, ..child });
+                local_trees.insert(done.oid, child);
             }
             if let Some(parent) = stack.last_mut() {
                 let entry = done.incoming.expect("non-root tree frame carries its parent entry");
                 parent.accept_child(entry, child)?;
             } else {
                 if need_digest && matched_gitlinks.len() != gitlinks.len() {
-                    return Err(ChainError::malformed("unmatched bolt-gitlink header(s) not present in commit tree"));
+                    return Err(ChainError::malformed("unmatched gitlink assertion (bolt-gitlink or g=) not present in the named tree"));
                 }
                 return Ok(child);
             }
@@ -516,12 +517,10 @@ fn walk_tree(repo: &mut GitRepo, mode: TreeWalkMode<'_>, root_oid: &GitOid, cach
     }
 }
 
-/// Compute the canonical hash-algorithm-free BLAKE3 commit ID (`CTX_COMMIT`, `SPEC.md §2.3`).
+/// Literal H1 calculation (`SPEC.md §2.3`), not evidence of verification.
+/// For checked H3 measurements see [`super::verify_commit_v3_oid`].
 pub fn compute_commit_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
-    let mut staged = StagedDigests::new();
-    let (dig, _) = compute_commit_digest_with_deps(repo, ctx, root_oid, cache, &mut staged)?;
-    cache.absorb_staged(staged);
-    Ok(dig)
+    super::verify::digest_only(repo, ctx, root_oid, cache)
 }
 
 /// Compute the canonical BLAKE3 commit ID for a SHA-1 commit (1.x compatibility API).
@@ -529,112 +528,19 @@ pub fn compute_commit_digest(repo: &mut GitRepo, ctx: &ContextKeys, root_oid: &O
     compute_commit_digest_oid(repo, ctx, &GitOid::Sha1(*root_oid), cache)
 }
 
-pub(super) fn staged_lookup(staged: &StagedDigests, cache: &DigestCache, oid: &GitOid) -> Option<(B3Digest, Option<PackDeps>)> {
-    staged.get(oid).cloned().or_else(|| cache.get_commit_with_deps(oid))
-}
-
-fn staged_has(staged: &StagedDigests, cache: &DigestCache, oid: &GitOid) -> bool {
-    staged.contains_key(oid) || cache.get_commit_oid(oid).is_some()
-}
-
-pub(super) fn compute_commit_digest_with_deps(
+/// One peel for all target kinds. Inspect only the outer tag for ref-specific
+/// claims, before following its edge. Never materialize a terminal blob.
+pub(crate) fn peel_target_oid(
     repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    root_oid: &GitOid,
-    cache: &mut DigestCache,
-    staged: &mut StagedDigests,
-) -> Result<(B3Digest, Option<PackDeps>), ChainError> {
-    ensure_oid_matches_repo(repo, root_oid)?;
-    if let Some(hit) = staged_lookup(staged, cache, root_oid) {
-        return Ok(hit);
-    }
-
-    struct ReadyCommit {
-        parsed: ParsedCommitOid,
-        tree_dig: B3Digest,
-        tree_deps: Option<PackDeps>,
-    }
-
-    let mut stack: Vec<(GitOid, Option<ReadyCommit>)> = vec![(*root_oid, None)];
-    let mut active: HashSet<GitOid> = HashSet::new();
-    let mut shallow_blocked: HashSet<GitOid> = HashSet::new();
-    let mut first_shallow_graft: Option<GitOid> = None;
-
-    while let Some((oid, ready_opt)) = stack.pop() {
-        let ReadyCommit { parsed, tree_dig, tree_deps } = match ready_opt {
-            Some(ready) => ready,
-            None => {
-                if shallow_blocked.contains(&oid) || staged_has(staged, cache, &oid) {
-                    continue;
-                }
-                if !active.insert(oid) {
-                    return Err(ChainError::mismatch(format!("commit graph cycle at {}", oid.to_hex())));
-                }
-                let (kind, raw) = repo.read_object_oid(&oid).map_err(ChainError::store)?;
-                if kind != ObjKind::Commit {
-                    return Err(ChainError::mismatch(format!("expected commit for {}, got {}", oid.to_hex(), kind.as_str())));
-                }
-                let p = parse_historical(raw, repo.object_format)?;
-                if let CommitClassOid::Carrying { ref expected_tree, ref expected_parents, .. } = p.class {
-                    active.remove(&oid);
-                    let canon = build_canonical_commit(expected_tree, expected_parents, &p.raw);
-                    let cdeps = cache.object_pack_deps(&oid);
-                    staged.insert(oid, (ctx.hash_commit(&canon), cdeps));
-                    continue;
-                }
-                // Audit I1 + RC-2: Always verify this plain commit's tree/blobs BEFORE checking
-                // shallow truncation, and if it IS a `.git/shallow` graft, mark it shallow-blocked
-                // instead of early-returning so every sibling merge arm above declared grafts is
-                // still fully verified (never masking a missing blob on another arm!).
-                let (tree_dig, _, tree_deps) = compute_tree_digest_with_coverage(repo, ctx, &p.tree, &EMPTY_GITLINKS, cache)?;
-                if repo.is_shallow_graft(&oid) && !p.parents.is_empty() {
-                    active.remove(&oid);
-                    shallow_blocked.insert(oid);
-                    first_shallow_graft.get_or_insert(oid);
-                    continue;
-                }
-                let missing_parents: Vec<GitOid> =
-                    p.parents.iter().copied().filter(|pid| !shallow_blocked.contains(pid) && !staged_has(staged, cache, pid)).collect();
-                if !missing_parents.is_empty() {
-                    stack.push((oid, Some(ReadyCommit { parsed: p, tree_dig, tree_deps })));
-                    for pid in missing_parents.into_iter().rev() {
-                        stack.push((pid, None));
-                    }
-                    continue;
-                }
-                ReadyCommit { parsed: p, tree_dig, tree_deps }
-            }
-        };
-        active.remove(&oid);
-        if parsed.parents.iter().any(|pid| shallow_blocked.contains(pid)) {
-            shallow_blocked.insert(oid);
-            continue;
-        }
-        let mut deps = merge_pack_deps(cache.object_pack_deps(&oid), tree_deps.as_ref());
-        let mut parent_digs = Vec::with_capacity(parsed.parents.len());
-        for pid in &parsed.parents {
-            let (pd, pdeps) = staged_lookup(staged, cache, pid).ok_or_else(|| ChainError::mismatch("missing computed parent digest"))?;
-            deps = merge_pack_deps(deps, pdeps.as_ref());
-            parent_digs.push(pd);
-        }
-        let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
-        staged.insert(oid, (ctx.hash_commit(&canon), deps));
-    }
-
-    if let Some(graft) = first_shallow_graft {
-        return Err(ChainError::shallow_boundary(format!("plain ancestor {} is a .git/shallow graft", graft.to_hex())));
-    }
-
-    staged_lookup(staged, cache, root_oid).ok_or_else(|| ChainError::mismatch("failed to compute commit digest"))
-}
-
-/// Peel up to 64 annotated tag layers to a commit, checking declared target types and rejecting cycles.
-pub fn peel_to_commit_oid(repo: &mut GitRepo, start: &GitOid) -> Result<GitOid, ChainError> {
+    start: &GitOid,
+    mut inspect_outer: impl FnMut(&[u8]) -> Result<(), ChainError>,
+) -> Result<(ObjKind, GitOid), ChainError> {
     ensure_oid_matches_repo(repo, start)?;
     let mut cur = *start;
     let mut seen = HashSet::new();
     let mut expected_kind: Option<ObjKind> = None;
-    for _ in 0..=64 {
+    const MAX_TAG_DEPTH: usize = 64;
+    for depth in 0..=MAX_TAG_DEPTH {
         if !seen.insert(cur) {
             return Err(ChainError::mismatch("tag cycle"));
         }
@@ -644,18 +550,29 @@ pub fn peel_to_commit_oid(repo: &mut GitRepo, start: &GitOid) -> Result<GitOid, 
         {
             return Err(ChainError::mismatch(format!("tag target type mismatch: declared {}, actual {}", exp.as_str(), kind.as_str())));
         }
-        match kind {
-            ObjKind::Commit => return Ok(cur),
-            ObjKind::Tag => {
-                let (_, raw) = repo.read_object_oid(&cur).map_err(ChainError::store)?;
-                let (next, decl_kind) = parse_tag_target_oid(&raw, repo.object_format).map_err(ChainError::mismatch)?;
-                cur = next;
-                expected_kind = Some(decl_kind);
-            }
-            other => return Err(ChainError::not_a_commit(format!("expected commit or tag, got {}", other.as_str()))),
+        if kind != ObjKind::Tag {
+            return Ok((kind, cur));
         }
+        if depth == MAX_TAG_DEPTH {
+            break;
+        }
+        let (_, raw) = repo.read_object_oid(&cur).map_err(ChainError::store)?;
+        if depth == 0 {
+            inspect_outer(&raw)?;
+        }
+        let (next, decl_kind) = parse_tag_target_oid(&raw, repo.object_format).map_err(ChainError::mismatch)?;
+        cur = next;
+        expected_kind = Some(decl_kind);
     }
-    Err(ChainError::mismatch("tag chain exceeds depth 64"))
+    Err(ChainError::mismatch(format!("tag chain exceeds depth {MAX_TAG_DEPTH}")))
+}
+
+/// Peel up to 64 annotated tag layers to a commit, checking declared target types and rejecting cycles.
+pub fn peel_to_commit_oid(repo: &mut GitRepo, start: &GitOid) -> Result<GitOid, ChainError> {
+    match peel_target_oid(repo, start, |_| Ok(()))? {
+        (ObjKind::Commit, oid) => Ok(oid),
+        (kind, _) => Err(ChainError::not_a_commit(format!("expected commit or tag, got {}", kind.as_str()))),
+    }
 }
 
 /// Peel up to 64 annotated tag layers to a SHA-1 commit (1.x compatibility API).

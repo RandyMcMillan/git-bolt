@@ -320,22 +320,18 @@ pub(super) fn parse_historical(raw: Vec<u8>, fmt: ObjectFormat) -> Result<Parsed
     parse_commit_detailed(raw, fmt, None).map_err(|(e, _)| e)
 }
 
-/// Format-aware structural classification. On v3, `Carrying` projects just the current
-/// record; use [`parse_link_records`] for all observations, including copied ones.
-pub fn parse_commit_oid(raw: Vec<u8>, fmt: ObjectFormat) -> Result<ParsedCommitOid, ChainError> {
+/// Validate both families in one pass. The first result retains the legacy
+/// positional H1 fields; the second contains all named H3 records.
+pub fn parse_commit_links_oid(raw: Vec<u8>, fmt: ObjectFormat) -> Result<(ParsedCommitOid, Vec<LinkRecord>), ChainError> {
     let mut records = Vec::new();
-    let mut parsed = parse_commit_detailed(raw, fmt, Some(&mut records)).map_err(|(e, _)| e)?;
-    if !records.is_empty() && !matches!(parsed.class, CommitClassOid::Carrying { .. } | CommitClassOid::Stale) {
-        parsed.class = match records.as_slice() {
-            [one] if one.matches(&parsed) => CommitClassOid::Carrying {
-                expected_tree: one.tree.1,
-                expected_parents: one.parents.iter().map(|p| p.1).collect(),
-                gitlinks: one.gitlinks.clone(),
-            },
-            _ => CommitClassOid::Stale,
-        };
-    }
-    Ok(parsed)
+    let parsed = parse_commit_detailed(raw, fmt, Some(&mut records)).map_err(|(e, _)| e)?;
+    Ok((parsed, records))
+}
+
+/// Historical structural view. Never put H3 parent measurements in H1 slots.
+/// Use [`parse_commit_links_oid`] when inspecting a new or mixed commit.
+pub fn parse_commit_oid(raw: Vec<u8>, fmt: ObjectFormat) -> Result<ParsedCommitOid, ChainError> {
+    parse_historical(raw, fmt)
 }
 
 /// Parse a raw SHA-1 commit object's `tree`, `parent`, `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers (1.x compatibility API).

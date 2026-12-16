@@ -658,9 +658,8 @@ fn audit_c4_unmatched_bolt_gitlink_is_rejected_as_malformed() {
     let carrying = add_blake3_headers_to_commit(&mut repo, &head).unwrap();
     let (_, raw) = repo.read_object(&carrying).unwrap();
     let parsed = parse_commit(raw.clone()).unwrap();
-    let git_bolt::chain::CommitClass::Carrying { expected_tree, expected_parents, .. } = parsed.class else {
-        panic!("expected carrying commit");
-    };
+    let expected_tree = git_bolt::chain::parse_link_records(&raw).unwrap()[0].tree().1;
+    let expected_parents = [];
     let mut bogus_gl = GitlinkMap::new();
     bogus_gl.insert([0xab; 20], [0xcd; 32]);
     let forged_bytes = insert_bolt_headers(&raw, &parsed.tree, &expected_tree, &expected_parents, &bogus_gl);
@@ -699,7 +698,9 @@ fn audit_c4_unmatched_bolt_gitlink_is_rejected_as_malformed() {
     let nested_oid = repo.hash_object_write(ObjKind::Commit, &carrying_nested).unwrap();
     let nested_rep = inspect_commit_chain(&mut repo, &ctx, &nested_oid, None, false, true).unwrap();
     assert_eq!(nested_rep.status, CommitmentStatus::Verified, "C4: nested gitlink in later sibling must verify cleanly");
-    assert_eq!(nested_rep.submodules.asserted_blake3_gitlinks, 1);
+    assert_eq!(nested_rep.submodules.legacy_gitlinks(), 1);
+    let (_, coverage) = git_bolt::hooks::inspect_revision_links(&mut repo, &to_hex(&nested_oid), None, None, true, false).unwrap();
+    assert_eq!(coverage.unwrap().submodules.unwrap().asserted_blake3_gitlinks, 1);
 
     let _ = std::fs::remove_dir_all(&root);
 }

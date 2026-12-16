@@ -1,7 +1,7 @@
 //! End-to-end tests for native Git SHA-256 repository support and SHA-1 -> SHA-256 migration.
 
 use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{CommitClassOid, GitlinkOidMap, insert_bolt_headers_oid, parse_commit_oid, verify_commit_chain_oid};
+use git_bolt::chain::{GitlinkOidMap, insert_bolt_headers_oid, parse_commit_oid, verify_commit_chain_oid};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
 use std::fs;
 use std::io::Write;
@@ -145,12 +145,27 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
     fs::write(repo.join("d.txt"), "after gc\n").unwrap();
     git_ok(&repo, &home, &["add", "d.txt"]);
     git_ok(&repo, &home, &["commit", "-m", "post-gc commit"]);
-    let cache_path = repo.join(".git/bolt-cache");
+    let frontier = repo.join(".git/bolt-frontier/manifest");
     if cfg!(any(unix, windows)) {
-        let cache_bytes = fs::read(cache_path).expect("bolt-cache must be written for SHA-256 repo");
-        assert_eq!(&cache_bytes[..8], b"GBC2\0\0\0\x01", "SHA-256 disk cache must carry GBC2 magic");
+        assert!(frontier.is_file(), "Notebook hook should persist its SHA-256 frontier");
+    }
+    if frontier.exists() {
+        fs::remove_file(&frontier).unwrap();
+    }
+    git_ok(&repo, &home, &["config", "bolt.notebook", "false"]);
+    git_ok(&repo, &home, &["branch", "cache-probe"]);
+    git_ok(&repo, &home, &["config", "bolt.notebook", "true"]);
+    if cfg!(any(unix, windows)) {
+        let bytes = fs::read(&frontier).unwrap();
+        let mut key = vec![32];
+        key.extend_from_slice(repo.join(".git").canonicalize().unwrap().as_os_str().as_encoded_bytes());
+        blake3_servil_core::initialize();
+        let context = blake3_servil_core::throughput::context_key("git-bolt frontier repository v1");
+        let expected = blake3_servil_core::convenience::hash_with(blake3_servil_core::Mode::DeriveKeyWith(&context), &key);
+        assert_eq!(&bytes[..8], b"GBFR\0\0\0\x03");
+        assert_eq!(&bytes[8..40], expected.as_bytes());
     } else {
-        assert!(!cache_path.exists(), "disk cache must stay disabled without OS file fingerprints");
+        assert!(!frontier.exists());
     }
 
     // Fetch verification: honest fetch succeeds, forged bolt-tree fetch MUST be rejected!
@@ -298,8 +313,8 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     let rep = verify_commit_chain_oid(&mut grepo, &ContextKeys::new(), &tip, None, false, true).unwrap();
     assert!(rep.tip_carries_lines);
     let (_, raw_tip) = grepo.read_object_oid(&tip).unwrap();
-    let parsed_tip = parse_commit_oid(raw_tip, ObjectFormat::Sha256).unwrap();
-    assert!(matches!(parsed_tip.class, CommitClassOid::Carrying { .. }));
+    let (parsed_tip, records) = git_bolt::chain::parse_commit_links_oid(raw_tip, ObjectFormat::Sha256).unwrap();
+    assert!(matches!(records.as_slice(), [record] if record.matches(&parsed_tip)));
     assert!(matches!(tip, GitOid::Sha256(_)));
 
     // Audit RC regression checks:

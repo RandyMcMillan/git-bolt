@@ -2,7 +2,9 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::canonical::{ContextKeys, build_canonical_commit};
-use git_bolt::chain::{CommitmentStatus, VerifySession, add_blake3_headers_to_commit_oid_typed, inspect_commit_chain_in_session_oid, parse_commit_oid};
+use git_bolt::chain::{
+    CommitmentStatus, VerifySession, add_blake3_headers_to_commit_oid_typed, inspect_commit_chain_in_session_oid, parse_commit_links_oid, parse_commit_oid,
+};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
 use git_bolt::hex::to_hex;
 use std::path::PathBuf;
@@ -93,6 +95,8 @@ fn emits_only_new_links_and_preserves_labels() {
         let bytes = r.raw(stamped);
         assert_eq!(bytes, format!("tree {}\n{META}\n{}\n\nroot\n", r.tree.to_hex(), r.line));
         assert_eq!(stamped, r.stamp(stamped));
+        let old = parse_commit_oid(bytes.as_bytes().to_vec(), r.tree.format()).unwrap();
+        assert!(matches!(old.class, git_bolt::chain::CommitClassOid::Plain), "H3 does not belong in a legacy claim slot");
         let root_d = r.root_digest();
         let h3 = format!("blake3-v3:{root_d}");
         assert_eq!(r.run(&["id", "--v3", &stamped.to_hex()], 0).trim(), h3);
@@ -102,6 +106,42 @@ fn emits_only_new_links_and_preserves_labels() {
         r.run(&["check", &stamped.to_hex(), "--expect", &h3, "--expect", &h1, "--strict-v3"], 0);
         r.run(&["check", &stamped.to_hex(), "--expect", &root_d], 2);
         r.run(&["check", &stamped.to_hex(), "--expect", &format!("blake3-v3:{h1}")], 2);
+        // A v3 refname pin is not specified; fail closed instead of leaving it unpinned.
+        assert!(git_bolt::hex::extract_blake3_pin_from_refname(&format!("refs/tags/v3+blake3-v3-{root_d}")).is_err());
+        assert_eq!(git_bolt::hex::extract_blake3_pin_from_refname("refs/heads/blake3-v3-design").unwrap(), None);
+        // Historical H1 tag/Notebook/anchor labels remain strictly H1 even on a stamped chain.
+        let good_tag = format!("refs/tags/ok+blake3-{h1}");
+        let bad_tag = format!("refs/tags/bad+blake3-{root_d}");
+        assert!(r.repo.as_ref().unwrap().cmd().args(["update-ref", &good_tag, &stamped.to_hex()]).status().unwrap().success());
+        r.run(&["fsck"], 0);
+        assert!(r.repo.as_ref().unwrap().cmd().args(["update-ref", &bad_tag, &stamped.to_hex()]).status().unwrap().success());
+        r.run(&["fsck"], 2);
+        assert!(r.repo.as_ref().unwrap().cmd().args(["update-ref", "-d", &bad_tag]).status().unwrap().success());
+        let book = r.dir.join("book");
+        let seed = format!("# git-bolt-notebook-v1\ncommit\t{}\t{root_d}\n", stamped.to_hex());
+        std::fs::write(&book, seed).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .args(["scan", "--notebook"])
+            .arg(&book)
+            .current_dir(&r.dir)
+            .env("HOME", &r.dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "pre-seeded H3 must collide with H1 Notebook row");
+        let fresh = r.dir.join("fresh");
+        let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .args(["scan", "--notebook"])
+            .arg(&fresh)
+            .current_dir(&r.dir)
+            .env("HOME", &r.dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(
+            std::fs::read_to_string(fresh.join(format!("{}.tsv", &stamped.to_hex()[..2]))).unwrap().contains(&format!("commit\t{}\t{h1}", stamped.to_hex()))
+        );
         let child = r.write(&[stamped], "", "child");
         let written = r.stamp(child);
         assert_eq!(
@@ -200,7 +240,7 @@ fn reject_bad_v3_grammar_without_reinterpreting_other_headers() {
         "bolt-links ".into(),
     ] {
         let raw = format!("tree {}\n{META}\n{bad}\n\n", r.tree.to_hex());
-        assert!(parse_commit_oid(raw.into_bytes(), ObjectFormat::Sha256).is_err(), "accepted {bad:?}");
+        assert!(parse_commit_links_oid(raw.into_bytes(), ObjectFormat::Sha256).is_err(), "accepted {bad:?}");
     }
     let unknown = r.write(&[], "bolt-links future payload", "");
     assert!(r.check(unknown, 1).contains("unsupported"));
@@ -283,7 +323,11 @@ fn submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout() {
         assert_eq!(r.status(one, &mut s), CommitmentStatus::Verified);
         assert_eq!(r.status(two, &mut s), CommitmentStatus::Verified);
         assert_ne!(s.links(&one).unwrap().tree_digest, s.links(&two).unwrap().tree_digest);
-        assert!(r.check(two, 0).contains("\"asserted_blake3_gitlinks\": 1"));
+        let report = r.check(two, 0);
+        let (historical, links) = report.split_once("\"v3\":").unwrap();
+        assert!(historical.contains("\"asserted_blake3_gitlinks\": 0") && links.contains("\"asserted_blake3_gitlinks\": 1"));
+        let unadorned = r.write(&[two], "", "same tree without assertions");
+        assert_eq!(r.run(&["id", "--v3", &unadorned.to_hex(), "--tree"], 0).trim(), format!("tree:blake3-v3:{bare}"));
         r.run(&["check", &two.to_hex(), "--strict", "--verify-submodules"], 1);
         assert_eq!(r.run(&["id", &two.to_hex(), "--tree"], 0).trim(), bare);
         assert_eq!(r.run(&["id", "--v3", &two.to_hex(), "--tree"], 0).trim(), format!("tree:blake3-v3:{resolved}"));
@@ -291,6 +335,10 @@ fn submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout() {
         let result = r.check(ambiguous, 1);
         assert!(result.contains("\"ambiguous\": true") && result.contains("\"digest\": null"), "{result}");
         r.run(&["id", "--v3", &ambiguous.to_hex()], 1);
+        let descendant = r.write(&[ambiguous], "", "no context");
+        assert!(add_blake3_headers_to_commit_oid_typed(r.repo.as_mut().unwrap(), &descendant).is_err());
+        let conflict = r.write(&[], &format!("{a}\n{}", b.replace(&resolved, &"0".repeat(64))), "conflict");
+        r.check(conflict, 2);
         let contradictory = r.write(&[], &format!("{b} p={}:{}", sub.to_hex(), "0".repeat(64)), "ordering");
         r.check(contradictory, 1);
         let cross_role = r.write(&[], &format!("{b}\n{a} p={}:{}", sub.to_hex(), "0".repeat(64)), "roles");

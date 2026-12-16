@@ -50,6 +50,8 @@ fn init_carrying_repo(label: &str) -> (PathBuf, PathBuf, PathBuf) {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&repo_dir).unwrap();
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
+    // These tests exercise the non-Notebook cache regardless of the developer's global enablement.
+    run_git_ok(&repo_dir, &home, &["config", "--local", "bolt.notebook", "false"]);
     fs::create_dir_all(repo_dir.join("dir_a")).unwrap();
     fs::create_dir_all(repo_dir.join("dir_b")).unwrap();
     fs::write(repo_dir.join("dir_a/one.txt"), b"alpha content\n").unwrap();
@@ -73,14 +75,13 @@ fn init_carrying_repo(label: &str) -> (PathBuf, PathBuf, PathBuf) {
     (root, home, repo_dir)
 }
 
-/// Re-sign a modified `.git/bolt-cache` payload with a valid domain-separated BLAKE3 MAC
-/// (used to prove audit commands ignore even valid-MAC poisoned cache files, and to prove
-/// pack/loose invalidation drops entries even when the cache MAC is valid).
+/// Recompute the public checksum to distinguish raw audit reads and
+/// store invalidation from rejection by the checksum alone.
 fn resign_cache(cache_path: &Path, mutate: impl FnOnce(&mut [u8])) {
     let mut raw = fs::read(cache_path).unwrap();
     let body_len = raw.len() - 32;
     mutate(&mut raw[..body_len]);
-    let context = "git-bolt 2026-12-01 local-cache-v1";
+    let context = "git-bolt verified frontier v3";
     initialize();
     let key = context_key(context);
     let new_mac = *convenience::hash_with(Mode::DeriveKeyWith(&key), &raw[..body_len]).as_bytes();
@@ -92,7 +93,7 @@ fn resign_cache(cache_path: &Path, mutate: impl FnOnce(&mut [u8])) {
 fn disk_cache_persists_and_verifies_packed_repo() {
     let (root, home, repo_dir) = init_carrying_repo("pack-hit");
     run_git_ok(&repo_dir, &home, &["gc", "--quiet"]);
-    let cache_path = repo_dir.join(".git/bolt-cache");
+    let cache_path = repo_dir.join(".git/bolt-frontier/manifest");
     let _ = fs::remove_file(&cache_path);
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
@@ -101,10 +102,9 @@ fn disk_cache_persists_and_verifies_packed_repo() {
     let head_b3 = compute_commit_digest(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
 
     verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
-    assert!(cache_path.is_file(), "verify_ref_batch must persist .git/bolt-cache on success");
     let bytes = fs::read(&cache_path).unwrap();
-    assert!(bytes.starts_with(b"GBC1\0\0\0\x01"), "bolt-cache must carry GBC1 v1 header");
-    assert!(bytes.windows(32).any(|w| w == head_b3.as_slice()), "bolt-cache must record packed verified commit digest");
+    assert!(bytes.starts_with(b"GBFR\0\0\0\x03"));
+    assert!(bytes.windows(32).any(|w| w == head_b3.as_slice()), "catalog must record packed verified commit digest");
 
     // Second commit editing dir_a/one.txt reuses packed dir_b subtree and stamps identically to raw-byte fsck.
     fs::write(repo_dir.join("dir_a/one.txt"), b"alpha content v3\n").unwrap();
@@ -126,36 +126,36 @@ fn disk_cache_persists_and_verifies_packed_repo() {
 fn rejected_fetch_never_persists_disk_cache() {
     let (root, home, repo_dir) = init_carrying_repo("reject-no-persist");
     run_git_ok(&repo_dir, &home, &["gc", "--quiet"]);
-    let cache_path = repo_dir.join(".git/bolt-cache");
+    let cache_path = repo_dir.join(".git/bolt-frontier/manifest");
     let _ = fs::remove_file(&cache_path);
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let head = repo.rev_parse("HEAD").unwrap();
     let (_, raw_head) = repo.read_object(&head).unwrap();
     let parsed = parse_commit(raw_head.clone()).unwrap();
-    let git_bolt::chain::CommitClass::Carrying { expected_parents, .. } = parsed.class else { panic!("missing original stamp") };
+    let expected_parents: Vec<_> = git_bolt::chain::parse_link_records(&raw_head).unwrap()[0].parents().iter().map(|p| p.1).collect();
     let forged_bytes = insert_bolt_headers(&raw_head, &parsed.tree, &[0xaa; 32], &expected_parents, &GitlinkMap::new());
     let forged_oid = repo.hash_object_write(ObjKind::Commit, &forged_bytes).unwrap();
 
     let err = verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/forged".into(), target: RefTarget::Object(forged_oid) }]).unwrap_err();
     assert!(err.contains("bolt-links t mismatch"), "expected mismatch, got: {err}");
-    assert!(!cache_path.exists(), "rejected fetch must never create .git/bolt-cache");
+    assert!(!cache_path.exists(), "rejected fetch must not create a manifest");
 
     // Populate a valid cache, then verify another rejected fetch leaves the exact file bytes untouched.
     verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
     let before_bytes = fs::read(&cache_path).unwrap();
     assert!(verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/forged".into(), target: RefTarget::Object(forged_oid) }]).is_err());
     let after_bytes = fs::read(&cache_path).unwrap();
-    assert_eq!(before_bytes, after_bytes, "rejected fetch must never modify an existing .git/bolt-cache");
+    assert_eq!(before_bytes, after_bytes, "rejected fetch must not modify a manifest");
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn corrupt_cache_mac_is_rejected_and_rebuilt() {
+fn corrupt_cache_checksum_is_rejected_and_rebuilt() {
     let (root, home, repo_dir) = init_carrying_repo("corrupt-cache");
     run_git_ok(&repo_dir, &home, &["gc", "--quiet"]);
-    let cache_path = repo_dir.join(".git/bolt-cache");
+    let cache_path = repo_dir.join(".git/bolt-frontier/manifest");
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let head = repo.rev_parse("HEAD").unwrap();
@@ -164,8 +164,7 @@ fn corrupt_cache_mac_is_rejected_and_rebuilt() {
 
     verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
 
-    // Poison cached commit digest WITHOUT updating MAC -> MAC verification MUST reject the corrupt
-    // cache file so verify_ref_batch recomputes the true digest from raw bytes and passes the pin!
+    // Change the digest without updating the checksum.
     let mut raw = fs::read(&cache_path).unwrap();
     let body_len = raw.len() - 32;
     let pos = raw[..body_len].windows(32).position(|w| w == head_b3.as_slice()).expect("head_b3 must exist in cache");
@@ -173,8 +172,7 @@ fn corrupt_cache_mac_is_rejected_and_rebuilt() {
     fs::write(&cache_path, &raw).unwrap();
 
     let good_pin = format!("refs/tags/v1.0.0+blake3-{}", to_hex(&head_b3));
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin, target: RefTarget::Object(head) }])
-        .expect("bad-MAC poisoned cache must be ignored so raw-byte verification succeeds");
+    verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin, target: RefTarget::Object(head) }]).expect("bad checksum must cause a fresh read");
 
     // Rebuilt cache must now contain the restored true digest.
     let rebuilt = fs::read(&cache_path).unwrap();
@@ -184,10 +182,13 @@ fn corrupt_cache_mac_is_rejected_and_rebuilt() {
 }
 
 #[test]
-fn overlapping_pack_and_repack_invalidate_even_valid_mac_poisoned_cache() {
+fn overlap_and_repack_invalidate_even_a_checksummed_catalog() {
     let (root, home, repo_dir) = init_carrying_repo("invalidation");
+    let parent = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD~1"]).trim().to_owned();
+    let path = repo_dir.join(".git/objects").join(&parent[..2]).join(&parent[2..]);
+    let loose = fs::read(&path).unwrap();
     run_git_ok(&repo_dir, &home, &["gc", "--quiet"]);
-    let cache_path = repo_dir.join(".git/bolt-cache");
+    let cache_path = repo_dir.join(".git/bolt-frontier/manifest");
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let head = repo.rev_parse("HEAD").unwrap();
@@ -197,50 +198,23 @@ fn overlapping_pack_and_repack_invalidate_even_valid_mac_poisoned_cache() {
 
     verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
 
-    // Poison head_b3 with a VALID cache MAC: while pack-OLD is untouched and disjoint, verify_ref_batch
-    // reads the poisoned entry and rejects good_pin (proving the cache was actually consulted!).
+    // With the pack unchanged, prove the hook actually consulted the catalog.
     resign_cache(&cache_path, |body| {
         let pos = body.windows(32).position(|w| w == head_b3.as_slice()).expect("head_b3 in cache");
         body[pos..pos + 32].copy_from_slice(&[0xde; 32]);
     });
     assert!(
         verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin.clone(), target: RefTarget::Object(head) }]).is_err(),
-        "sanity check: valid-MAC poisoned cache entry must be consulted when pack is unchanged and disjoint"
+        "sanity check: checksummed entry was not consulted"
     );
 
-    // 1. Overlapping second pack (simulates a duplicate-OID fetch pack) MUST disable composite cache!
-    let pack_dir = repo_dir.join(".git/objects/pack");
-    let orig_packs: Vec<PathBuf> = fs::read_dir(&pack_dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
-    let p_oid = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD~1"]).trim().to_owned();
-    let pack_in = format!("{p_oid}\n");
-    let mut child = Command::new(resolve_real_git().unwrap())
-        .current_dir(&repo_dir)
-        .env("HOME", &home)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["pack-objects", "--quiet", pack_dir.join("pack").to_str().unwrap()])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    use std::io::Write;
-    child.stdin.take().unwrap().write_all(pack_in.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "git pack-objects failed");
-    assert!(fs::read_dir(&pack_dir).unwrap().count() > orig_packs.len(), "second overlapping pack must exist");
-
-    // With two overlapping packs, store_is_disjoint is false -> poisoned verified_commits entry MUST
-    // be ignored -> verify_ref_batch hashes raw bytes and PASSES good_pin!
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin.clone(), target: RefTarget::Object(head) }])
-        .expect("overlapping second pack must disable composite cache and re-verify from raw bytes");
-
-    // 2. Repack (`git repack -a -d -f`) replaces the pack hash/fingerprint -> even a re-poisoned
-    //    cache bound to the old pack MUST be completely invalidated!
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
-    resign_cache(&cache_path, |body| {
-        if let Some(pos) = body.windows(32).position(|w| w == head_b3.as_slice()) {
-            body[pos..pos + 32].copy_from_slice(&[0xde; 32]);
-        }
-    });
+    // A loose shadow of a packed parent invalidates reuse. Identical
+    // packed copies are a different case (thin fetch tests in frontier.rs).
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, loose).unwrap();
+    verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin.clone(), target: RefTarget::Object(head) }]).expect("loose shadow requires a fresh walk");
+    fs::remove_file(path).unwrap();
+    assert!(verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin.clone(), target: RefTarget::Object(head) }]).is_err());
     // Add one dummy commit & gc so the pack hash changes cleanly while head remains reachable.
     fs::write(repo_dir.join("dir_b/two.txt"), b"beta v2\n").unwrap();
     run_git_ok(&repo_dir, &home, &["add", "."]);
@@ -254,10 +228,10 @@ fn overlapping_pack_and_repack_invalidate_even_valid_mac_poisoned_cache() {
 }
 
 #[test]
-fn fsck_and_check_ignore_even_valid_mac_poisoned_disk_cache() {
+fn fsck_and_check_ignore_even_a_checksummed_catalog() {
     let (root, home, repo_dir) = init_carrying_repo("audit-ignores-cache");
     run_git_ok(&repo_dir, &home, &["gc", "--quiet"]);
-    let cache_path = repo_dir.join(".git/bolt-cache");
+    let cache_path = repo_dir.join(".git/bolt-frontier/manifest");
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let head = repo.rev_parse("HEAD").unwrap();
@@ -270,10 +244,9 @@ fn fsck_and_check_ignore_even_valid_mac_poisoned_disk_cache() {
         body[pos..pos + 32].copy_from_slice(&[0xde; 32]);
     });
 
-    // Audit commands MUST ignore .git/bolt-cache completely and compute the true raw-byte digest!
-    let fsck_out = fsck_repo(&mut repo).expect("fsck must ignore poisoned .git/bolt-cache");
+    let fsck_out = fsck_repo(&mut repo).expect("fsck must ignore the catalog");
     assert!(fsck_out.contains("2 carrying commit(s) verified"), "unexpected fsck output: {fsck_out}");
-    let chk_out = check_revision(&mut repo, "HEAD", Some(&true_b3), false).expect("check --expect must ignore poisoned .git/bolt-cache");
+    let chk_out = check_revision(&mut repo, "HEAD", Some(&true_b3), false).expect("check --expect must ignore the catalog");
     assert!(chk_out.contains(&to_hex(&true_b3)));
 
     let _ = fs::remove_dir_all(&root);
@@ -308,10 +281,10 @@ fn alternates_disable_disk_cache_and_worktree_uses_common_dir() {
     let (root, home, repo_dir) = init_carrying_repo("alt-and-wt");
     run_git_ok(&repo_dir, &home, &["gc", "--quiet"]);
 
-    // 1. Linked worktree writes bolt-cache into common_dir, not its private worktree gitdir.
+    // A linked worktree writes to common_dir, not its private gitdir.
     let wt_dir = root.join("wt");
     run_git_ok(&repo_dir, &home, &["worktree", "add", "-b", "wt-branch", wt_dir.to_str().unwrap()]);
-    let cache_path = repo_dir.join(".git/bolt-cache");
+    let cache_path = repo_dir.join(".git/bolt-frontier/manifest");
     let _ = fs::remove_file(&cache_path);
 
     fs::write(wt_dir.join("dir_a/one.txt"), b"from worktree\n").unwrap();
@@ -321,7 +294,7 @@ fn alternates_disable_disk_cache_and_worktree_uses_common_dir() {
     let wt_head = wt_repo.rev_parse("HEAD").unwrap();
     let stamped = add_blake3_headers_to_commit(&mut wt_repo, &wt_head).unwrap();
     run_git_ok(&wt_dir, &home, &["update-ref", "refs/heads/wt-branch", &to_hex(&stamped)]);
-    assert!(cache_path.is_file(), "linked worktree must write cache to common_dir/bolt-cache");
+    assert!(cache_path.is_file(), "linked worktree must write to the shared frontier");
 
     // 2. Non-empty objects/info/alternates disables disk cache cleanly (no cache created when absent).
     let _ = fs::remove_file(&cache_path);
@@ -387,7 +360,9 @@ fn cached_subtree_with_submodule_still_resolves_bolt_gitlink() {
     assert!(raw_s2.contains(&format!(" g={}:", to_hex(&sub_s1))), "cached subtree must still resolve gitlink:\n{raw_s2}");
     let ctx = ContextKeys::new();
     let rep = verify_commit_chain(&mut super_repo, &ctx, &s2, None, true, false).unwrap();
-    assert_eq!(rep.submodules.asserted_blake3_gitlinks, 1);
+    assert_eq!(rep.submodules.legacy_gitlinks(), 1);
+    let (_, links) = git_bolt::hooks::inspect_revision_links(&mut super_repo, "HEAD", None, None, true, false).unwrap();
+    assert_eq!(links.unwrap().submodules.unwrap().asserted_blake3_gitlinks, 1);
 
     let _ = fs::remove_dir_all(&root);
 }
