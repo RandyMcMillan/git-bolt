@@ -10,8 +10,8 @@ use git_bolt::error::BoltError;
 use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    MissingPolicy, coverage_report_verbose_typed, create_bolt_tag, disable_bolt, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
-    format_bolt_tag, format_inspection_human, format_inspection_json, format_links_human, fsck_repo_with_options_typed, inspect_revision_links_typed,
+    MissingPolicy, coverage_report_verbose_typed, create_bolt_tag_typed, disable_bolt, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
+    format_bolt_tag_typed, format_inspection_human, format_inspection_json, format_links_human, fsck_repo_with_options_typed, inspect_revision_links_typed,
     run_post_commit_hook_typed, run_post_merge_hook_typed, run_post_rewrite_hook_typed, run_reference_transaction_hook_typed, set_missing_policy,
     status_report, status_report_json,
 };
@@ -78,6 +78,10 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "verify history" => {
             "usage:\n  git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
         }
+        "verify pins" => {
+            "usage:\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n"
+        }
+        "verify tag" => "usage:\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only|--strict] [--no-shallow]\n",
         "fsck" => "usage: git bolt fsck [--no-shallow]\n",
         "policy" => "usage: git bolt policy --missing ignore|warn|error [--global | --local]\n",
         "coverage" => "usage: git bolt coverage [-v | --verbose]\n",
@@ -102,16 +106,17 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if args[0] == "help" {
-        if let Some(sub) = args.get(1) {
-            if let Some(help) = subcommand_help(sub) {
-                print!("{help}");
-                return ExitCode::SUCCESS;
-            }
-            eprintln!("git-bolt: error: unknown subcommand {sub:?}\n\n{USAGE}");
-            return ExitCode::from(1);
+        if args.len() == 1 {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
         }
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
+        let target = args[1..].join(" ");
+        if let Some(help) = subcommand_help(&target) {
+            print!("{help}");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("git-bolt: error: unknown subcommand {target:?}\n\n{USAGE}");
+        return ExitCode::from(1);
     }
 
     let res: CliResult = match args[0].as_str() {
@@ -532,7 +537,14 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
         let wf_files = discover_workflows(&root, &[])?;
         let layers = pin_args.load_policy(&root)?;
         let locks = pin_args.load_lockfile(&root)?;
-        let configured = !layers.is_empty() || locks.is_some() || pin_args.opts.unlisted_override.is_some() || pin_args.personal;
+        let configured = !layers.is_empty()
+            || locks.is_some()
+            || pin_args.opts.unlisted_override.is_some()
+            || pin_args.opts.full_history
+            || !pin_args.opts.remote_map.is_empty()
+            || pin_args.opts.allow_custom_remotes
+            || pin_args.opts.github_base != git_bolt::pins::DEFAULT_GITHUB_BASE
+            || pin_args.personal;
         if !configured {
             if wf_files.is_empty() { "0 pin files".to_owned() } else { "pins not configured (no .bolt/policy or .bolt/pins.lock)".to_owned() }
         } else {
@@ -783,8 +795,20 @@ fn is_forbidden_fetch_arg(arg: &str) -> bool {
         return false;
     }
     // Reject exact flags AND any unambiguous Git parse-options abbreviation (e.g. `--upload=<cmd>`).
-    const FORBIDDEN_LONG: [&str; 8] =
-        ["--git-dir", "--work-tree", "--config-env", "--upload-pack", "--exec-path", "--filter", "--recurse-submodules", "--recurse-submodules-default"];
+    const FORBIDDEN_LONG: [&str; 12] = [
+        "--git-dir",
+        "--work-tree",
+        "--config-env",
+        "--upload-pack",
+        "--exec-path",
+        "--filter",
+        "--recurse-submodules",
+        "--recurse-submodules-default",
+        "--no-write-fetch-head",
+        "--write-fetch-head",
+        "--dry-run",
+        "--set-upstream",
+    ];
     FORBIDDEN_LONG.iter().any(|&full| full.starts_with(flag))
 }
 
@@ -847,12 +871,13 @@ impl FetchSnapshot {
 
     fn restore(&self, repo: &GitRepo) -> Result<(), String> {
         let after: BTreeMap<String, GitOid> = repo.for_each_direct_ref_oid(None)?.into_iter().collect();
-        let post_fetch_oids: BTreeSet<GitOid> = read_optional_git_file(&repo.git_dir.join("FETCH_HEAD"), "FETCH_HEAD")
-            .ok()
-            .flatten()
+        let post_fetch_oids: BTreeSet<GitOid> = read_optional_git_file(&repo.git_dir.join("FETCH_HEAD"), "FETCH_HEAD")?
             .map(|raw| parse_fetch_head_oids(&raw, repo.object_format).into_iter().collect())
             .unwrap_or_default();
-        let mut script: Vec<u8> = Vec::new();
+        // Run deletions before creates/updates so D/F ref transitions (e.g. pruned `rel` +
+        // created `rel/x` under `fetch.prune=true`) never conflict inside one transaction.
+        let mut delete_script: Vec<u8> = Vec::new();
+        let mut upsert_script: Vec<u8> = Vec::new();
         let mut unrestored_work_refs: Vec<String> = Vec::new();
         for name in self.refs.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
             let old = self.refs.get(name);
@@ -869,43 +894,52 @@ impl FetchSnapshot {
             }
             match (old, cur) {
                 (Some(old_oid), Some(cur_oid)) => {
-                    script.extend_from_slice(format!("update {name}\0{}\0{}\0", old_oid.to_hex(), cur_oid.to_hex()).as_bytes());
+                    upsert_script.extend_from_slice(format!("update {name}\0{}\0{}\0", old_oid.to_hex(), cur_oid.to_hex()).as_bytes());
                 }
                 (Some(old_oid), None) => {
-                    script.extend_from_slice(format!("create {name}\0{}\0", old_oid.to_hex()).as_bytes());
+                    upsert_script.extend_from_slice(format!("create {name}\0{}\0", old_oid.to_hex()).as_bytes());
                 }
                 (None, Some(cur_oid)) => {
-                    script.extend_from_slice(format!("delete {name}\0{}\0", cur_oid.to_hex()).as_bytes());
+                    delete_script.extend_from_slice(format!("delete {name}\0{}\0", cur_oid.to_hex()).as_bytes());
                 }
                 (None, None) => {}
             }
         }
-        let refs_res = if script.is_empty() {
-            Ok(())
-        } else {
-            (|| -> Result<(), String> {
-                let mut child = repo
-                    .cmd()
-                    .env("GIT_BOLT_SKIP_HOOK", "1")
-                    .args(["update-ref", "--stdin", "-z", "--no-deref"])
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped())
-                    .spawn()
-                    .map_err(|e| format!("spawn git update-ref: {e}"))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(&script);
-                }
-                let out = child.wait_with_output().map_err(|e| format!("wait git update-ref: {e}"))?;
-                if !out.status.success() {
-                    return Err(format!("restore pre-fetch refs failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-                }
+        let run_update_ref = |script: &[u8]| -> Result<(), String> {
+            if script.is_empty() {
+                return Ok(());
+            }
+            let mut child = repo
+                .cmd()
+                .env("GIT_BOLT_SKIP_HOOK", "1")
+                .args(["update-ref", "--stdin", "-z", "--no-deref"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("spawn git update-ref: {e}"))?;
+            let write_res = if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin.write_all(script)
+            } else {
                 Ok(())
-            })()
+            };
+            let out = child.wait_with_output().map_err(|e| format!("wait git update-ref: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("restore pre-fetch refs failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            write_res.map_err(|e| format!("write git update-ref stdin: {e}"))?;
+            Ok(())
         };
+        let refs_res = run_update_ref(&delete_script).and_then(|()| run_update_ref(&upsert_script));
         let fh_res = restore_optional_git_file(&repo.git_dir.join("FETCH_HEAD"), "FETCH_HEAD", self.fetch_head.as_deref());
-        let sh_res = restore_optional_git_file(&repo.common_dir.join("shallow"), "shallow", self.shallow.as_deref());
+        // Only restore `shallow` when every ref rolled back cleanly so remaining refs never
+        // dangle past removed shallow grafts.
+        let sh_res = if refs_res.is_ok() && unrestored_work_refs.is_empty() {
+            restore_optional_git_file(&repo.common_dir.join("shallow"), "shallow", self.shallow.as_deref())
+        } else {
+            Ok(())
+        };
         refs_res.and(fh_res).and(sh_res)?;
         if !unrestored_work_refs.is_empty() {
             return Err(format!("local work ref(s) changed and were not overwritten: {}", unrestored_work_refs.join(", ")));
@@ -956,8 +990,12 @@ fn cmd_fetch(args: &[String]) -> CliResult {
     let path = resolve_notebook_path(nb_path)?;
     let snapshot = FetchSnapshot::capture(&repo)?;
     let real_git = resolve_real_git()?;
+    // Suppress git-bolt's own reference-transaction hook during stock `git fetch` so
+    // `verify_tags_then_scan` below is the single authority enforcing `--verify-sig`,
+    // `--read-only`, and `--notebook` (preventing notebook poisoning before tag verification).
     let status = scrubbed_git_cmd(&real_git, None)
         .current_dir(&cwd)
+        .env("GIT_BOLT_SKIP_HOOK", "1")
         .args(["fetch", "--no-recurse-submodules"])
         .args(&git_args)
         .status()
@@ -1098,7 +1136,7 @@ fn cmd_tag(args: &[String]) -> CliResult {
             let prefix = &positionals[0];
             let rev = positionals.get(1).map_or("HEAD", String::as_str);
             let tag = if strict {
-                format_bolt_tag(&mut repo, prefix, rev)?.0
+                format_bolt_tag_typed(&mut repo, prefix, rev)?.0
             } else {
                 validate_tag_prefix(prefix)?;
                 let (report, _) = inspect_revision_links_typed(&mut repo, rev, None, None, true, false)?;
@@ -1118,7 +1156,7 @@ fn cmd_tag(args: &[String]) -> CliResult {
             let name = &positionals[0];
             let rev = positionals.get(1).map_or("HEAD", String::as_str);
             let tag = if create.lightweight {
-                create_bolt_tag(&mut repo, name, rev, None, true)?
+                create_bolt_tag_typed(&mut repo, name, rev, None, true)?
             } else {
                 let opts =
                     AnchorTagOptions { sign: create.sign.unwrap_or(true), digest_name: create.digest_name, message: create.message, allow_shallow: false };

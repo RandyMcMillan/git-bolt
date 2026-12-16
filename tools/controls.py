@@ -43,7 +43,7 @@ CONTROLS = [
     (
         "allow_conflicting_expect_pin",
         "src/hooks.rs",
-        '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })?;',
+        '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: ref/anchor pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })?;',
         "    let want_dig = expected_digest.copied().or(pin_dig);",
     ),
     (
@@ -292,6 +292,24 @@ FRONTIER_CONTROLS = [
         "mode_val != 0o040000 && mode_val != 0o160000",
         "ghsa_7ppm_tree_mode_classification_and_shallow_id_tree_v3",
     ),
+    (
+        "r2_cross_cut_open_claims_replay", "src/chain/cache.rs",
+        "return self.prior_claims.any_subject_in(|oid| f.may_contain_oid(oid));",
+        "return false;",
+        "r2_cross_cut_open_claims_trigger_replay_and_catch_contradiction",
+    ),
+    (
+        "r2_standalone_prior_claims", "src/chain/verify.rs",
+        "obs.merge_from(&self.cache.prior_claims)?;",
+        "let _ = &self.cache.prior_claims;",
+        "r2_standalone_tree_ref_reconciles_against_prior_claims",
+    ),
+    (
+        "r2_inspect_revision_tag_anchors", "src/hooks.rs",
+        "let (kind, commit_oid, tree_pin, pin_dig) = crate::anchor::peel_ref_with_anchors(repo, &full_ref, &oid, true)?;",
+        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, extract_blake3_pin_from_refname(&full_ref)?);",
+        "r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors",
+    ),
 ]
 
 
@@ -326,6 +344,8 @@ def main():
                     command += ["--lib"]
                 elif name.startswith(("p7_", "ghsa_")):
                     command += ["--test", "prereg_v3_audit_regressions"]
+                elif name.startswith("r2_"):
+                    command += ["--test", "prereg_v3_r2_audit_regressions"]
                 elif name.startswith("v3_") and witness != "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict":
                     command += ["--test", "links"]
                 else:

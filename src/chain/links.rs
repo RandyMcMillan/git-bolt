@@ -29,6 +29,23 @@ impl LinkRecord {
         if parents.iter().any(|(id, _)| id.format() != fmt) || gitlinks.keys().any(|id| id.format() != fmt) {
             return Err(ChainError::malformed("bolt-links entries must share one native object format"));
         }
+        let mut commits = HashMap::with_capacity(parents.len() + gitlinks.len());
+        for &(id, digest) in &parents {
+            if id == tree.0 {
+                return Err(ChainError::malformed("bolt-links tree ID cannot also appear as a parent"));
+            }
+            if commits.insert(id, digest).is_some_and(|prev| prev != digest) {
+                return Err(ChainError::malformed("conflicting digests for duplicate parent in bolt-links"));
+            }
+        }
+        for (&id, &digest) in &gitlinks {
+            if id == tree.0 {
+                return Err(ChainError::malformed("bolt-links tree ID cannot also appear as a gitlink"));
+            }
+            if commits.get(&id).is_some_and(|&prev| prev != digest) {
+                return Err(ChainError::malformed("conflicting parent and gitlink digests for the same commit in bolt-links"));
+            }
+        }
         Ok(Self { tree, parents, gitlinks })
     }
 
@@ -356,11 +373,13 @@ fn record<K: Ord>(map: &mut BTreeMap<K, Claim>, key: K, id: GitOid, claim: Claim
     let prior = map.entry(key).or_insert(claim);
     if prior.digest != claim.digest {
         return Err(ChainError::mismatch(format!(
-            "conflicting bolt-links observations for {} {}: {} on {} vs {} on {}",
+            "conflicting bolt-links observations for {} {}: {}={} on {} vs {}={} on {}",
             id.format().as_str(),
             id.to_hex(),
+            prior.role.as_str(),
             prior.digest.to_hex(),
             prior.carrier.to_hex(),
+            claim.role.as_str(),
             claim.digest.to_hex(),
             claim.carrier.to_hex()
         )));
@@ -377,6 +396,10 @@ impl Evidence {
         self.commits.len() + self.trees.len()
     }
 
+    pub(super) fn any_subject_in(&self, mut pred: impl FnMut(&GitOid) -> bool) -> bool {
+        self.commits.keys().any(&mut pred) || self.trees.keys().any(|(id, _)| pred(id))
+    }
+
     pub(super) fn contains_commit_claim(&self, id: &GitOid, digest: H3Digest) -> bool {
         self.commits.get(id).is_some_and(|c| c.digest == digest)
     }
@@ -386,6 +409,9 @@ impl Evidence {
     }
 
     pub(super) fn check_commit(&self, id: GitOid, measured: H3Digest) -> Result<(), ChainError> {
+        if self.trees.keys().any(|(tid, _)| *tid == id) {
+            return Err(ChainError::malformed(format!("bolt-links object kind mismatch for {}", id.to_hex())));
+        }
         if let Some(claim) = self.commits.get(&id) {
             claim.check(id, measured)?;
         }
@@ -462,10 +488,16 @@ impl Evidence {
         record(&mut self.trees, (id, links.gitlinks.clone()), id, Claim { carrier, role: ClaimRole::Tree, digest })
     }
 
-    /// True if any open claim can be discharged by objects already verified in this walk.
+    /// True if any open claim can be discharged (or triggers a kind mismatch) against objects in this walk.
     pub(super) fn has_resolved(&self, cache: &DigestCache, done: &HashMap<GitOid, CommitMemo>) -> bool {
-        self.commits.keys().any(|id| done.get(id).or_else(|| cache.commits.get(id)).and_then(CommitMemo::verified).and_then(|v| v.links.digest).is_some())
-            || self.trees.keys().any(|(id, _)| cache.saw_tree(id))
+        self.commits.keys().any(|id| {
+            cache.saw_tree(id)
+                || cache.saw_blob(id)
+                || done.get(id).or_else(|| cache.commits.get(id)).and_then(CommitMemo::verified).and_then(|v| v.links.digest).is_some()
+        }) || self
+            .trees
+            .keys()
+            .any(|(id, _)| cache.saw_tree(id) || cache.saw_blob(id) || done.contains_key(id) || cache.commits.contains_key(id) || self.commits.contains_key(id))
     }
 
     /// Discharge claims already resolved by objects verified in this walk, returning remaining open claims.

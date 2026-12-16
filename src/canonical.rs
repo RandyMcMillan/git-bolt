@@ -137,7 +137,16 @@ pub fn sanitize_for_tty(s: &str) -> String {
     for ch in s.chars() {
         let is_unsafe = matches!(
             ch,
-            '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
         );
         if ch.is_control() || is_unsafe {
             out.push('?');

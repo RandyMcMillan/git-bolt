@@ -106,6 +106,7 @@ pub struct PinVerifyReport {
 
 #[derive(Clone, Debug)]
 struct FetchedPin {
+    commit_oid: GitOid,
     digest: B3Digest,
     /// `Some(Ok(tag_label))` / `Some(Err(pin_err))` when signed-tag verification ran.
     tag_status: Option<Result<String, PinError>>,
@@ -182,7 +183,7 @@ impl PinFetchCache {
     }
 
     fn unique_commits(&self) -> usize {
-        self.0.iter().filter(|(_, v)| v.is_ok()).map(|((u, o, _), _)| (u.as_str(), *o)).collect::<BTreeSet<_>>().len()
+        self.0.iter().filter_map(|((u, _, _), v)| v.as_ref().ok().map(|hit| (u.as_str(), hit.commit_oid))).collect::<BTreeSet<_>>().len()
     }
 }
 
@@ -345,13 +346,17 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
         verify_signed_anchor_tag_for_commit_typed(&mut repo, &commit_oid, anchor_mode)
             .map_err(|err| if err.is_collision() { PinError::collision(err.message) } else { PinError::policy(err.message) })
     });
-    Ok(FetchedPin { digest, tag_status })
+    Ok(FetchedPin { commit_oid, digest, tag_status })
 }
 
 /// Single-pass resolved policy summary shared identically by `verify_pins` and `lock_pins`.
+/// Each layer is evaluated independently and combined by conjunction (AND), so an additive
+/// `--personal` layer declaring `signed-tag` can only tighten requirements and can never waive
+/// a repo layer's lockfile requirement (`SPEC.md §6.3`).
 struct RepoPolicy {
     signed_layers: Vec<String>,
     has_required_pin: bool,
+    needs_lock: bool,
     scope: PinScope,
 }
 
@@ -359,18 +364,23 @@ impl RepoPolicy {
     fn resolve(repo: &str, layers: &[PolicyLayer], full_history: bool) -> Self {
         let mut signed_layers = Vec::new();
         let mut has_required_pin = false;
+        let mut needs_lock = layers.is_empty();
         let mut scope = if full_history { PinScope::Commit } else { PinScope::Tree };
         for layer in layers {
-            if let Some(&sc) = layer.signed_tags.get(repo) {
+            let has_signed = layer.signed_tags.get(repo).copied();
+            let has_pin = layer.required_pins.get(repo).copied();
+            if let Some(sc) = has_signed {
                 signed_layers.push(layer.label.clone());
                 scope = scope.max(sc);
             }
-            if let Some(&sc) = layer.required_pins.get(repo) {
+            if let Some(sc) = has_pin {
                 has_required_pin = true;
                 scope = scope.max(sc);
             }
+            let layer_requires_lock = has_pin.is_some() || (has_signed.is_none() && layer.unlisted == UnlistedPolicy::Error);
+            needs_lock |= layer_requires_lock;
         }
-        Self { signed_layers, has_required_pin, scope }
+        Self { signed_layers, has_required_pin, needs_lock, scope }
     }
 
     fn is_governed(&self) -> bool {
@@ -378,11 +388,11 @@ impl RepoPolicy {
     }
 
     fn is_signed_only(&self) -> bool {
-        !self.signed_layers.is_empty() && !self.has_required_pin
+        !self.signed_layers.is_empty() && !self.needs_lock
     }
 
     fn needs_lock(&self) -> bool {
-        !self.is_signed_only()
+        self.needs_lock
     }
 }
 
@@ -671,7 +681,11 @@ pub fn lock_pins(
             .map_or_else(|| lockfile_path.to_path_buf(), |r| r.git_dir.join("bolt-pins-lock"));
         Some(FileLock::acquire(&lock_target).map_err(PinError::policy)?)
     };
-    let existing = if fs::symlink_metadata(lockfile_path).is_ok() { parse_lockfile(lockfile_path).map_err(PinError::policy)? } else { BTreeMap::new() };
+    let existing = match fs::symlink_metadata(lockfile_path) {
+        Ok(_) => parse_lockfile(lockfile_path).map_err(PinError::policy)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(PinError::policy(format!("stat {}: {e}", lockfile_path.display()))),
+    };
 
     let mut desired: BTreeMap<(String, GitOid), LockEntry> = BTreeMap::new();
     let mut workflow_repos: BTreeSet<String> = BTreeSet::new();
@@ -727,39 +741,70 @@ pub fn lock_pins(
         .collect();
     computed.prefetch(lock_prefetch);
 
+    let mut lock_errors = ErrorCollector::default();
+    let lock_loc = lockfile_path.display().to_string();
     for (repo, oid, scope, url) in lock_plan {
         let key = (repo.clone(), oid);
-        let fetched_digest = computed.get_or_fetch(&url, oid, scope, false)?.digest;
+        let fetched_digest = match computed.get_or_fetch(&url, oid, scope, false) {
+            Ok(hit) => hit.digest,
+            Err(err) => {
+                lock_errors.push_verify(&repo, oid, lock_loc.clone(), err);
+                continue;
+            }
+        };
         checked += 1;
 
         let entry = LockEntry { scope, digest: fetched_digest };
         if let Some(&prev) = existing.get(&key) {
             // Always verify against the previously recorded scope even when upgrading scope!
-            let observed_prev = if prev.scope == entry.scope { entry.digest } else { computed.get_or_fetch(&url, oid, prev.scope, false)?.digest };
+            let observed_prev = if prev.scope == entry.scope {
+                entry.digest
+            } else {
+                match computed.get_or_fetch(&url, oid, prev.scope, false) {
+                    Ok(hit) => hit.digest,
+                    Err(err) => {
+                        lock_errors.push_verify(&repo, oid, lock_loc.clone(), err);
+                        continue;
+                    }
+                }
+            };
             if observed_prev != prev.digest {
-                return Err(PinError::collision(format!(
-                    "COLLISION / DIGEST MISMATCH: refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",
-                    lockfile_path.display(),
-                    repo,
-                    oid.to_hex(),
-                    prev.scope.as_str(),
-                    to_hex(&prev.digest),
-                    prev.scope.as_str(),
-                    to_hex(&observed_prev),
-                )));
+                lock_errors.push_verify(
+                    &repo,
+                    oid,
+                    lock_loc.clone(),
+                    PinError::collision(format!(
+                        "COLLISION / DIGEST MISMATCH: refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",
+                        lockfile_path.display(),
+                        repo,
+                        oid.to_hex(),
+                        prev.scope.as_str(),
+                        to_hex(&prev.digest),
+                        prev.scope.as_str(),
+                        to_hex(&observed_prev),
+                    )),
+                );
+                continue;
             }
             if prev.scope == PinScope::Commit && entry.scope == PinScope::Tree {
-                return Err(PinError::policy(format!(
-                    "refusing to downgrade `{}` entry for `{}@{}` from `commit` to `tree` (pass `--full-history` or set `pin {} commit`)",
-                    lockfile_path.display(),
-                    repo,
-                    oid.to_hex(),
-                    repo
-                )));
+                lock_errors.push_verify(
+                    &repo,
+                    oid,
+                    lock_loc.clone(),
+                    PinError::policy(format!(
+                        "refusing to downgrade `{}` entry for `{}@{}` from `commit` to `tree` (pass `--full-history` or set `pin {} commit`)",
+                        lockfile_path.display(),
+                        repo,
+                        oid.to_hex(),
+                        repo
+                    )),
+                );
+                continue;
             }
         }
         desired.insert(key, entry);
     }
+    lock_errors.finish()?;
 
     // Preserve standalone lockfile entries for repositories not rewritten by scanned workflows.
     for (k, &v) in &existing {

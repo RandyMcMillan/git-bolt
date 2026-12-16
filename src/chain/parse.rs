@@ -286,6 +286,9 @@ pub(super) enum ParseView {
 
 /// Parse a raw commit's `tree`, `parent`, and `bolt-*` headers for `fmt`; on failure, still
 /// finishes collecting any valid unknown companion algorithm tokens alongside the first [`ChainError`].
+/// Under `ParseView::Both`, `class` reflects aggregate support across both header families
+/// (so an unknown future `bolt-links` algorithm surfaces as `Unsupported`, whereas
+/// `ParseView::Historical` / `parse_commit_oid` evaluates only legacy `bolt-*` headers).
 pub(super) fn parse_commit_detailed(raw: Vec<u8>, fmt: ObjectFormat, view: ParseView) -> Result<(ParsedCommitOid, Vec<LinkRecord>), (ChainError, Vec<String>)> {
     let tree_parents = parse_commit_tree_and_parents_oid(&raw, fmt);
     let (header_bytes, _) = split_header_body(&raw);

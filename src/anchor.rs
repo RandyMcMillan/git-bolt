@@ -584,9 +584,16 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
             continue;
         }
         let bare = bare_tag_name(&refname);
-        let (kind, raw) = repo.read_object_oid(&tag_oid).map_err(|e| BoltError::policy(e.message))?;
+        let safe_bare = sanitize_for_tty(bare);
+        let (kind, raw) = match repo.read_object_oid(&tag_oid) {
+            Ok(pair) => pair,
+            Err(e) => {
+                candidate_errors.push(format!("{safe_bare}: {}", e.message));
+                continue;
+            }
+        };
         if kind != ObjKind::Tag {
-            candidate_errors.push(format!("{bare}: lightweight (unsigned)"));
+            candidate_errors.push(format!("{safe_bare}: lightweight (unsigned)"));
             continue;
         }
 
@@ -599,20 +606,26 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
                         AnchorDigestMode::Commit(_) => p.commit_digest,
                     };
                     if cand.is_some_and(|d| d != expected.bytes()) {
-                        unsigned_conflicts.push(format!("{bare} (non-authoritative conflicting digest)"));
+                        unsigned_conflicts.push(format!("{safe_bare} (non-authoritative conflicting digest)"));
                     }
                 }
-                candidate_errors.push(format!("{bare}: {sig_err}"));
+                candidate_errors.push(format!("{safe_bare}: {sig_err}"));
                 continue;
             }
         };
 
-        let parsed = parse_anchor_tag_object(&raw)?;
+        let parsed = match parse_anchor_tag_object(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                candidate_errors.push(format!("{safe_bare}: {e}"));
+                continue;
+            }
+        };
         let anchors = match TagAnchors::resolve(&refname, Some(parsed)) {
             Ok(a) => a,
             Err(err) if err.is_collision() => return Err(err),
             Err(err) => {
-                candidate_errors.push(format!("{bare}: {}", err.message));
+                candidate_errors.push(format!("{safe_bare}: {}", err.message));
                 continue;
             }
         };
@@ -620,7 +633,7 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
             AnchorDigestMode::Tree(_) => match anchors.require_tree_only(bare) {
                 Ok(d) => d,
                 Err(msg) => {
-                    candidate_errors.push(format!("{bare}: {msg}"));
+                    candidate_errors.push(format!("{safe_bare}: {msg}"));
                     continue;
                 }
             },
@@ -631,7 +644,7 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
                 match anchors.commit {
                     Some(d) => d,
                     None => {
-                        candidate_errors.push(format!("{bare}: signed tag has no `Bolt-Commit:` trailer or `+blake3-` pin"));
+                        candidate_errors.push(format!("{safe_bare}: signed tag has no `Bolt-Commit:` trailer or `+blake3-` pin"));
                         continue;
                     }
                 }
@@ -640,15 +653,15 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
         if signed_dig != expected.bytes() {
             return Err(BoltError::collision(format!(
                 "COLLISION / DIGEST MISMATCH on authorized signed tag {:?}: signed {}, computed {}",
-                sanitize_for_tty(bare),
+                safe_bare,
                 to_hex(&signed_dig),
                 to_hex(&expected.bytes())
             )));
         }
         if verified_label.is_none() {
             verified_label = Some(match signer_hint {
-                Some(s) => format!("{bare} ({s})"),
-                None => bare.to_owned(),
+                Some(s) => format!("{safe_bare} ({s})"),
+                None => safe_bare.clone(),
             });
         }
     }
@@ -716,6 +729,9 @@ pub fn verify_all_anchor_tags_in_session(
     allow_shallow: bool,
     session: &mut crate::chain::VerifySession,
 ) -> Result<usize, BoltError> {
+    if !allow_shallow && repo.has_shallow_grafts() {
+        return Err(BoltError::policy("repository is a shallow clone (unshallow first)"));
+    }
     let tags = repo.for_each_ref_oid(Some("refs/tags"))?;
     let opts = VerifyTagOpts { verify_sig, mode: VerifyTagMode::Commit { require_carrying }, allow_shallow };
     let mut verified = 0usize;
@@ -730,12 +746,20 @@ pub fn verify_all_anchor_tags_in_session(
             }
             TagFilter::Anchored => {
                 let has_name_pin = extract_blake3_pin_from_refname(&refname)?.is_some();
-                let (kind, raw) = repo.read_object_oid(&tag_oid).map_err(|e| BoltError::policy(e.message))?;
-                let has_body_anchor = kind == ObjKind::Tag && tag_body_mentions_bolt_anchor(&raw);
-                if !has_name_pin && !has_body_anchor {
-                    continue;
+                let (kind, _) = repo.object_info_oid(&tag_oid).map_err(|e| BoltError::policy(e.message))?;
+                if kind != ObjKind::Tag {
+                    if !has_name_pin {
+                        continue;
+                    }
+                    None
+                } else {
+                    let (kind, raw) = repo.read_object_oid(&tag_oid).map_err(|e| BoltError::policy(e.message))?;
+                    let has_body_anchor = tag_body_mentions_bolt_anchor(&raw);
+                    if !has_name_pin && !has_body_anchor {
+                        continue;
+                    }
+                    Some((kind, raw))
                 }
-                Some((kind, raw))
             }
         };
         let _ = verify_anchor_tag_oid(repo, &refname, &tag_oid, preloaded, opts, Some(session))?;

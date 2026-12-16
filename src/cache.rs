@@ -649,7 +649,7 @@ impl BlobCache {
     /// in-place edits or sub-tick inode reuse cannot false-hit. Windows `MetadataExt` does not
     /// expose NTFS `ChangeTime`, so Windows restricts disk caching to content-addressed packfiles.
     fn loose_cacheable(&self, fp: &FileFingerprint) -> bool {
-        fp.stable_before((self.index.scan_started_sec, 0))
+        cfg!(unix) && fp.stable_before((self.index.scan_started_sec, 0))
     }
 
     pub(crate) fn put_blob(&mut self, oid: GitOid, dig: B3Digest) {
@@ -752,7 +752,8 @@ impl BlobCache {
             return;
         };
         let packs_unchanged = fresh.store_is_disjoint && fresh.packs.iter().map(|p| p.id).eq(self.index.packs.iter().map(|p| p.id));
-        if !packs_unchanged {
+        let loose_unchanged = self.blobs_loose.iter().all(|(oid, (fp, _))| fresh.loose.get(oid) == Some(fp));
+        if !packs_unchanged || !loose_unchanged {
             return;
         }
         let Some(out) = self.encode_body() else {

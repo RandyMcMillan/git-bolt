@@ -282,7 +282,10 @@ fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
             i += 1;
             continue;
         }
-        if matches!(b, b'{' | b'[' | b',' | b'?') || is_yaml_colon_sep(bytes, i) {
+        if matches!(b, b'{' | b'[' | b',' | b'?')
+            || is_yaml_colon_sep(bytes, i)
+            || (at_node_start && b == b'-' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()))
+        {
             at_node_start = true;
             i += 1;
             continue;

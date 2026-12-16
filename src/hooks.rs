@@ -754,15 +754,33 @@ pub fn inspect_revision_links_typed(
     let ctx = ContextKeys::new();
     let full_ref = repo.resolve_full_refname(rev)?.unwrap_or_else(|| rev.to_owned());
     let oid = repo.rev_parse_oid(rev)?;
-    let commit_oid = peel_to_commit_oid(repo, &oid)?;
+    let (kind, commit_oid, tree_pin, pin_dig) = crate::anchor::peel_ref_with_anchors(repo, &full_ref, &oid, true)?;
+    if kind != ObjKind::Commit {
+        return Err(BoltError::policy(format!("revision {} expected commit or commit-pointing tag, got {}", sanitize_for_tty(rev), kind.as_str())));
+    }
 
-    let pin_dig = extract_blake3_pin_from_refname(&full_ref)?;
     let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {
-        format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b))
+        format!("conflicting BLAKE3 expectations: ref/anchor pins {}, --expect requests {}", to_hex(a), to_hex(b))
     })?;
 
     let mut session = VerifySession::new(!no_shallow);
     let mut report = inspect_commit_chain_in_session_oid(repo, &ctx, &commit_oid, want_dig.as_ref(), true, &mut session)?;
+    if let Some(exp_tree) = tree_pin
+        && !report.status.is_failure()
+    {
+        let actual_tree = session.anchored_tree(repo, &ctx, &commit_oid)?;
+        if actual_tree != exp_tree {
+            report.status = CommitmentStatus::DigestMismatch {
+                message: format!(
+                    "COLLISION / DIGEST MISMATCH on Bolt-Tree at {} (expected {}, got {})",
+                    commit_oid.to_hex(),
+                    to_hex(&exp_tree),
+                    to_hex(&actual_tree)
+                ),
+            };
+            report.tip_carries_lines = false;
+        }
+    }
     let mut links = session.links(&commit_oid).cloned();
     if let Some(expected) = expected_v3
         && !report.status.is_failure()
@@ -1006,11 +1024,10 @@ pub fn fsck_repo_with_options_typed(repo: &mut GitRepo, allow_shallow: bool) -> 
     let mut checked = 0usize;
     let mut carrying_tips = 0usize;
     for (refname, oid) in &refs {
-        if let Some(carries) = verify_single_ref_inner(repo, &ctx, refname, oid, missing_policy, false, &mut session, print_warning)? {
-            checked += 1;
-            if carries {
-                carrying_tips += 1;
-            }
+        let carries = verify_single_ref_inner(repo, &ctx, refname, oid, missing_policy, false, &mut session, print_warning)?;
+        checked += 1;
+        if carries == Some(true) {
+            carrying_tips += 1;
         }
     }
     let carrying_commits = session.verified_carrying_commits();
@@ -1096,45 +1113,66 @@ pub fn parse_digest_bound_tag_name(tag: &str) -> Result<(&str, B3Digest), String
     Ok((prefix, dig))
 }
 
-/// Strictly verify `rev` (`--strict --no-shallow`) and format `<prefix>+blake3-<64-hex>`.
-pub fn format_bolt_tag(repo: &mut GitRepo, prefix: &str, rev: &str) -> Result<(String, GitOid, B3Digest), String> {
+fn require_verified_typed(report: &VerifyReportOid) -> Result<B3Digest, BoltError> {
+    if let CommitmentStatus::DigestMismatch { message } = &report.status {
+        return Err(BoltError::collision(message.clone()));
+    }
+    report.require_verified().map_err(BoltError::policy)
+}
+
+/// Strictly verify `rev` (`--strict --no-shallow`) and format `<prefix>+blake3-<64-hex>`,
+/// preserving typed collision vs. policy classification.
+pub fn format_bolt_tag_typed(repo: &mut GitRepo, prefix: &str, rev: &str) -> Result<(String, GitOid, B3Digest), BoltError> {
     validate_tag_prefix(prefix)?;
-    let report = inspect_revision_oid(repo, rev, None, true, false)?;
-    let dig = report.require_verified()?;
+    let (report, _) = inspect_revision_links_typed(repo, rev, None, None, true, false)?;
+    let dig = require_verified_typed(&report)?;
     let tag = format!("{prefix}+blake3-{}", to_hex(&dig));
     Ok((tag, report.commit_oid, dig))
+}
+
+/// Strictly verify `rev` (`--strict --no-shallow`) and format `<prefix>+blake3-<64-hex>`.
+pub fn format_bolt_tag(repo: &mut GitRepo, prefix: &str, rev: &str) -> Result<(String, GitOid, B3Digest), String> {
+    format_bolt_tag_typed(repo, prefix, rev).map_err(String::from)
+}
+
+/// Verify `refs/tags/<tag>` strictly (`--strict --no-shallow`), preserving collision classification.
+pub fn verify_bolt_tag_typed(repo: &mut GitRepo, tag: &str) -> Result<B3Digest, BoltError> {
+    let bare = tag.strip_prefix("refs/tags/").unwrap_or(tag);
+    let (_, expected) = parse_digest_bound_tag_name(bare)?;
+    let full_ref = format!("refs/tags/{bare}");
+    let out = repo.run_output(["rev-parse", "--verify", "--quiet", &full_ref])?;
+    if !out.status.success() {
+        return Err(BoltError::policy(format!("tag {:?} does not exist", sanitize_for_tty(bare))));
+    }
+    let (report, _) = inspect_revision_links_typed(repo, &full_ref, Some(&expected), None, true, false)?;
+    require_verified_typed(&report)
 }
 
 /// Verify that `refs/tags/<tag>` exists, carries a strictly formatted
 /// `<prefix>+blake3-<64-hex>` suffix, and resolves to a commit whose strictly
 /// verified (`--strict --no-shallow`) canonical BLAKE3 ID equals `<64-hex>`.
 pub fn verify_bolt_tag(repo: &mut GitRepo, tag: &str) -> Result<B3Digest, String> {
-    let bare = tag.strip_prefix("refs/tags/").unwrap_or(tag);
-    let (_, expected) = parse_digest_bound_tag_name(bare)?;
-    let full_ref = format!("refs/tags/{bare}");
-    let out = repo.run_output(["rev-parse", "--verify", "--quiet", &full_ref])?;
-    if !out.status.success() {
-        return Err(format!("tag {:?} does not exist", sanitize_for_tty(bare)));
-    }
-    let report = inspect_revision_oid(repo, &full_ref, Some(&expected), true, false)?;
-    report.require_verified()
+    verify_bolt_tag_typed(repo, tag).map_err(String::from)
 }
 
-/// Create (or verify if already pointing to the exact same commit) a digest-bound
-/// Git tag `<prefix>+blake3-<64-hex>` on `rev`, after strictly verifying `rev`.
-/// Creates an annotated tag by default (with message `message` or
-/// `"<prefix> (blake3:<64-hex>)"`), or a lightweight tag when `lightweight` is true.
-pub fn create_bolt_tag(repo: &mut GitRepo, prefix: &str, rev: &str, message: Option<&str>, lightweight: bool) -> Result<String, String> {
-    let (tag, commit_oid, dig) = format_bolt_tag(repo, prefix, rev)?;
+/// Create (or verify if already pointing to the exact same commit) a digest-bound Git tag
+/// `<prefix>+blake3-<64-hex>` on `rev`, preserving typed collision vs. policy classification.
+pub fn create_bolt_tag_typed(repo: &mut GitRepo, prefix: &str, rev: &str, message: Option<&str>, lightweight: bool) -> Result<String, BoltError> {
+    let (tag, commit_oid, dig) = format_bolt_tag_typed(repo, prefix, rev)?;
     let full_ref = format!("refs/tags/{tag}");
     let existing = repo.run_output(["rev-parse", "--verify", "--quiet", &full_ref])?;
     if existing.status.success() {
         let existing_oid = repo.rev_parse_oid(&full_ref)?;
         let existing_commit = peel_to_commit_oid(repo, &existing_oid)?;
         if existing_commit != commit_oid {
-            return Err(format!("tag {:?} already exists on commit {} (requested {})", sanitize_for_tty(&tag), existing_commit.to_hex(), commit_oid.to_hex()));
+            return Err(BoltError::policy(format!(
+                "tag {:?} already exists on commit {} (requested {})",
+                sanitize_for_tty(&tag),
+                existing_commit.to_hex(),
+                commit_oid.to_hex()
+            )));
         }
-        let _ = verify_bolt_tag(repo, &tag)?;
+        let _ = verify_bolt_tag_typed(repo, &tag)?;
         return Ok(tag);
     }
 
@@ -1147,18 +1185,26 @@ pub fn create_bolt_tag(repo: &mut GitRepo, prefix: &str, rev: &str, message: Opt
         repo.run_output(["-c", "tag.gpgSign=false", "tag", "-a", "-m", msg, "--", &tag, &commit_hex])?
     };
     if !out.status.success() {
-        return Err(format!("git tag failed for {:?}: {}", sanitize_for_tty(&tag), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(BoltError::policy(format!("git tag failed for {:?}: {}", sanitize_for_tty(&tag), String::from_utf8_lossy(&out.stderr).trim())));
     }
-    if let Err(err) = verify_bolt_tag(repo, &tag) {
+    if let Err(err) = verify_bolt_tag_typed(repo, &tag) {
         let _ = repo.run_output(["tag", "-d", "--", &tag]);
         return Err(err);
     }
     Ok(tag)
 }
 
-/// Verify every tag under `refs/tags/` (or only `+blake3-` tags when
-/// `only_digest_bound` is true), returning the number of tags verified.
-pub fn verify_all_bolt_tags(repo: &mut GitRepo, only_digest_bound: bool) -> Result<usize, String> {
+/// Create (or verify if already pointing to the exact same commit) a digest-bound
+/// Git tag `<prefix>+blake3-<64-hex>` on `rev`, after strictly verifying `rev`.
+/// Creates an annotated tag by default (with message `message` or
+/// `"<prefix> (blake3:<64-hex>)"`), or a lightweight tag when `lightweight` is true.
+pub fn create_bolt_tag(repo: &mut GitRepo, prefix: &str, rev: &str, message: Option<&str>, lightweight: bool) -> Result<String, String> {
+    create_bolt_tag_typed(repo, prefix, rev, message, lightweight).map_err(String::from)
+}
+
+/// Verify every tag under `refs/tags/` (or only `+blake3-` tags when `only_digest_bound` is true),
+/// preserving typed collision vs. policy classification.
+pub fn verify_all_bolt_tags_typed(repo: &mut GitRepo, only_digest_bound: bool) -> Result<usize, BoltError> {
     let tags = repo.for_each_ref_oid(Some("refs/tags"))?;
     let mut verified = 0usize;
     for (refname, _) in tags {
@@ -1166,10 +1212,16 @@ pub fn verify_all_bolt_tags(repo: &mut GitRepo, only_digest_bound: bool) -> Resu
         if only_digest_bound && !bare.contains("+blake3-") {
             continue;
         }
-        let _ = verify_bolt_tag(repo, bare)?;
+        let _ = verify_bolt_tag_typed(repo, bare)?;
         verified += 1;
     }
     Ok(verified)
+}
+
+/// Verify every tag under `refs/tags/` (or only `+blake3-` tags when
+/// `only_digest_bound` is true), returning the number of tags verified.
+pub fn verify_all_bolt_tags(repo: &mut GitRepo, only_digest_bound: bool) -> Result<usize, String> {
+    verify_all_bolt_tags_typed(repo, only_digest_bound).map_err(String::from)
 }
 
 /// Read-only environment and hook diagnostics for `git bolt doctor`.
@@ -1374,6 +1426,11 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
         Err(e) => push("policy.resign", "WARN", format!("policy: could not read bolt.resign ({e})")),
     }
 
+    // Warn explicitly if GIT_BOLT_SKIP_HOOK is active in the environment.
+    if env_flag_enabled("GIT_BOLT_SKIP_HOOK") {
+        push("hooks.skipped", "WARN", "hooks: GIT_BOLT_SKIP_HOOK is set — git-bolt hooks are currently bypassed".to_owned());
+    }
+
     // Notebook writability check (issue #141): catch read-only $HOME / sandboxed data dirs upfront.
     if env_flag_enabled("GIT_BOLT_NO_NOTEBOOK") {
         push("notebook.disabled", "INFO", "notebook: disabled via GIT_BOLT_NO_NOTEBOOK=1".to_owned());
@@ -1397,13 +1454,17 @@ fn diagnose(mut checks: Option<&mut Vec<String>>) -> DoctorReport {
                 push("repository.partial", "WARN", "repo: partial clone (`partialclonefilter`) is incompatible with git-bolt".to_owned());
             }
         }
-        if let HeadState::Commit { oid, carrying } = inspect_head_state(&mut repo) {
-            let short = &oid.to_hex()[..7];
-            if carrying {
-                push("head.carrying", "PASS", format!("head: {short} carries BLAKE3 headers"));
-            } else {
-                push("head.plain", "INFO", format!("head: {short} is plain (no BLAKE3 headers yet)"));
+        match inspect_head_state(&mut repo) {
+            HeadState::Commit { oid, carrying: true } => {
+                push("head.carrying", "PASS", format!("head: {} carries BLAKE3 headers", &oid.to_hex()[..7]));
             }
+            HeadState::Commit { oid, carrying: false } => {
+                push("head.plain", "INFO", format!("head: {} is plain (no BLAKE3 headers yet)", &oid.to_hex()[..7]));
+            }
+            HeadState::Invalid(reason) => {
+                push("head.invalid", "FAIL", format!("head: invalid ({})", sanitize_for_tty(&reason)));
+            }
+            HeadState::Unborn | HeadState::Unavailable => {}
         }
     } else {
         push("repository.unavailable", "INFO", "repo: not inside a Git repository (skipped repo checks)".to_owned());
@@ -1569,21 +1630,29 @@ pub fn status_report() -> Result<String, String> {
     let native = supports_native_config_hooks(&real_git);
     let inv = HookInventory::read(&real_git, native)?;
     let configured: Vec<&str> = HOOK_EVENTS.iter().copied().filter(|e| inv.commands.contains_key(e)).collect();
+    let mut opened_repo = GitRepo::open(None).ok();
+    let nb_enabled = opened_repo.as_ref().and_then(|r| bolt_notebook_enabled(r).ok());
     let hooks_line = match inv.onboarding.0 {
         "off" => "none (zero-hook mode; run `git bolt enable` for automatic fetch verification)".to_owned(),
-        "verify" => "read-only (reference-transaction + local notebook; commits untouched)".to_owned(),
+        "verify" => match nb_enabled {
+            Some(false) => "read-only (reference-transaction; local notebook disabled; commits untouched)".to_owned(),
+            _ => "read-only (reference-transaction + local notebook; commits untouched)".to_owned(),
+        },
         "stamp" => "stamp-commits (all 4 hooks active)".to_owned(),
         _ if HookMode::classify(&configured).is_none() => format!("partial ({}; run `git bolt doctor`)", configured.join(", ")),
         _ => "review (incomplete bindings, mixed scope, or edited hook commands; run `git bolt doctor`)".to_owned(),
     };
 
-    let nb_path = Notebook::default_path()?;
-    let nb_line = match Notebook::count_entries_at(&nb_path) {
-        Ok(n) => format!("{} ({n} entries)", nb_path.display()),
-        Err(e) => format!("{} (invalid: {e})", nb_path.display()),
+    let nb_line = if env_flag_enabled("GIT_BOLT_NO_NOTEBOOK") {
+        "disabled (GIT_BOLT_NO_NOTEBOOK=1)".to_owned()
+    } else {
+        let nb_path = Notebook::default_path()?;
+        match Notebook::count_entries_at(&nb_path) {
+            Ok(n) => format!("{} ({n} entries)", nb_path.display()),
+            Err(e) => format!("{} (invalid: {e})", nb_path.display()),
+        }
     };
 
-    let mut opened_repo = GitRepo::open(None).ok();
     let root = opened_repo.as_ref().and_then(|r| r.work_tree()).unwrap_or_else(|| Path::new(".").to_path_buf());
     let policy_line = format_optional_file(
         &root.join(crate::pins::DEFAULT_POLICY_REL),

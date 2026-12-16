@@ -293,6 +293,9 @@ impl Seal {
     }
 
     fn encode(&self, buf: &mut Vec<u8>) -> Option<()> {
+        if self.packs.len() > MAX_PACKS || self.loose.len() > MAX_LOOSE {
+            return None;
+        }
         buf.extend_from_slice(&self.mapping);
         put_u32_count(buf, self.packs.len())?;
         for (id, d) in &self.packs {
@@ -473,6 +476,11 @@ fn encode_claim_sets(sets: &[Vec<SealedClaim>], out: &mut Vec<u8>) -> Option<()>
         }
         put_u32_count(out, set.len())?;
         for claim in set {
+            if let SealedClaim::Tree { gitlinks, .. } = claim
+                && gitlinks.len() > MAX_GITLINKS_PER_CLAIM
+            {
+                return None;
+            }
             claim.encode(out)?;
         }
     }
@@ -607,6 +615,27 @@ impl Frontier {
         &self.claim_sets
     }
 
+    /// True if `oid` exists (or cannot be proved absent) in this repository's object store.
+    /// Used when multiple frontier cuts are hit alongside sealed open claims: a detached claim
+    /// naming an absent OID (e.g. a submodule commit in another repo) cannot sit behind any cut.
+    pub(crate) fn may_contain_oid(&self, oid: &GitOid) -> bool {
+        if self.seal.loose.contains_key(oid) || self.new_loose.contains(oid) {
+            return true;
+        }
+        if loose_path(&self.common, oid).try_exists().unwrap_or(true) {
+            return true;
+        }
+        for (pack, _) in &self.seal.packs {
+            let Ok(mut idx) = File::open(index_path(&self.common, pack)) else {
+                return true;
+            };
+            if pack_contains(&mut idx, oid) != Some(false) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Under the Notebook lock, never enroll packs or open pack views.
     /// A concurrent change can be checked by a fresh walk outside the lock.
     pub(crate) fn current(&self) -> bool {
@@ -641,7 +670,10 @@ impl Frontier {
             return None;
         }
         drop(self.sources);
-        if self.seal.loose.len() > self.budget.retain || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?) {
+        if self.seal.loose.len() > MAX_LOOSE
+            || self.seal.loose.len() > self.budget.retain
+            || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?)
+        {
             return None;
         }
         // Claim sets only grow monotonically within a frontier generation so existing
@@ -666,24 +698,38 @@ impl Frontier {
                 }
             }
         }
+        // Pre-encode fixed prefix + claim sets and bound manifest size BEFORE touching any
+        // `pages-{slot}` run file so an oversized manifest never evicts a valid existing run.
+        let mut prefix = MAGIC.to_vec();
+        prefix.extend_from_slice(&Self::identity(&self.common, self.fmt)?);
+        self.seal.encode(&mut prefix)?;
+        prefix.push(u8::from(book.is_some()));
+        if let Some(mark) = book {
+            mark.encode(&mut prefix);
+        }
+        let mut claims_buf = Vec::new();
+        encode_claim_sets(&self.claim_sets, &mut claims_buf)?;
+        // Upper bound on catalog bytes after extend (<= HOT * 128 B hot rows + 4 * 43 B runs + 8 B headers).
+        const MAX_CATALOG_BYTES: u64 = 16 * 1024;
+        if (prefix.len() as u64) + MAX_CATALOG_BYTES + (claims_buf.len() as u64) + 32 > MAX_MANIFEST {
+            return None;
+        }
+        if !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?) {
+            return None;
+        }
         let dir = self.common.join("bolt-frontier");
         if dir.try_exists().ok()? && !is_real_dir(&dir) {
             return None;
         }
         ensure_private_dir(&dir).ok()?;
         self.catalog.extend(&dir, facts)?;
-        let mut buf = MAGIC.to_vec();
-        buf.extend_from_slice(&Self::identity(&self.common, self.fmt)?);
-        self.seal.encode(&mut buf)?;
-        buf.push(u8::from(book.is_some()));
-        if let Some(mark) = book {
-            mark.encode(&mut buf);
-        }
+        let mut buf = prefix;
         self.catalog.encode(&mut buf)?;
-        encode_claim_sets(&self.claim_sets, &mut buf)?;
+        buf.extend_from_slice(&claims_buf);
         let checksum = hash_with_context_key(CONTEXT, &buf);
         buf.extend_from_slice(&checksum);
         if buf.len() as u64 > MAX_MANIFEST
+            || self.seal.loose.len() > MAX_LOOSE
             || self.seal.loose.len() > self.budget.retain
             || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?)
         {

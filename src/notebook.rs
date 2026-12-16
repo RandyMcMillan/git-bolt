@@ -689,7 +689,9 @@ fn collect_repo_digests_in_session(
                 }
                 session.standalone(repo, &ctx, target_kind, &target_oid).map_err(|e| e.prefix(format_args!("scan {} ref {safe_ref}", target_kind.as_str())))?;
             }
-            ObjKind::Tag => continue,
+            ObjKind::Tag => {
+                return Err(BoltError::policy(format!("scan ref {safe_ref}: unresolved tag object {}", target_oid.to_hex())));
+            }
         }
         refs_checked += 1;
     }

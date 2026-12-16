@@ -6,7 +6,7 @@ use super::verify::{ClosedStamp, VerifiedCommitInfo};
 use crate::cache::{Fact, HookCache, MAX_CLAIM_SETS, Scope, SealedClaim};
 use crate::canonical::B3Digest;
 use crate::git::{GitOid, GitRepo, ObjKind, Oid};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
@@ -72,6 +72,7 @@ pub struct DigestCache {
     backing: Option<HookCache>,
     pub(super) pending: Evidence,
     pub(super) prior_claims: Evidence,
+    cuts_hit: HashSet<GitOid>,
     loaded_claim_sets: HashMap<u32, Rc<Evidence>>,
     pub(super) coverage_trial: bool,
     pub(super) preloaded: Option<(GitOid, Vec<u8>)>,
@@ -86,6 +87,7 @@ impl DigestCache {
             backing: None,
             pending: Evidence::default(),
             prior_claims: Evidence::default(),
+            cuts_hit: HashSet::new(),
             loaded_claim_sets: HashMap::new(),
             coverage_trial: false,
             preloaded: None,
@@ -125,6 +127,7 @@ impl DigestCache {
             self.loaded_claim_sets.insert(claims_id, Rc::clone(&rc));
             Some(rc)
         };
+        self.cuts_hit.insert(*oid);
         self.commits.insert(*oid, CommitMemo::Cut(d, VerifiedCommitInfo::complete(legacy, asserted, stamp, h3, open_claims)));
     }
 
@@ -140,13 +143,24 @@ impl DigestCache {
         self.blobs.contains_key(oid)
     }
 
-    /// A detached claim could be about a subject behind a cut. Recheck the
-    /// *whole* transaction without cuts before accepting any such result.
+    /// A detached claim could be about a subject behind a cut (or behind a second
+    /// cut in a multi-branch/multi-ref session). Recheck the *whole* transaction
+    /// without cuts before accepting any such result.
     pub(crate) fn needs_replay(&self) -> bool {
-        !self.pending.is_empty() && (self.coverage_trial || self.used_frontier())
+        if !self.pending.is_empty() && (self.coverage_trial || self.used_frontier()) {
+            return true;
+        }
+        if self.cuts_hit.len() > 1
+            && !self.prior_claims.is_empty()
+            && let Some(HookCache::Frontier(f)) = &self.backing
+            && f.used
+        {
+            return self.prior_claims.any_subject_in(|oid| f.may_contain_oid(oid));
+        }
+        false
     }
 
-    pub(super) fn used_frontier(&self) -> bool {
+    pub(crate) fn used_frontier(&self) -> bool {
         matches!(&self.backing, Some(HookCache::Frontier(f)) if f.used)
     }
 

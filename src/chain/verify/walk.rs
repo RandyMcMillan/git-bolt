@@ -85,9 +85,11 @@ impl Pending {
         let mut blocked = None;
         let mut inherited_single: Option<Rc<Evidence>> = None;
         let mut merged_claims: Option<Evidence> = None;
+        let mut inherited_grafts: Option<Rc<BTreeSet<GitOid>>> = None;
+        let mut merged_grafts: Option<BTreeSet<GitOid>> = None;
         if graft {
-            if let Some(i) = &mut info {
-                i.reachable_grafts.insert(oid);
+            if info.is_some() {
+                merged_grafts.get_or_insert_with(BTreeSet::new).insert(oid);
             }
             if !parents.is_empty() {
                 blocked = Some(oid);
@@ -97,7 +99,19 @@ impl Pending {
                 let parent = scratch.get(cache, p).ok_or_else(|| ChainError::malformed("missing parent"))?;
                 if let Some(i) = &mut info {
                     let checked = parent.verified().ok_or_else(|| ChainError::malformed("unverified parent"))?;
-                    i.reachable_grafts.extend(&checked.reachable_grafts);
+                    if let Some(pg) = &checked.reachable_grafts {
+                        if let Some(m) = &mut merged_grafts {
+                            m.extend(pg.iter().copied());
+                        } else if let Some(prev) = &inherited_grafts {
+                            if !Rc::ptr_eq(prev, pg) && prev != pg {
+                                let mut m = (**prev).clone();
+                                m.extend(pg.iter().copied());
+                                merged_grafts = Some(m);
+                            }
+                        } else {
+                            inherited_grafts = Some(Rc::clone(pg));
+                        }
+                    }
                     i.closed &= checked.closed;
                     if let Some(pc) = &checked.open_claims {
                         if let Some(m) = &mut merged_claims {
@@ -167,6 +181,10 @@ impl Pending {
             Value::CoverageOnly
         };
         let memo = if let Some(mut i) = info {
+            i.reachable_grafts = match merged_grafts {
+                Some(m) if !m.is_empty() => Some(Rc::new(m)),
+                _ => inherited_grafts,
+            };
             if i.links.verified() {
                 i.status = CommitmentStatus::Verified;
             }
@@ -257,7 +275,9 @@ pub(super) fn walk(
                 && let Some(rc) = m.verified().and_then(|v| v.open_claims.as_ref())
             {
                 observations.merge_from(rc)?;
-                prior_claims.merge_from(rc)?;
+                if matches!(m, CommitMemo::Cut(..)) {
+                    prior_claims.merge_from(rc)?;
+                }
             }
             continue;
         }
@@ -341,7 +361,7 @@ pub(super) fn walk(
         let info = verifying.then_some(VerifiedCommitInfo {
             links,
             status,
-            reachable_grafts: BTreeSet::new(),
+            reachable_grafts: None,
             tip_submodules,
             closed: true,
             open_claims: None,

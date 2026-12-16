@@ -130,6 +130,9 @@ pub(crate) fn extract_and_strip_gpgsig(raw: &[u8], fmt: ObjectFormat) -> Result<
             if first_line.starts_with(foreign_prefix) {
                 return Err(format!("commit carries {} in {} repository (not re-signed)", String::from_utf8_lossy(foreign_prefix).trim(), fmt.as_str()));
             }
+            if first_line.starts_with(b"gpgsig") && !first_line.starts_with(expected_prefix) {
+                return Err(format!("commit carries unsupported signature header in {} repository (not re-signed)", fmt.as_str()));
+            }
             if let Some(first_armor) = first_line.strip_prefix(expected_prefix) {
                 if !sig_lines.is_empty() {
                     return Err(format!("commit carries duplicate {} headers", String::from_utf8_lossy(expected_prefix).trim()));
@@ -572,14 +575,14 @@ fn validate_openpgp_wire(armor: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        4 | 6 => {
-            let width = if body[0] == 4 { 2 } else { 4 };
+        4 | 5 | 6 => {
+            let width = if body[0] == 6 { 4 } else { 2 };
             let mut cur = body.get(4..).ok_or("truncated OpenPGP signature packet")?;
             let hashed = take_len_prefixed(&mut cur, width, "truncated OpenPGP hashed subpackets")?;
             let unhashed = take_len_prefixed(&mut cur, width, "truncated OpenPGP unhashed subpackets")?;
             // Only accept Issuer Fingerprint (subpacket 33) from the authenticated `hashed`
             // area; fall back to `unhashed` Issuer Key ID (16) for legacy v4 signatures only
-            // when `hashed` carries neither 33 nor 16 (never scan `unhashed` for v6).
+            // when `hashed` carries neither 33 nor 16 (never scan `unhashed` for v5/v6).
             let mut found_issuer = scan_openpgp_subpackets(hashed, true)?;
             if body[0] == 4 && !found_issuer {
                 found_issuer = scan_openpgp_subpackets(unhashed, false)?;

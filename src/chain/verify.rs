@@ -218,18 +218,18 @@ pub(super) enum ClosedStamp {
 pub(super) struct VerifiedCommitInfo {
     pub(super) links: LinkReport,
     pub(super) status: CommitmentStatus,
-    unknown_companion_algorithms: Vec<String>,
-    reachable_grafts: BTreeSet<GitOid>,
+    pub(super) unknown_companion_algorithms: Vec<String>,
+    pub(super) reachable_grafts: Option<std::rc::Rc<BTreeSet<GitOid>>>,
     pub(super) tip_submodules: SubmoduleCoverage,
     // Every named observation in this subtree was either resolved by direct
     // links or captured cleanly in `open_claims` (bounded for manifest storage).
-    closed: bool,
+    pub(super) closed: bool,
     pub(super) open_claims: Option<std::rc::Rc<Evidence>>,
 }
 
 impl VerifiedCommitInfo {
     pub(super) fn fact(&self, digest: B3Digest, claims_id: u32) -> Option<Fact> {
-        if !self.closed || !self.reachable_grafts.is_empty() || !self.unknown_companion_algorithms.is_empty() || self.tip_submodules.verified_submodules != 0 {
+        if !self.closed || self.reachable_grafts.is_some() || !self.unknown_companion_algorithms.is_empty() || self.tip_submodules.verified_submodules != 0 {
             return None;
         }
         let n = self.tip_submodules.legacy_sha1_gitlinks;
@@ -237,7 +237,15 @@ impl VerifiedCommitInfo {
         let h3 = self.links.digest?;
         match self.status {
             CommitmentStatus::Absent if a == 0 => Some(Fact::Plain(digest, h3, n, claims_id)),
-            CommitmentStatus::Verified if self.links.verified() => Some(Fact::Named(digest, h3, n, a, claims_id)),
+            CommitmentStatus::Verified if self.links.verified() && a == 0 => {
+                // Persist the v3 tree's submodule counts (legacy vs asserted); H1 tip_submodules
+                // has `asserted == 0`, so `n_v3 + a_v3 == n` reconstructs both views losslessly.
+                let TreeCoverage::Verified { submodules, .. } = self.links.tree else { return None };
+                if submodules.verified_submodules != 0 {
+                    return None;
+                }
+                Some(Fact::Named(digest, h3, submodules.legacy_sha1_gitlinks, submodules.asserted_blake3_gitlinks, claims_id))
+            }
             CommitmentStatus::Verified if self.links.legacy_verified && a == 0 => Some(Fact::Carrying(digest, h3, n, claims_id)),
             _ => None,
         }
@@ -251,11 +259,12 @@ impl VerifiedCommitInfo {
             ClosedStamp::Legacy => (true, false),
             ClosedStamp::Named => (false, true),
         };
-        let cov = SubmoduleCoverage { legacy_sha1_gitlinks: n, asserted_blake3_gitlinks: asserted, verified_submodules: 0 };
+        let v3_cov = SubmoduleCoverage { legacy_sha1_gitlinks: n, asserted_blake3_gitlinks: asserted, verified_submodules: 0 };
+        let h1_cov = SubmoduleCoverage { legacy_sha1_gitlinks: n.saturating_add(asserted), asserted_blake3_gitlinks: 0, verified_submodules: 0 };
         Self {
             links: LinkReport {
                 digest: Some(h3),
-                tree: if named { TreeCoverage::Verified { digest: None, submodules: cov } } else { TreeCoverage::NotMeasured },
+                tree: if named { TreeCoverage::Verified { digest: None, submodules: v3_cov } } else { TreeCoverage::NotMeasured },
                 records: usize::from(named),
                 current: named,
                 legacy_verified: legacy,
@@ -263,19 +272,18 @@ impl VerifiedCommitInfo {
             },
             status: if legacy || named { CommitmentStatus::Verified } else { CommitmentStatus::Absent },
             unknown_companion_algorithms: Vec::new(),
-            reachable_grafts: BTreeSet::new(),
-            tip_submodules: cov,
+            reachable_grafts: None,
+            tip_submodules: h1_cov,
             closed: true,
             open_claims,
         }
     }
 
     fn to_tip_report(&self, tip: GitOid, carrying_commits: usize, plain_commits: usize) -> VerifyReportOid {
-        let shallow_boundary_hit = !self.reachable_grafts.is_empty();
-        let ancestry = if shallow_boundary_hit {
-            AncestryCoverageOid::ShallowBoundary { grafts: self.reachable_grafts.iter().copied().collect() }
-        } else {
-            AncestryCoverageOid::CompleteToRoots
+        let shallow_boundary_hit = self.reachable_grafts.is_some();
+        let ancestry = match &self.reachable_grafts {
+            Some(grafts) => AncestryCoverageOid::ShallowBoundary { grafts: grafts.iter().copied().collect() },
+            None => AncestryCoverageOid::CompleteToRoots,
         };
         VerifyReportOid {
             commit_oid: tip,
@@ -336,7 +344,10 @@ impl VerifySession {
     pub(crate) fn standalone(&mut self, repo: &mut GitRepo, ctx: &ContextKeys, kind: ObjKind, oid: &GitOid) -> Result<(), BoltError> {
         self.bind_repo(repo);
         hash_standalone_object(repo, ctx, kind, oid, &mut self.cache)?;
-        self.cache.pending = self.cache.pending.clone().reconcile(repo, ctx, &mut self.cache, &HashMap::new())?;
+        let mut obs = self.cache.pending.clone();
+        obs.merge_from(&self.cache.prior_claims)?;
+        let reconciled = obs.reconcile(repo, ctx, &mut self.cache, &HashMap::new())?;
+        self.cache.pending = reconciled.subtract_identical(&self.cache.prior_claims);
         Ok(())
     }
 
@@ -352,6 +363,15 @@ impl VerifySession {
         match &self.binding {
             RepoBinding::Bound { common_dir, format, shallow: prev } if common_dir == &repo.common_dir && *format == repo.object_format && prev == &shallow => {
                 return;
+            }
+            RepoBinding::Bound { common_dir, format, .. } if common_dir == &repo.common_dir && *format == repo.object_format => {
+                // Same repo, mutated shallow boundary: reset memos but preserve cumulative
+                // named observations so cross-ref contradiction detection stays order-independent.
+                let pending = std::mem::take(&mut self.cache.pending);
+                let prior = std::mem::take(&mut self.cache.prior_claims);
+                self.cache = DigestCache::memory_only();
+                self.cache.pending = pending;
+                self.cache.prior_claims = prior;
             }
             RepoBinding::Bound { .. } => self.cache = DigestCache::memory_only(),
             RepoBinding::Unbound => {}
@@ -647,11 +667,18 @@ fn verify_submodules_for_commit(
                 )));
             }
             if is_v3 {
-                let actual = verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy.get(&gitlink_oid), allow_shallow)?;
-                if *actual.as_bytes() != expected_bytes {
-                    return Err(header_mismatch("bolt-links g", &gitlink_oid, &expected_bytes, actual.as_bytes()));
+                match verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy.get(&gitlink_oid), allow_shallow) {
+                    Ok(actual) => {
+                        if *actual.as_bytes() != expected_bytes {
+                            return Err(header_mismatch("bolt-links g", &gitlink_oid, &expected_bytes, actual.as_bytes()));
+                        }
+                        verified_now = checked_add_cov(verified_now, 1)?;
+                    }
+                    Err(e) if allow_shallow && e.kind == ChainErrorKind::ShallowBoundary => {
+                        // Partial coverage under allow_shallow: stays asserted, not independently verified.
+                    }
+                    Err(e) => return Err(e),
                 }
-                verified_now = checked_add_cov(verified_now, 1)?;
             } else {
                 let sub_rep = verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, Some(&expected_bytes), allow_shallow, true)?;
                 if !sub_rep.shallow_boundary_hit {

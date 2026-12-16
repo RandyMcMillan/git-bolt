@@ -236,11 +236,10 @@ pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Re
     let is_avoided = |p: &Path| avoid_canon.as_deref().is_some_and(|a| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == a);
     if let Some(explicit_raw) = env::var_os(env_override).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(explicit_raw);
-        let resolved = if p.is_absolute() {
-            p
-        } else {
-            fs::canonicalize(&p).map_err(|_| format!("{env_override}={} must be an absolute path to an executable file", p.display()))?
-        };
+        if !p.is_absolute() {
+            return Err(format!("{env_override}={} must be an absolute path to an executable file", p.display()));
+        }
+        let resolved = p;
         if !is_executable_file(&resolved) {
             return Err(format!("{env_override}={} is not an executable file", resolved.display()));
         }
@@ -648,7 +647,13 @@ impl GitRepo {
         if rev.is_empty() {
             return Ok(None);
         }
-        let out = self.run_output(["rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", rev])?;
+        let out = self
+            .cmd()
+            .env("LC_ALL", "C")
+            .env_remove("LANGUAGE")
+            .args(["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", rev])
+            .output()
+            .map_err(|e| format!("run git: {e}"))?;
         if !out.status.success() {
             return Ok(None);
         }

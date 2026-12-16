@@ -25,7 +25,7 @@ Unless stated otherwise:
 - Line endings in text headers and canonical commits are single ASCII line feeds (`0x0A`, `\n`).
 - `||` denotes byte concatenation.
 - `B3Digest` denotes a 32-byte BLAKE3 digest.
-- "Raw object bytes" means the exact bytes stored under an object ID (what its SHA-1 or SHA-256 OID is computed over), never a pretty-printed rendering. This spec applies to both **SHA-1** (`extensions.objectFormat = sha1`) and **SHA-256** (`extensions.objectFormat = sha256`) Git object-format repositories; unrecognized object formats MUST be refused, not reinterpreted.
+- "Raw object bytes" means the exact uncompressed Git object payload stored under an object ID — excluding Git's object framing header (`<type> SP <decimal-size> NUL`), storage compression, and pack/delta encoding — never a pretty-printed rendering. Git computes its native SHA-1 or SHA-256 OID over the framing header concatenated with this payload; this specification hashes the payload alone unless expressly stated otherwise. This spec applies to both **SHA-1** (`extensions.objectFormat = sha1`) and **SHA-256** (`extensions.objectFormat = sha256`) Git object-format repositories; unrecognized object formats MUST be refused, not reinterpreted.
 
 ### 0.1 Canonicalization profile (`git-bolt-blake3-v1`)
 
@@ -74,7 +74,7 @@ A `CanonicalTree` is the concatenation of zero or more sorted entries.
 
 Entry validation rules:
 
-- Mode: ASCII octal digits (`'0'`–`'7'`) representing a valid 16-bit POSIX mode (`<= 0o177777`) whose Git `canon_mode()` classification agrees with `git-bolt`. Leading `'0'` digits from stock Git trees MUST be stripped (for example, `040000` becomes `40000`). Valid modes are exact `40000` (directory), exact `160000` (gitlink / submodule), `S_IFREG` (`100000`–`107777`, including standard `100644`, `100755`, and historical `100664`), and `S_IFLNK` (`120000`–`127777`, including standard `120000`). Modes whose Git `canon_mode()` classification differs (such as `0`, `644`, `10064`, `1000000`, `40755`, or `160755`) MUST be rejected fail-closed as malformed.
+- Mode: ASCII octal digits (`'0'`–`'7'`) representing a valid 16-bit POSIX mode (`<= 0o177777`) whose Git `canon_mode()` classification agrees with `git-bolt`. Leading `'0'` digits from stock Git trees MUST be stripped (for example, `040000` becomes `40000`). Valid modes are exact `40000` (directory), exact `160000` (gitlink / submodule), `S_IFREG` (`100000`–`107777`, including standard `100644`, `100755`, and historical `100664`), and `S_IFLNK` (`120000`–`127777`, including standard `120000`). Modes outside those exact classes — including modes whose Git `canon_mode()` classification differs (such as `0`, `644`, `10064`, or `1000000`) and non-canonical directory/gitlink permission bits (such as `40755` or `160755`) — MUST be rejected fail-closed as malformed.
 - Name: MUST be non-empty, MUST NOT be `.` or `..`, and MUST NOT contain `/` (`0x2F`) or NUL (`0x00`).
 - Sorting and uniqueness: entries MUST be strictly ascending under Git's tree sort order (raw byte comparison where directory entries with mode `40000` sort as if suffixed with `'/'`). Duplicate raw entry names MUST be rejected even when non-adjacent in sort order (for example, file `"a"`, file `"a.c"`, directory `"a"`).
 - Maximum recursion depth while traversing trees MUST be bounded at `4096`; cycles or deeper trees MUST be rejected.

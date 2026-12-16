@@ -150,6 +150,8 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     cache.preloaded = Some((*oid, parsed.raw.clone()));
     if !cache.used_frontier() && !cache.coverage_trial {
         cache.pending = Evidence::default();
+        cache.prior_claims = Evidence::default();
+        cache.commits.clear();
     }
     let mut input = verify_tip(repo, &ctx, oid, None, true, cache, true)?;
     let has_legacy_asserted = parsed.class.legacy_gitlinks().is_some_and(|m| !m.is_empty());
@@ -197,7 +199,14 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
         for (id, expected) in &r.gitlinks {
             let actual = gitlinks.get(id).ok_or_else(|| ChainError::incomplete(format!("cannot reverify submodule {}", id.to_hex())))?;
             if actual != expected {
-                return Err(ChainError::mismatch(format!("submodule {} disagrees with bolt-links", id.to_hex())));
+                return Err(ChainError::mismatch(format!(
+                    "bolt-links g mismatch for {} {}: header {} on {}, computed {}",
+                    id.format().as_str(),
+                    id.to_hex(),
+                    expected.to_hex(),
+                    oid.to_hex(),
+                    actual.to_hex()
+                )));
             }
         }
     }
@@ -223,10 +232,13 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     if kind != ObjKind::Commit || readback != final_bytes {
         return Err(ChainError::mismatch("stamped object readback mismatch"));
     }
-    cache.preloaded = Some((new_oid, readback));
-    let report = verify_tip(repo, &ctx, &new_oid, None, true, cache, true)?;
+    cache.preloaded = Some((new_oid, readback.clone()));
+    let mut report = verify_tip(repo, &ctx, &new_oid, None, true, cache, true)?;
     if cache.needs_replay() {
-        return Err(ChainError::store_failure("new stamp left unresolved claims behind a checkpoint"));
+        *cache = DigestCache::memory_only();
+        repo.reset_batch();
+        cache.preloaded = Some((new_oid, readback));
+        report = verify_tip(repo, &ctx, &new_oid, None, true, cache, true)?;
     }
     let h3 = cache
         .get_verified(&new_oid)
