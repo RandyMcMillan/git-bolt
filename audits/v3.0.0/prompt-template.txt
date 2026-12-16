@@ -1,0 +1,34 @@
+You are conducting a defensive pre-release code, correctness, and specification-conformance audit of `git-bolt` (`{{RELEASE}}`), an open-source Rust CLI (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 collision resistance to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v3.0.0` introduces copy-safe `bolt-links blake3-v3` commit headers (`SPEC-v3.md`, profile `git-bolt-blake3-v3`, digest H3) with one-way backward compatibility over all historical v1/v2 `bolt-tree`/`bolt-parent`/`bolt-gitlink` artifacts, `+blake3-` refname pins, `Bolt-Tree:`/`Bolt-Commit:` signed anchor tags, `.bolt/pins.lock`, and local Notebook rows under frozen `git-bolt-blake3-v1` (digest H1), plus a link-closed verified frontier checkpoint catalog (`GBFR` v3) and Notebook continuity trail for fast hooks.
+
+Target under review:
+- Repository: {{REPOSITORY}}
+- Release candidate: {{RELEASE}}
+- Previous release tag: {{BASE_REF}}
+- Candidate commit: {{CANDIDATE_COMMIT}}
+- Canonical `git-bolt` BLAKE3 ID (H1): {{CANDIDATE_BOLT_ID}}
+- Partition: {{PARTITION_NAME}}
+
+### Defensive Design Assumptions & Properties to Review
+`git-bolt` is designed so that colliding SHA-1 Git objects (including collisions that evade SHA1DC), malformed or unexpected commit/tree/tag/pack/loose/shallow/submodule objects, copied/reordered/duplicated `bolt-links` or legacy `bolt-*` headers, untrusted remote Git repositories or tags, unverified pull-request changes to workflow or `.bolt/` files, and concurrent local Git operations or filesystem timestamp ticks cannot cause silent verification bypasses, false contradictions on intact copies, wrong exit codes, or state corruption.
+
+Audit EVERY file in this partition carefully with fresh eyes—looking for concrete defects across:
+
+1. **v3 `bolt-links` soundness & H1/H3 isolation (`SPEC-v3.md`):** Any path where H1 and H3 digests can be confused or substituted across profiles, where a contradictory or detached `bolt-links` observation escapes checking, where an intact copy/move/duplication falsely triggers a contradiction, where ambiguous gitlink contexts (`g=`) silently pick the wrong map, where a shallow graft or unverified claim is promoted to a verified stamp, or where the writer emits non-canonical/legacy headers or silently downgrades submodule assertions.
+2. **Fail-closed verification, checkpoints & Notebook continuity:** Any path where a frontier checkpoint (`GBFR` v3), blob fallback (`bolt-cache`), or Notebook continuity trail (`.bolt-continuity`) can skip a real contradiction, hide a detached observation behind a cut, miss a loose/packed shadow or concurrent store edit, survive a racy timestamp, leak unverified facts across repos/Notebooks, or exit with the wrong exit code (`0` vs `1` vs `2`).
+3. **One-way v1/v2 backward compatibility & spec conformance (`SPEC.md`, `SPEC-v3.md`, `lean/GitBolt/Links.lean`):** Any discrepancy between canonical encoding/parsing/verification rules and code across SHA-1 and SHA-256 repos, mixed v1/v2/v3/plain histories, non-UTF-8 paths/headers/refnames, bodyless commits, submodules/gitlinks, shallow grafts, `+blake3-` / `+blake3-v3-` refname pins, and `Bolt-Tree` / `Bolt-Commit` anchor tags.
+4. **Subprocess, filesystem, concurrency, and OS boundaries (Linux, macOS, Windows):** Safe argv/flag/config passing, `GIT_*` environment isolation, symlink and path-containment validation, filesystem race conditions, lock ordering/deadlocks/partial writes, bounded memory/CPU on oversized or malformed inputs, signing/re-signing (`gpgsig`/`gpgsig-sha256`), and Windows path/quoting behavior.
+5. **CLI & `1.x` compatibility correctness:** Option parsing edge cases, silent error swallowing, misleading status/JSON/human output, or accidental breaking of frozen H1 labels or `1.x` library contracts.
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, reliability, and defensive-integrity defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and quoting the offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE FILES FOR PARTITION {{PARTITION_NAME}} ===
+{{CONTEXT}}
