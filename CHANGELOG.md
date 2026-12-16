@@ -5,11 +5,11 @@ All notable changes to `git-bolt` are documented in this file.
 ## 3.0.0 — 2026-12-16
 
 Major upgrade introducing **copy-safe `bolt-links blake3-v3` commit headers** (`SPEC-v3.md`,
-profile `git-bolt-blake3-v3`), **link-closed `GBFR` v3 frontier checkpoints** (21%–99.4%
-faster across all 48 native `x86-9700x` benchmark cells vs `2.0.0` — including `700.8 ms →
-4.54 ms` on 60,000-commit warm branches), a whole-crate simplicity pass, and full
-pre-registered 3-family security & correctness audit remediation (including critical
-workflow YAML scanner and `scan`/`fetch` security fixes).
+profile `git-bolt-blake3-v3`), **link-closed `GBFR` v4 frontier checkpoints** (19.9%–99.4%
+faster across all 48 native `x86-9700x` benchmark cells vs `2.0.0` — including `701.7 ms →
+4.36 ms` on 60,000-commit warm branches), two whole-crate simplicity passes, and two
+publicly pre-registered & published 3-family security & correctness audits (`audits/v3.0.0/`
+and `audits/v3.0.0-r2/`).
 
 ### Upgrading from 2.x
 - **One-way backward compatibility:** `git-bolt 3.0.0` reads and verifies all historical
@@ -28,14 +28,15 @@ workflow YAML scanner and `scan`/`fetch` security fixes).
   records on both SHA-1 and native SHA-256 Git repositories. Headers copied verbatim by a
   rebase or cherry-pick remain valid observations about the objects they name; parent count
   and order are checked separately from agreement with named subjects.
-- **Link-closed `GBFR` v3 frontier checkpoints & Notebook continuity (`#165`):** hooks reuse
-  BLAKE3-checksummed pack/loose checkpoints storing H1 and H3 digests separately, replaying
-  without checkpoints whenever a detached v3 observation could name an object behind a cut.
+- **Link-closed `GBFR` v4 frontier checkpoints & Notebook continuity (`#165`):** hooks reuse
+  BLAKE3-checksummed pack/loose checkpoints storing H1, H3, and deduplicated per-ancestry
+  open `ClaimSet`s separately, replaying without checkpoints whenever a detached v3
+  observation could name an object behind a cut (including across multiple cuts).
   Explicit audit commands (`verify`, `check`, `fsck`, `scan`, `id`) remain memory-only.
-  Measured on native AMD Ryzen 7 9700X (`tools/bench_links.py`): **21.3%–99.4% faster than
-  `2.0.0`** on all 48 workload cells (`plain-sha1-60000` warm branch `700.8 → 4.54 ms`,
-  warm commit `710.4 → 8.82 ms`; `native-sha1-5000` warm branch `8.07 → 3.77 ms`, warm
-  stamp `17.98 → 12.47 ms`).
+  Measured on native AMD Ryzen 7 9700X (`tools/bench_links.py`, `2026-12-16`): **19.9%–99.4%
+  faster than `2.0.0`** on all 48 workload cells (`plain-sha1-60000` warm branch `701.7 →
+  4.36 ms`, warm commit `708.9 → 8.85 ms`; `native-sha1-5000` warm branch `8.01 → 3.78 ms`,
+  warm stamp `17.98 → 12.45 ms`; `native-sha256-5000` warm branch `8.38 → 3.84 ms`).
 - **v3 CLI inspection (`#165`):** `git bolt id --v3` prints labeled `blake3-v3:` commit
   digests; `check --expect` accepts v3 digests alongside H1 pins (and `+blake3-v3-<hex>` /
   versioned refname pins fail closed); `check --strict-v3` requires a current v3 stamp;
@@ -47,19 +48,30 @@ workflow YAML scanner and `scan`/`fetch` security fixes).
   and versioned JSON reports for `status` and `doctor`.
 
 ### Changed
-- **Whole-crate simplicity & compile-time boundary pass (`#165`):** introduced typed
+- **Two whole-crate simplicity & compile-time boundary passes (`#165`):** introduced typed
   `H3Digest` (no `From<B3Digest>`), `H3GitlinkMap`, `GitlinkLookup`, `SelectedTreeMap`,
-  `TreeCoverage` + `LinkStatus`, `TagFilter`, `HookInventory`, and typed `BoltError`
-  (replacing exit-code substring scraping), eliminated upward `crate::hooks` dependencies,
-  and expanded planted-fault controls from 20 to **61** (`tools/controls.py`).
+  `TreeCoverage` + `LinkStatus`, `TagFilter`, `HookInventory`, typed `BoltError`, shared
+  `VerifySession` across `verify_tags_then_scan`, O(1) shallow `compute_commit_tree_v3_oid`,
+  `Rc`-shared `open_claims` & `reachable_grafts`, fail-closed Git `canon_mode()` tree-mode
+  alignment, and expanded planted-fault controls from 20 to **66** (`tools/controls.py`) and
+  tests to **194**.
 
 ### Fixed & Audited
-- **Pre-registered & published 3-family `v3.0.0` security & correctness audit (`audits/v3.0.0/REPORT.md`, `#165`):**
-  audited candidate `ba0bdf95` across 7 clean-room partitions (100% of `src/`, `SPEC.md`,
-  `SPEC-v3.md`, and `lean/GitBolt/Links.lean`) by Claude Fable 5.2, Gemini 4 Neon, and
-  GPT-6.3 Astra (21/21 `finish=stop` across 24 attempts, `$31.95` USD), fixing all 80
-  verified findings (out of 120 triaged) with Causal Testing regressions before release:
-  - **Security (also affected `2.0.0`) — workflow YAML `uses:` scanner bypasses (`src/pins/policy.rs`):**
+- **Pre-registered & published 3-family `v3.0.0` security & correctness audits — Round 1 (`audits/v3.0.0/REPORT.md`) & Round 2 (`audits/v3.0.0-r2/REPORT.md`, `#165`):**
+  audited twice by Claude Fable 5.2, Gemini 4 Neon, and GPT-6.3 Astra across 7 clean-room
+  partitions covering 100% of `src/`, `SPEC.md`, `SPEC-v3.md`, and `lean/GitBolt/Links.lean`
+  (Round 1: 21/21 `finish=stop`, `$31.95` USD, 80 findings fixed in `991af18`; Round 2:
+  21/21 `finish=stop`, `$33.78` USD, 0 Critical, all verified High/Medium/Low findings fixed
+  in `782462c` with 8/8 RED→GREEN Causal Testing regressions):
+  - **Round 2 highlights (`782462c`):** cross-cut `GBFR` v4 open-claim replay + diamond-merge
+    `prior_claims` isolation, `VerifySession::standalone` `prior_claims` reconciliation,
+    `git bolt check <tag>` `Bolt-Tree:`/`Bolt-Commit:` anchor enforcement, `git bolt fetch`
+    hook suppression (`GIT_BOLT_SKIP_HOOK=1`) preventing notebook mutation under `--read-only`/
+    `--verify-sig`, per-layer `--personal` `signed-tag` conjunction, `GIT_BOLT_REAL_GIT`
+    relative-path rejection, locale/config-independent `resolve_full_refname`, `Frontier::publish`
+    bounds & manifest pre-check, typed exit-2 digest-bound tag APIs, OpenPGP v5 + prefix
+    `gpgsig*` hardening, and `SPEC.md` §0 raw-object framing clarification.
+  - **Round 1 highlights (`991af18`, also affected `2.0.0`) — workflow YAML `uses:` scanner bypasses (`src/pins/policy.rs`):**
     removed the `run` job-ID flow exemption, switched to YAML 1.2 node-start quote lexing
     (fixing mid-word apostrophe swallowing), failed closed on unclosed/multi-line quoted
     scalars in block and flow contexts, and stopped entering block-scalar skip mode inside
