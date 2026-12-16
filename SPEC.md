@@ -2,6 +2,8 @@
 
 > Status: `git-bolt` `2.0` specification — canonicalization profile `git-bolt-blake3-v1` is stable and permanent (§0.1). See [README.md](README.md).
 
+For the new, one-way-compatible commit header format, see [the v3 specification](SPEC-v3.md). Historical labels and artifacts retain the exact meanings below.
+
 ## How this spec is organized (four layers)
 
 This spec is written so machine-checked proofs (Lean 4) can link code to it. It has four layers:
