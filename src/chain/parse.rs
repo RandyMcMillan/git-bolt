@@ -1,6 +1,6 @@
 //! Commit header parsing, `bolt-*` classification, and typed `ChainError`.
 
-use super::{GitlinkMap, GitlinkOidMap, HEADER_GITLINK_PREFIX, HEADER_PARENT_PREFIX, HEADER_TREE_PREFIX, gitlinks_to_sha1_map};
+use super::{GitlinkMap, GitlinkOidMap, HEADER_GITLINK_PREFIX, HEADER_PARENT_PREFIX, HEADER_TREE_PREFIX, LinkRecord, gitlinks_to_sha1_map, links};
 use crate::canonical::{B3Digest, HEADER_ALGO_TOKEN, HeaderBlocks, split_header_body};
 use crate::git::{GitOid, ObjectFormat, Oid, StoreError, StoreErrorKind, parse_commit_tree_and_parents_oid};
 use crate::hex::decode_lower_hex;
@@ -271,16 +271,27 @@ fn classify_parsed_commit(
 
 /// Parse a raw commit's `tree`, `parent`, and `bolt-*` headers for `fmt`; on failure, still
 /// finishes collecting any valid unknown companion algorithm tokens alongside the first [`ChainError`].
-pub(super) fn parse_commit_detailed(raw: Vec<u8>, fmt: ObjectFormat) -> Result<ParsedCommitOid, (ChainError, Vec<String>)> {
+pub(super) fn parse_commit_detailed(
+    raw: Vec<u8>,
+    fmt: ObjectFormat,
+    mut records: Option<&mut Vec<LinkRecord>>,
+) -> Result<ParsedCommitOid, (ChainError, Vec<String>)> {
     let tree_parents = parse_commit_tree_and_parents_oid(&raw, fmt);
     let (header_bytes, _) = split_header_body(&raw);
     let mut st = BoltHeaderState::default();
     let mut first_bolt_err: Option<ChainError> = None;
 
     for b in HeaderBlocks::new(header_bytes) {
-        if let Some(line) = b.first
-            && let Err(e) = parse_bolt_header_line(line, b.raw.len() != line.len(), fmt, &mut st)
+        let Some(line) = b.first else { continue };
+        let continued = b.raw.len() != line.len();
+        let result = if let Some(out) = records.as_deref_mut()
+            && line.starts_with(b"bolt-links")
         {
+            links::parse_line(line, continued, out, &mut st.unknown_algos)
+        } else {
+            parse_bolt_header_line(line, continued, fmt, &mut st)
+        };
+        if let Err(e) = result {
             first_bolt_err.get_or_insert(e);
         }
     }
@@ -292,9 +303,39 @@ pub(super) fn parse_commit_detailed(raw: Vec<u8>, fmt: ObjectFormat) -> Result<P
     }
 }
 
-/// Format-aware commit header parser (`ObjectFormat::Sha1` or `ObjectFormat::Sha256`).
+/// Read the original named observations, without binding them to the carrier's link positions.
+pub fn parse_link_records(raw: &[u8]) -> Result<Vec<LinkRecord>, ChainError> {
+    let mut records = Vec::new();
+    let mut unknown = BTreeSet::new();
+    for block in HeaderBlocks::new(split_header_body(raw).0) {
+        if let Some(line) = block.first {
+            links::parse_line(line, block.raw.len() != line.len(), &mut records, &mut unknown)?;
+        }
+    }
+    Ok(records)
+}
+
+/// H1 calculations must see the literal historical view even of a mixed commit.
+pub(super) fn parse_historical(raw: Vec<u8>, fmt: ObjectFormat) -> Result<ParsedCommitOid, ChainError> {
+    parse_commit_detailed(raw, fmt, None).map_err(|(e, _)| e)
+}
+
+/// Format-aware structural classification. On v3, `Carrying` projects just the current
+/// record; use [`parse_link_records`] for all observations, including copied ones.
 pub fn parse_commit_oid(raw: Vec<u8>, fmt: ObjectFormat) -> Result<ParsedCommitOid, ChainError> {
-    parse_commit_detailed(raw, fmt).map_err(|(e, _)| e)
+    let mut records = Vec::new();
+    let mut parsed = parse_commit_detailed(raw, fmt, Some(&mut records)).map_err(|(e, _)| e)?;
+    if !records.is_empty() && !matches!(parsed.class, CommitClassOid::Carrying { .. } | CommitClassOid::Stale) {
+        parsed.class = match records.as_slice() {
+            [one] if one.matches(&parsed) => CommitClassOid::Carrying {
+                expected_tree: one.tree.1,
+                expected_parents: one.parents.iter().map(|p| p.1).collect(),
+                gitlinks: one.gitlinks.clone(),
+            },
+            _ => CommitClassOid::Stale,
+        };
+    }
+    Ok(parsed)
 }
 
 /// Parse a raw SHA-1 commit object's `tree`, `parent`, `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers (1.x compatibility API).

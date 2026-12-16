@@ -2,10 +2,11 @@
 //! backed by the local pack/loose-bound `DiskCache` (`DigestCache`).
 
 use super::StagedDigests;
+use super::links::Evidence;
 use super::verify::VerifiedCommitInfo;
 use crate::cache::{DiskCache, PackDeps, pack_deps_for_object};
 use crate::canonical::B3Digest;
-use crate::git::{GitOid, GitRepo, ObjectFormat, Oid};
+use crate::git::{GitOid, ObjectFormat, Oid};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -32,31 +33,27 @@ struct CommitMemo {
     verified: Option<VerifiedCommitInfo>,
 }
 
-struct AttachedDisk {
-    inner: DiskCache,
-    verified_seeded: bool,
-}
-
 /// Digest & verification memoization scoped to one operation, optionally backed by the internal
 /// pack/loose-bound local disk cache for hook paths. Audit commands always construct `memory_only()`.
 pub struct DigestCache {
     blobs: HashMap<GitOid, DigestWithDeps>,
     trees_plain: HashMap<GitOid, PlainTreeMemo>,
     commits: HashMap<GitOid, CommitMemo>,
-    disk: Option<AttachedDisk>,
+    disk: Option<DiskCache>,
+    pub(super) pending: Evidence,
 }
 
 impl DigestCache {
     pub fn memory_only() -> Self {
-        Self { blobs: HashMap::new(), trees_plain: HashMap::new(), commits: HashMap::new(), disk: None }
+        Self { blobs: HashMap::new(), trees_plain: HashMap::new(), commits: HashMap::new(), disk: None, pending: Evidence::default() }
     }
 
     fn disk(&self) -> Option<&DiskCache> {
-        self.disk.as_ref().map(|d| &d.inner)
+        self.disk.as_ref()
     }
 
     fn disk_mut(&mut self) -> Option<&mut DiskCache> {
-        self.disk.as_mut().map(|d| &mut d.inner)
+        self.disk.as_mut()
     }
 
     /// Open a pack/loose-bound disk cache under `common_dir`, falling back silently to
@@ -68,28 +65,23 @@ impl DigestCache {
     }
 
     pub(super) fn attach_disk(&mut self, common_dir: &Path, format: ObjectFormat) {
-        self.disk = DiskCache::open(common_dir, format).map(|inner| AttachedDisk { inner, verified_seeded: false });
+        self.disk = DiskCache::open(common_dir, format);
     }
 
     pub(super) fn object_pack_deps(&self, oid: &GitOid) -> Option<PackDeps> {
         pack_deps_for_object(self.disk(), oid)
     }
 
-    pub(super) fn seed_verified_from_disk(&mut self, repo: &GitRepo) {
-        if repo.has_shallow_grafts() {
-            return;
-        }
-        let Some(attached) = self.disk.as_mut() else {
-            return;
-        };
-        if attached.verified_seeded {
-            return;
-        }
-        let seeded = attached.inner.verified_commits();
-        attached.verified_seeded = true;
-        for (oid, dig, legacy_gl, deps) in seeded {
-            self.commits.insert(oid, CommitMemo { digest: Some((dig, Some(deps.clone()))), verified: Some(VerifiedCommitInfo::from_disk(legacy_gl, deps)) });
-        }
+    pub(super) fn historical_digest(&self, oid: &GitOid) -> Option<B3Digest> {
+        self.disk()?.historical_digest(oid)
+    }
+
+    pub(super) fn saw_blob(&self, oid: &GitOid) -> bool {
+        self.blobs.contains_key(oid)
+    }
+
+    pub(super) fn saw_tree(&self, oid: &GitOid) -> bool {
+        self.trees_plain.get(oid).is_some_and(|t| t.digested.is_some())
     }
 
     /// Atomically commit staged commit digests and verified-commit memos from a clean walk.
@@ -149,18 +141,9 @@ impl DigestCache {
     }
 
     pub(super) fn get_plain_tree_memo(&mut self, oid: &GitOid) -> Option<PlainTreeMemo> {
-        let existing = self.trees_plain.get(oid).cloned();
-        if let Some(ref m) = existing
-            && m.digested.is_some()
-        {
-            return existing;
-        }
-        if let Some((d, h, legacy, deps)) = self.disk().and_then(|disk| disk.get_tree_plain(oid)) {
-            let memo = PlainTreeMemo { height: h, legacy_gitlinks: legacy, digested: Some((d, Some(deps))) };
-            self.trees_plain.insert(*oid, memo.clone());
-            return Some(memo);
-        }
-        existing
+        // A disk tree digest says nothing about the identities of its descendants.
+        // Enumerate each tree once so even detached observations meet all in-scope names.
+        self.trees_plain.get(oid).cloned()
     }
 
     pub(super) fn absorb_staged(&mut self, staged: StagedDigests) {

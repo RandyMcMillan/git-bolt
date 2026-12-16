@@ -47,6 +47,7 @@ fn lean_model_canonical_bytes_match_rust() {
     let mut nb_merge_cases = 0usize;
     let mut remote_spec_cases = 0usize;
     let mut tree_cases = 0usize;
+    let mut link_cases = 0usize;
     let mut id = String::new();
     let mut oid_len = 40usize;
     let mut allow_custom = false;
@@ -70,6 +71,18 @@ fn lean_model_canonical_bytes_match_rust() {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("REMOTE_SPEC_CASE ") {
             id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("LINK_CASE ") {
+            id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("LINK_CURRENT ") {
+            let fmt = if oid_len == 40 { ObjectFormat::Sha1 } else { ObjectFormat::Sha256 };
+            let parsed = git_bolt::chain::parse_commit_oid(raw.clone(), fmt).unwrap();
+            let current = match parsed.class {
+                git_bolt::chain::CommitClassOid::Carrying { .. } => true,
+                git_bolt::chain::CommitClassOid::Stale => false,
+                _ => panic!("{id}: expected v3 observations"),
+            };
+            assert_eq!(current.to_string(), rest, "{id}: v3 structural coverage");
+            link_cases += 1;
         } else if let Some(rest) = line.strip_prefix("TREE_CASE ") {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("TREE_ENTRIES ") {
@@ -246,4 +259,5 @@ fn lean_model_canonical_bytes_match_rust() {
     assert_eq!(nb_merge_cases, 5, "expected all 5 Lean L3 notebook merge cases");
     assert_eq!(remote_spec_cases, 18, "expected all 18 Lean L3 remote specifier cases");
     assert_eq!(tree_cases, 7, "expected all 7 Lean L3 canonical tree cases");
+    assert_eq!(link_cases, 12, "expected all v3 direct link cases");
 }

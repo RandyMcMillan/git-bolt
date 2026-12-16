@@ -74,8 +74,12 @@ fn commitment_status_mixed_headers_require_verified_and_distinct_store_errors() 
     assert!(rep_absent.require_verified().unwrap_err().contains("absent"));
     verify_commit_chain(&mut repo, &ctx, &plain_oid, None, true, true).expect("transparent mode accepts plain commit");
 
-    // 2. Verified carrying commit: require_verified() returns exact digest!
-    let carrying_oid = add_blake3_headers_to_commit(&mut repo, &plain_oid).unwrap();
+    // 2. Keep the historical wire fixture independent of the new writer.
+    let plain = String::from_utf8(repo.read_object(&plain_oid).unwrap().1).unwrap();
+    let tree = parse_commit(plain.as_bytes().to_vec()).unwrap().tree;
+    let td = compute_tree_digest(&mut repo, &ctx, &tree, &GitlinkMap::new(), &mut DigestCache::memory_only()).unwrap();
+    let legacy = |t: &[u8]| plain.replacen("\n\n", &format!("\nbolt-tree blake3 {} {}\n\n", to_hex(t), to_hex(&td)), 1);
+    let carrying_oid = repo.hash_object_write(ObjKind::Commit, legacy(&tree).as_bytes()).unwrap();
     let rep_ver = inspect_commit_chain(&mut repo, &ctx, &carrying_oid, None, true, true).unwrap();
     assert_eq!(rep_ver.status, CommitmentStatus::Verified);
     assert!(rep_ver.unknown_companion_algorithms.is_empty());
@@ -85,7 +89,7 @@ fn commitment_status_mixed_headers_require_verified_and_distinct_store_errors() 
     // 3. Stale commit (bolt-tree tree_sha1 != commit's tree): transparent accepts, strict rejects as Stale!
     let (_, carrying_raw) = repo.read_object(&carrying_oid).unwrap();
     let parsed_c = parse_commit(carrying_raw.clone()).unwrap();
-    let stale_bytes = insert_bolt_headers(&carrying_raw, &[0x11; 20], &[0x22; 32], &[], &GitlinkMap::new());
+    let stale_bytes = legacy(&[0x11; 20]).into_bytes();
     let stale_oid = repo.hash_object_write(ObjKind::Commit, &stale_bytes).unwrap();
     let rep_stale = inspect_commit_chain(&mut repo, &ctx, &stale_oid, None, true, true).unwrap();
     assert_eq!(rep_stale.status, CommitmentStatus::Stale);
@@ -122,7 +126,7 @@ fn commitment_status_mixed_headers_require_verified_and_distinct_store_errors() 
     assert!(verify_commit_chain(&mut repo, &ctx, &mixed_bad_oid, None, true, true).is_err());
 
     // 7. Mixed DIGEST-MISMATCH blake3 + unknown companion token: MUST fail as DigestMismatch!
-    let mismatch_raw = insert_bolt_headers(&plain_raw, &parsed_c.tree, &[0xde; 32], &[], &GitlinkMap::new());
+    let mismatch_raw = legacy(&tree).replace(&to_hex(&td), &"de".repeat(32)).into_bytes();
     let mixed_mis_s = String::from_utf8(mismatch_raw).unwrap().replace("\n\n", "\nbolt-tree future-alg payload\n\n");
     let mixed_mis_oid = repo.hash_object_write(ObjKind::Commit, mixed_mis_s.as_bytes()).unwrap();
     let rep_mixed_mis = inspect_commit_chain(&mut repo, &ctx, &mixed_mis_oid, None, true, true).unwrap();
@@ -379,12 +383,15 @@ fn simplicity_pass_status_helpers_error_conversions_and_header_blocks() {
     assert!(canon_s.contains("\n orphan-cont\nauthor A "), "orphan leading continuation must be preserved verbatim");
     assert!(canon_s.contains("committer C <c@x> 1 +0000\n cont-line\n\nmsg\n"));
 
-    let stamped = git_bolt::chain::insert_bolt_headers_oid(orphan_raw, &tree_oid, &tree_b3, &[], &gl);
+    assert!(git_bolt::chain::try_insert_bolt_headers_oid(orphan_raw, &tree_oid, &tree_b3, &[], &gl).is_err());
+    let valid = format!("tree {}\n{}", tree_oid.to_hex(), std::str::from_utf8(orphan_raw).unwrap());
+    let stamped = git_bolt::chain::insert_bolt_headers_oid(valid.as_bytes(), &tree_oid, &tree_b3, &[], &gl);
     let stamped_s = std::str::from_utf8(&stamped).unwrap();
-    assert!(stamped_s.contains("committer C <c@x> 1 +0000\n cont-line\nbolt-tree blake3 "), "bolt headers must follow committer continuation lines");
+    assert!(stamped_s.contains("committer C <c@x> 1 +0000\n cont-line\nbolt-links blake3-v3 sha1 t="), "bolt headers must follow committer continuation lines");
 
-    let trailing_lf_no_body = b"author A <a@x> 1 +0000\n";
-    let stamped_tlf = git_bolt::chain::insert_bolt_headers_oid(trailing_lf_no_body, &tree_oid, &tree_b3, &[], &gl);
+    let trailing_lf_no_body = format!("tree {}\nauthor A <a@x> 1 +0000\n", tree_oid.to_hex());
+    let stamped_tlf = git_bolt::chain::insert_bolt_headers_oid(trailing_lf_no_body.as_bytes(), &tree_oid, &tree_b3, &[], &gl);
+    assert!(stamped_tlf.windows(11).any(|w| w == b"bolt-links "));
     assert!(stamped_tlf.ends_with(b"\n") && !stamped_tlf.windows(2).any(|w| w == b"\n\n"), "body-less trailing LF must not turn into \\n\\n separator");
 
     // 4. CLI USAGE lists the unified `verify` surface cleanly.

@@ -6,7 +6,7 @@
 //! - [`git`]: hardened `git` subprocess and `cat-file --batch-command` framing.
 //! - `cache` (internal): pack- and loose-file-bound local digest cache (`<common_dir>/bolt-cache`) for hooks.
 //! - `sign` (internal): re-signing support (`bolt.resign`) for locally created signed commits.
-//! - [`chain`]: `bolt-tree` / `bolt-parent` / `bolt-gitlink` header codec and BLAKE3 chain verifier.
+//! - [`chain`]: v3 `bolt-links` observations, legacy header readers and the two-profile BLAKE3 chain verifier.
 //! - [`hooks`]: Git 2.54+ native `[hook]` configuration, hook handlers, `check`, `fsck`, and `coverage`.
 
 #![forbid(unsafe_code)]

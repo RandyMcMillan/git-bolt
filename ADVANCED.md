@@ -2,11 +2,11 @@
 
 You need nothing on this page to use `git-bolt`. The default commands (`enable`, `verify`, `tag`, `lock`, `scan`, `fetch`) work without editing a single commit.
 
-This page is for teams that own their repositories, run **Git 2.54 or newer**, and want every new commit to carry its own `bolt-tree` and `bolt-parent` headers—using the same frozen `git-bolt-blake3-v1` digests.
+This page is for teams that own their repositories, run **Git 2.54 or newer**, and want new commits to name their trees and parents with verified BLAKE3 measurements. The new format below requires a **v3 build**. Upgrade readers first; there is no old-format writer or dual-write mode.
 
 ## 1. Stamp headers into every commit (`--stamp-commits`, off by default)
 
-Bare `git bolt enable` installs only the read-only `reference-transaction` hook and local Notebook (`bolt.notebook = true`). To opt into classic `1.x` per-commit stamping:
+Bare `git bolt enable` installs only the read-only `reference-transaction` hook and local Notebook (`bolt.notebook = true`). To opt into the [v3 `bolt-links` format](SPEC-v3.md):
 
 ```sh
 git bolt enable --stamp-commits              # global (--local scopes to one repo)
@@ -20,7 +20,7 @@ Trade-offs before opting into `--stamp-commits`:
 - **Post-commit SHA update:** `post-commit` writes the carrying commit and moves `HEAD` before Git prints its `[branch <pre-hook-oid>]` summary line; scripts should read `git rev-parse HEAD` instead of scraping `git commit` stdout.
 - **Concurrent writers:** `post-commit` stamps synchronously inside `git commit`. External processes rewriting refs concurrently with a commit are outside what Git's hook protocol can make atomic; run one writer at a time in stamped repositories.
 - **Hardware-key double touch when re-signing:** with default `bolt.resign = true`, locally signed commits (`gpgsig` in SHA-1 repos; `gpgsig-sha256` in SHA-256 repos) are verified and re-signed over the stamped headers so local signature verification stays valid; physical-touch keys prompt twice per commit (`git config bolt.resign false` skips re-signing and leaves signed commits unstamped with a stderr notice).
-- **Preserve the verified commit.** If the destination needs stamped commits, fast-forward it to the exact commit you checked. GitHub's **Rebase and merge** can invalidate headers even on a **single-commit** PR. Suppose the base gained a file after you opened the PR. Replaying your change can produce the right files but keep a `bolt-tree` line naming the old tree. `git bolt check HEAD --strict --no-shallow` rejects that tip as `stale`. Even when the tree stays the same, a different parent can invalidate `bolt-parent`. A new merge or squash commit also needs its own stamp. None of this is required for the default read-only workflow.
+- **Preserve the verified commit.** Fast-forward to the exact object you checked. A forge can replay even a single commit on a changed base. A copied `bolt-links` line may correctly name an older tree or parent but leave the new link uncovered. V3 checks every matching subject independently, including a parent that moved to another position. `--strict-v3` also requires the whole ordered list to match. A new merge or squash needs its own stamp. This is separate from the default read-only workflow.
 - **Optional merge-time stamping on GitHub:** teams that want GitHub-merged PRs to carry `bolt-*` headers can use `/bolt-merge` from `servil-software-factory/.github` (requires `issue_comment` + `contents: write`) or self-hosted [`servil-software-factory/git-bolt-app`](https://github.com/servil-software-factory/git-bolt-app).
 - **Rejected-fetch cleanup:** see [SECURITY.md › Clearing objects from a rejected fetch](SECURITY.md#clearing-objects-from-a-rejected-fetch).
 
@@ -49,18 +49,28 @@ Limits before enabling `bolt.missing = error`:
 Compute a commit's canonical 64-hex BLAKE3 digest or inspect commit history explicitly:
 
 ```sh
-git bolt id [<rev>] [--commit | --tree]
-git bolt verify history [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]
+git bolt id [<rev>] [--commit | --tree] [--v3]
+git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]
 git bolt verify history --all-refs [--no-shallow]          # alias: git bolt fsck [--no-shallow]
 ```
 
 `git bolt check` is kept as a 1.x alias for `git bolt verify history`.
 
-- `--strict` requires the target commit itself to have status `verified` (failing on `absent`, `stale`, or `unsupported` commits, and when combined with `--verify-submodules`, failing if any asserted BLAKE3 gitlink remains unverified).
+- `--strict` accepts a verified stamp on the target from either generation. `--strict-v3` specifically requires one verified, current v3 record. Neither requires every ancestor to be stamped. With `--verify-submodules`, strict checks also reject any assertion that couldn't be checked locally.
 - `--no-shallow` fails if verification encounters any commit listed in `<common_dir>/shallow` whose ancestry is truncated.
-- `--verify-submodules` independently verifies locally checked-out submodules referenced by `bolt-gitlink` headers.
-- `--json` emits a machine-readable JSON report including `status`, `ancestry`, and `submodules` coverage (cannot be combined with `--all-refs`).
+- `--verify-submodules` independently verifies locally checked-out submodules referenced by `g=` or legacy `bolt-gitlink` entries. An asserted submodule digest in the superproject isn't verification of that submodule.
+- `--json` reports `status`, `ancestry`, and `submodules` (not with `--all-refs`). On a successful walk, `v3.current` describes the names and order, `v3.verified` includes recomputation, `v3.tree_checked` records tree agreement and `v3.parents` reports each actual parent in order: `verified`, `uncovered` (no matching observation) or `unchecked` (named, measurement unavailable). `v3.digest` can exist even on an unstamped commit. A shallow cutoff or ambiguous gitlink context can make it `null`.
 - `git bolt id` only *computes* a digest: it is meaningful only when compared against an expectation obtained over a verifiable channel (`+blake3-` pin, `--expect`, signed anchor tag, or release notes).
+
+### Which digest?
+
+```sh
+git bolt id HEAD                    # 64 hex digits, permanent blake3 profile (H1)
+git bolt id HEAD --v3               # blake3-v3:<64 hex> (H3)
+git bolt check HEAD --expect "$expected" --no-shallow
+```
+
+Supply the expectation through an independent channel. Bare hex and `+blake3-` pins, anchor trailers, workflow locks, Notebook rows and top-level JSON `blake3` always mean H1. H1 includes `bolt-links` as a literal custom header. H3 omits recognized v3 records, uses the applicable submodule context and follows H3 throughout the parent graph. They agree on ordinary v3-free history, but can differ on the same commit. **Keep the label.** `--expect` accepts the labeled H3 commit ID too; supplying both makes both mandatory. `id --v3 --tree` is a separate `tree:blake3-v3:` measurement, not a commit expectation. See [the byte rules](SPEC-v3.md#4-what-is-hashed).
 
 ## 4. Digest-bound tags (`<tag>+blake3-<64-hex>`)
 

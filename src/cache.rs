@@ -606,10 +606,10 @@ impl DiskCache {
         upsert(&mut self.trees_pack, &mut self.dirty, oid, TreeEntry { deps: deps.clone(), dig, height, legacy_gl });
     }
 
-    /// Iterate all load-time-validated pack-only verified carrying commits (empty whenever
-    /// `!store_is_disjoint`; callers are responsible for excluding shallow repositories).
-    pub fn verified_commits(&self) -> Vec<(GitOid, B3Digest, usize, PackDeps)> {
-        self.verified_commits.iter().map(|(&oid, e)| (oid, e.dig, e.legacy_gl, e.deps.clone())).collect()
+    /// This slot contains only H1. It is never evidence of coverage, observation
+    /// consistency or an H3 value, even when the packs have not changed.
+    pub fn historical_digest(&self, oid: &GitOid) -> Option<B3Digest> {
+        self.verified_commits.get(oid).map(|entry| entry.dig)
     }
 
     pub fn put_verified_commit(&mut self, oid: GitOid, deps: Option<&PackDeps>, dig: B3Digest, legacy_gl: usize) {

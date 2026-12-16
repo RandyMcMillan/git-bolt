@@ -101,7 +101,7 @@ fn m3_tampered_carrying_commit_on_local_branch_is_rejected_under_ignore() {
     // to `forged_oid` MUST fail closed, while updating `refs/heads/plain` to plain `head` succeeds!
     let bad_updates = vec![RefUpdate { refname: "refs/heads/tampered".into(), target: RefTarget::Object(forged_oid) }];
     let err = verify_ref_batch(&mut repo, &bad_updates).expect_err("M3: tampered carrying commit on local branch MUST fail under bolt.missing=ignore");
-    assert!(err.contains("bolt-tree mismatch"), "unexpected error: {err}");
+    assert!(err.contains("bolt-links t mismatch"), "unexpected error: {err}");
 
     let plain_updates = vec![RefUpdate { refname: "refs/heads/plain".into(), target: RefTarget::Object(head) }];
     verify_ref_batch(&mut repo, &plain_updates).expect("plain local branch update must stay fast/accepted under bolt.missing=ignore");
@@ -139,7 +139,14 @@ fn m6_mixed_shallow_history_verifies_with_shallow_boundary_and_rejects_no_shallo
     {
         let mut r = GitRepo::open(Some(&mixed)).unwrap();
         let h = r.rev_parse("HEAD").unwrap();
-        let stamped = add_blake3_headers_to_commit(&mut r, &h).unwrap();
+        // Exercise the original v1 graft semantics even after the writer changes.
+        let ctx = ContextKeys::new();
+        let raw = String::from_utf8(r.read_object(&h).unwrap().1).unwrap();
+        let tree = parse_commit(raw.as_bytes().to_vec()).unwrap().tree;
+        let td = git_bolt::chain::compute_commit_tree_digest_oid(&mut r, &ctx, &git_bolt::git::GitOid::Sha1(h)).unwrap();
+        let pd = verify_commit_chain(&mut r, &ctx, &sam2_oid, None, false, true).unwrap().digest.unwrap();
+        let wire = raw.replacen("\n\n", &format!("\nbolt-tree blake3 {} {}\nbolt-parent blake3 {}\n\n", to_hex(&tree), to_hex(&td), to_hex(&pd)), 1);
+        let stamped = r.hash_object_write(ObjKind::Commit, wire.as_bytes()).unwrap();
         run_git(&mixed, &home, &["update-ref", "refs/heads/main", &to_hex(&stamped)]);
     }
 
@@ -265,7 +272,7 @@ fn m9_ancestor_carrying_tree_tamper_and_bare_repo_refs_heads_enforcement() {
     let c2_plain = repo.hash_object_write(ObjKind::Commit, c2_plain_raw.as_bytes()).unwrap();
     // Stamping must refuse to propagate a forged carrying parent's digest.
     let stamp_err = add_blake3_headers_to_commit(&mut repo, &c2_plain).expect_err("stamping over forged carrying parent must fail");
-    assert!(stamp_err.contains("bolt-tree mismatch"), "expected bolt-tree mismatch during stamp, got: {stamp_err}");
+    assert!(stamp_err.contains("bolt-links t mismatch"), "expected tree mismatch during stamp, got: {stamp_err}");
 
     // Also craft carrying `c2` directly (as an external attacker would) whose
     // `bolt-parent` matches `c1_forged`'s claimed digest — verify_commit_chain MUST
@@ -286,7 +293,7 @@ fn m9_ancestor_carrying_tree_tamper_and_bare_repo_refs_heads_enforcement() {
     let c2_carrying = repo.hash_object_write(ObjKind::Commit, c2_carrying_raw.as_bytes()).unwrap();
 
     let err = verify_commit_chain(&mut repo, &ctx, &c2_carrying, None, true, true).expect_err("Fault A: tampered tree on carrying ancestor MUST be caught");
-    assert!(err.message.contains("bolt-tree mismatch"), "expected ancestor bolt-tree mismatch, got: {}", err.message);
+    assert!(err.message.contains("bolt-links t mismatch"), "expected ancestor tree mismatch, got: {}", err.message);
 
     // Fault E: In a bare repository with `bolt.missing = error`, updating `refs/heads/main` to a
     // plain commit MUST be rejected (bare `refs/heads/*` is NOT a local operational ref!).
@@ -335,8 +342,8 @@ fn m9_post_merge_stamps_true_merge_and_leaves_ff_untouched() {
     let after_merge = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
     assert_ne!(before_merge, after_merge, "Fault H: post-merge must stamp a true 2-parent merge commit");
     let raw_merge = String::from_utf8_lossy(&run_git(&repo_dir, &home, &["cat-file", "commit", "HEAD"]).stdout).into_owned();
-    assert!(raw_merge.contains("bolt-tree blake3 "), "merged commit must carry bolt-tree");
-    assert_eq!(raw_merge.matches("bolt-parent blake3 ").count(), 2, "merged commit must carry 2 bolt-parent headers");
+    assert!(raw_merge.contains("bolt-links blake3-v3 sha1 t="), "merged commit must carry a named tree");
+    assert_eq!(raw_merge.matches(" p=").count(), 2, "merged commit must carry two named parents");
 
     // Fast-forward merge onto a branch pointing at an unstamped ancestor: `__hook-post-merge 0` must NOT rewrite HEAD!
     run_git(&repo_dir, &home, &["checkout", "-q", "-b", "ff-src"]);

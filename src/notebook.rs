@@ -7,10 +7,10 @@
 //! appears with a different canonical 256-bit BLAKE3 digest.
 
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
-use crate::chain::{DigestCache, VerifySession};
+use crate::chain::VerifySession;
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind, parse_tag_target_oid};
 use crate::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
-use crate::hooks::{hash_standalone_object, verify_ref_commit_in_session};
+use crate::hooks::verify_ref_commit_in_session;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -640,7 +640,6 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
 
     let ctx = ContextKeys::new();
     let mut session = VerifySession::new(allow_shallow);
-    let mut standalone_cache = DigestCache::memory_only();
     let mut refs_checked = 0usize;
 
     for (refname, oid) in &refs {
@@ -655,8 +654,7 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
                 if pin.is_some() {
                     return Err(format!("ref {safe_ref}: pins a BLAKE3 commit digest but points to a {}", target_kind.as_str()));
                 }
-                hash_standalone_object(repo, &ctx, target_kind, &target_oid, &mut standalone_cache)
-                    .map_err(|e| format!("scan {} ref {safe_ref}: {e}", target_kind.as_str()))?;
+                session.standalone(repo, &ctx, target_kind, &target_oid).map_err(|e| format!("scan {} ref {safe_ref}: {e}", target_kind.as_str()))?;
             }
             ObjKind::Tag => continue,
         }
@@ -664,7 +662,7 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
     }
 
     let mut dedup = Notebook::default();
-    dedup.merge_iter(session.into_cache().iter_computed_digests().chain(standalone_cache.iter_computed_digests()))?;
+    dedup.merge_iter(session.into_cache().iter_computed_digests())?;
     let count_kind = |k| dedup.entries.values().filter(|&&(ek, _)| ek == k).count();
     let report = ScanReport {
         refs_checked,

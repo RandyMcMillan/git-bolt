@@ -26,6 +26,14 @@ pub const CANONICAL_PROFILE_ID: &str = "git-bolt-blake3-v1";
 /// Commit-header algorithm token mapped to [`CANONICAL_PROFILE_ID`].
 pub const HEADER_ALGO_TOKEN: &str = "blake3";
 
+/// `SPEC-v3.md` — explicitly distinct from historical `blake3` pins.
+pub const LINKS_PROFILE_ID: &str = "git-bolt-blake3-v3";
+pub const LINKS_TOKEN: &str = "blake3-v3";
+
+pub(crate) fn is_links_header(line: &[u8]) -> bool {
+    line.strip_prefix(b"bolt-links ").is_some_and(|rest| rest.split(|&c| c == b' ').next() == Some(LINKS_TOKEN.as_bytes()))
+}
+
 pub const HEADER_TREE_PREFIX: &[u8] = b"bolt-tree ";
 pub const HEADER_PARENT_PREFIX: &[u8] = b"bolt-parent ";
 pub const HEADER_GITLINK_PREFIX: &[u8] = b"bolt-gitlink ";
@@ -416,6 +424,15 @@ fn is_stripped_commit_header(line: &[u8]) -> bool {
 /// Build the Git-hash-free, signature-free `CanonicalCommit` bytes (`SPEC.md §2.3`)
 /// from `tree_b3`, ordered `parent_b3s`, and a raw Git commit.
 pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u8]) -> Vec<u8> {
+    canonical_commit(tree_b3, parent_b3s, raw_commit, false)
+}
+
+/// Build H3 bytes after validating the headers and resolving the actual H3 tree and parents.
+pub fn build_canonical_commit_v3(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u8]) -> Vec<u8> {
+    canonical_commit(tree_b3, parent_b3s, raw_commit, true)
+}
+
+fn canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u8], v3: bool) -> Vec<u8> {
     let (header_bytes, body_opt) = split_header_body(raw_commit);
     let mut out = Vec::with_capacity(raw_commit.len() + 64 * (1 + parent_b3s.len()));
     out.extend_from_slice(b"tree ");
@@ -428,7 +445,7 @@ pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_c
     }
     let mut kept_any = false;
     for block in HeaderBlocks::new(header_bytes) {
-        if block.first.is_some_and(is_stripped_commit_header) {
+        if block.first.is_some_and(|line| is_stripped_commit_header(line) || (v3 && is_links_header(line))) {
             continue;
         }
         out.extend_from_slice(block.raw);

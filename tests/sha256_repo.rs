@@ -221,7 +221,7 @@ fn sha256_repo_signed_commit_resigns_gpgsig_sha256() {
 
     let raw = git_ok(&repo, &home, &["cat-file", "-p", "HEAD"]);
     assert!(raw.contains("gpgsig-sha256 "), "signed SHA-256 commit must carry gpgsig-sha256: {raw}");
-    assert!(raw.contains("bolt-tree blake3 "), "signed SHA-256 commit must carry bolt-tree: {raw}");
+    assert!(raw.contains("bolt-links blake3-v3 sha256 t="), "signed SHA-256 commit must carry bolt-links: {raw}");
     git_ok(&repo, &home, &["verify-commit", "HEAD"]);
     bolt_ok(&repo, &home, &["check", "HEAD", "--strict"]);
 
@@ -251,8 +251,8 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     git_ok(&sha1_repo, &home, &["add", "f.txt"]);
     git_ok(&sha1_repo, &home, &["commit", "-m", "commit 2"]);
 
-    let sha1_b3 = bolt_ok(&sha1_repo, &home, &["id", "HEAD"]);
-    assert_eq!(sha1_b3.len(), 64);
+    let sha1_b3 = bolt_ok(&sha1_repo, &home, &["id", "--v3", "HEAD"]);
+    assert_eq!(sha1_b3.strip_prefix("blake3-v3:").unwrap().len(), 64);
 
     // 2. Convert to SHA-256 via `git fast-export --all | git fast-import`.
     git_ok(&sha256_repo, &home, &["init", "--object-format=sha256", "-b", "main"]);
@@ -274,7 +274,7 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     git_ok(&sha256_repo, &home, &["checkout", "-f", "main"]);
 
     // 3. Canonical BLAKE3 commit ID is IDENTICAL across SHA-1 -> SHA-256 conversion!
-    let sha256_b3_before_new_commit = bolt_ok(&sha256_repo, &home, &["id", "HEAD"]);
+    let sha256_b3_before_new_commit = bolt_ok(&sha256_repo, &home, &["id", "--v3", "HEAD"]);
     assert_eq!(sha256_b3_before_new_commit, sha1_b3, "canonical BLAKE3 commit ID must be identical before and after SHA-1 -> SHA-256 conversion");
 
     // 4. Enable git-bolt in the converted SHA-256 repo and make a new commit:
@@ -286,7 +286,7 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
 
     let raw_c3 = git_ok(&sha256_repo, &home, &["cat-file", "-p", "HEAD"]);
     assert!(
-        raw_c3.contains(&format!("bolt-parent blake3 {sha1_b3}")),
+        raw_c3.contains(&format!(" p={}:{}", git_ok(&sha256_repo, &home, &["rev-parse", "HEAD^"]), sha1_b3.strip_prefix("blake3-v3:").unwrap())),
         "new SHA-256 commit must anchor migrated parent by its exact original BLAKE3 ID:\n{raw_c3}"
     );
     bolt_ok(&sha256_repo, &home, &["check", "HEAD", "--strict"]);

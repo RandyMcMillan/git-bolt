@@ -1,8 +1,8 @@
 //! Canonical BLAKE3 blob, tree, submodule gitlink, and commit digest computation.
 
 use super::cache::{DigestCache, PlainTreeMemo};
-use super::parse::{ChainError, ChainErrorKind, CommitClassOid, ParsedCommitOid, parse_commit_oid};
-use super::verify::{SubmoduleCoverage, verify_commit_chain_oid};
+use super::parse::{ChainError, ChainErrorKind, CommitClassOid, ParsedCommitOid, parse_historical};
+use super::verify::{SubmoduleCoverage, verify_commit_v3_with_pin};
 use super::{GitlinkMap, GitlinkOidMap, StagedDigests, gitlinks_to_oid_map, gitlinks_to_sha1_map};
 use crate::cache::{PackDeps, merge_pack_deps};
 use crate::canonical::{
@@ -217,7 +217,7 @@ pub(super) fn walk_checked_out_gitlinks(
 /// headers are never copied into `bolt-gitlink`.
 pub fn resolve_local_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<GitlinkOidMap, ChainError> {
     let mut empty = DigestCache::memory_only();
-    resolve_local_gitlinks_cached(repo, ctx, root_tree, &mut empty)
+    resolve_local_gitlinks_cached(repo, ctx, root_tree, &mut empty, &EMPTY_GITLINKS)
 }
 
 /// Resolve locally checked-out SHA-1 submodule gitlinks (1.x compatibility API).
@@ -231,19 +231,19 @@ pub(super) fn resolve_local_gitlinks_cached(
     ctx: &ContextKeys,
     root_tree: &GitOid,
     cache: &mut DigestCache,
+    legacy: &GitlinkOidMap,
 ) -> Result<GitlinkOidMap, ChainError> {
     let mut out = BTreeMap::new();
     walk_checked_out_gitlinks(repo, root_tree, cache, |gitlink_oid, _child_path, open_sub| {
-        if !out.contains_key(&gitlink_oid)
-            && let Ok(Some(mut sub_repo)) = open_sub()
+        if let Some(mut sub_repo) = open_sub().map_err(ChainError::store_failure)?
             && sub_repo.object_format == gitlink_oid.format()
         {
-            match verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, None, true, true) {
-                Ok(rep) => {
-                    if !rep.shallow_boundary_hit
-                        && let Some(sub_b3) = rep.digest
+            match verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy.get(&gitlink_oid)) {
+                Ok(digest) => {
+                    if let Some(prior) = out.insert(gitlink_oid, digest)
+                        && prior != digest
                     {
-                        out.insert(gitlink_oid, sub_b3);
+                        return Err(ChainError::mismatch("different submodule measurements for the same gitlink ID"));
                     }
                 }
                 Err(e) if matches!(e.kind, ChainErrorKind::Incomplete | ChainErrorKind::ShallowBoundary) => {}
@@ -252,6 +252,9 @@ pub(super) fn resolve_local_gitlinks_cached(
         }
         Ok(())
     })?;
+    if legacy.keys().any(|id| !out.contains_key(id)) {
+        return Err(ChainError::incomplete("cannot reverify legacy submodule assertion"));
+    }
     Ok(out)
 }
 
@@ -275,7 +278,7 @@ pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, com
     if kind != ObjKind::Commit {
         return Err(ChainError::not_a_commit(format!("object {} is {}, not commit", commit_oid.to_hex(), kind.as_str())));
     }
-    let parsed = parse_commit_oid(raw, repo.object_format)?;
+    let parsed = parse_historical(raw, repo.object_format)?;
     let gl = match &parsed.class {
         CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
         _ => &EMPTY_GITLINKS,
@@ -571,7 +574,7 @@ pub(super) fn compute_commit_digest_with_deps(
                 if kind != ObjKind::Commit {
                     return Err(ChainError::mismatch(format!("expected commit for {}, got {}", oid.to_hex(), kind.as_str())));
                 }
-                let p = parse_commit_oid(raw, repo.object_format)?;
+                let p = parse_historical(raw, repo.object_format)?;
                 if let CommitClassOid::Carrying { ref expected_tree, ref expected_parents, .. } = p.class {
                     active.remove(&oid);
                     let canon = build_canonical_commit(expected_tree, expected_parents, &p.raw);

@@ -9,7 +9,7 @@ Neither lives inside a commit. Commit IDs stay untouched, commit signatures stay
 
 ## One digest covers an entire history
 
-`git-bolt` computes canonical digests from the bottom up ([SPEC.md §1–§2](SPEC.md)):
+Anchors, workflow pins and Notebook rows always use the historical `blake3` profile, including on mixed histories. In that profile, `bolt-links` is a retained custom header. `git-bolt` computes canonical digests from the bottom up ([SPEC.md §1–§2](SPEC.md)):
 
 1. **Blob (`b3_blob`):** the domain-separated BLAKE3 digest of the file's raw bytes.
 2. **Tree (`b3_tree`):** the digest of the directory's sorted entries—each entry's normalized mode, name, and its own `b3_blob` or `b3_tree`. Git's object IDs do not enter into it.
@@ -88,6 +88,6 @@ The last row is a real boundary. [SECURITY.md](SECURITY.md#what-git-bolt-does-no
 
 ## Per-commit headers
 
-`git bolt enable --stamp-commits` writes `bolt-tree` and `bolt-parent` headers into each new local commit, as 1.x did, using the same `git-bolt-blake3-v1` digests. It is off by default because it changes commit IDs and requires Git 2.54+. See [ADVANCED.md](ADVANCED.md).
+V3 reads the original `bolt-tree`, `bolt-parent` and `bolt-gitlink` entries. With `git bolt enable --stamp-commits` it writes only [named `bolt-links` records](SPEC-v3.md). These use `blake3-v3`, not the label used in an anchor or Notebook row. The `g=` entries are submodule assertions in this separate profile. Opt-in stamping changes Git IDs and requires Git 2.54+. See [ADVANCED.md](ADVANCED.md).
 
 [DESIGN.md](DESIGN.md) explains why 2.0 moved the digests out of commits. Found an edge case? [Open an issue](https://github.com/servil-software-factory/git-bolt/issues).

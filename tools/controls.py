@@ -12,13 +12,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONTROLS = [
     (
         "skip_bolt_tree_compare",
-        "src/chain/verify.rs",
+        "src/chain/verify/walk.rs",
         "if actual_tree != expected_tree {",
         "if false && actual_tree != expected_tree {",
     ),
     (
         "skip_bolt_parent_compare",
-        "src/chain/verify.rs",
+        "src/chain/verify/walk.rs",
         "if actual_p != *exp_p {",
         "if false && actual_p != *exp_p {",
     ),
@@ -36,7 +36,7 @@ CONTROLS = [
     ),
     (
         "disable_no_shallow_enforcement",
-        "src/chain/verify.rs",
+        "src/chain/verify/walk.rs",
         "let is_graft = allow_shallow && repo.is_shallow_graft(&oid);",
         "let is_graft = repo.is_shallow_graft(&oid);",
     ),
@@ -130,6 +130,20 @@ CONTROLS = [
         "if !task.signed_layers.is_empty() {",
         "if false && !task.signed_layers.is_empty() {",
     ),
+    ("v3_comparison", "src/chain/links.rs", "if measured != self.digest {", "if false && measured != self.digest {"),
+    ("v3_conflict", "src/chain/links.rs", "if prior.digest != claim.digest {", "if false && prior.digest != claim.digest {"),
+    ("v3_lost_claims", "src/chain/links.rs", "pending.commits.insert(id, claim);", "let _ = claim;"),
+    ("v3_kind", "src/chain/links.rs", "if cache.saw_tree(&id) || cache.saw_blob(&id) {", "if false {"),
+    ("v3_parent_order", "src/chain/links.rs", "self.parents.iter().map(|p| p.0).eq(parsed.parents.iter().copied())", "self.parents.len() == parsed.parents.len()"),
+    ("v3_duplicate_records", "src/chain/links.rs", "matches!(records, [r] if r.matches(parsed))", "records.iter().any(|r| r.matches(parsed))"),
+    ("v3_sorted_gitlinks", "src/chain/links.rs", "prev >= sub", "prev > sub"),
+    ("v3_continuations", "src/chain/links.rs", "if continued {", "if false && continued {"),
+    ("v3_context", "src/chain/links.rs", "maps.all(|map| map == first).then_some(first)", "Some(first)"),
+    ("v3_tree_scope", "src/chain/links.rs", "records.iter().filter(|r| r.tree.0 == tree)", "records.iter()"),
+    ("v3_type_labels", "src/canonical.rs", "(v3 && is_links_header(line))", "is_links_header(line)"),
+    ("v3_expected_digest", "src/hooks.rs", "if &actual != expected {", "if false && &actual != expected {"),
+    ("v3_legacy_downgrade", "src/chain/hash.rs", "if legacy.keys().any(|id| !out.contains_key(id)) {", "if false {"),
+    ("v3_partial_parent", "src/chain/verify/walk.rs", "if info.links.parents[idx] == ParentCoverage::Unchecked {", "if true {"),
 ]
 
 
@@ -141,6 +155,8 @@ def main():
         target_dir = os.path.join(tmp, "target")
         env = os.environ.copy()
         env["CARGO_TARGET_DIR"] = target_dir
+        # These are runtime controls, not a repeat of the optimized landing suite.
+        env["CARGO_PROFILE_TEST_OPT_LEVEL"] = "0"
 
         base = subprocess.run(["cargo", "nextest", "run", "--locked", "--no-fail-fast"], cwd=work, env=env, capture_output=True, text=True)
         if base.returncode != 0:
@@ -158,7 +174,8 @@ def main():
                 return 1
             open(full, "w").write(orig.replace(old, new, 1))
             try:
-                res = subprocess.run(["cargo", "nextest", "run", "--locked"], cwd=work, env=env, capture_output=True, text=True)
+                target = ["--test", "links"] if name.startswith("v3_") else []
+                res = subprocess.run(["cargo", "nextest", "run", "--locked", *target], cwd=work, env=env, capture_output=True, text=True)
             finally:
                 open(full, "w").write(orig)
 

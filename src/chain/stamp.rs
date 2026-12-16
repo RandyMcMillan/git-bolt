@@ -1,82 +1,102 @@
-//! Stamping `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers onto commits.
+//! The only stamp writer. Historical overlays are read and checked, never emitted.
 
 use super::cache::DigestCache;
 use super::hash::{compute_tree_digest_oid, resolve_local_gitlinks_cached};
-use super::parse::{BoltHeaderAlgo, ChainError, CommitClassOid, ParsedCommitOid, parse_commit_oid, split_bolt_header};
+use super::parse::{BoltHeaderAlgo, ChainError, CommitClassOid, parse_commit_detailed, split_bolt_header};
 use super::verify::verify_tip;
 use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map};
-use crate::canonical::{
-    B3Digest, ContextKeys, HEADER_ALGO_TOKEN, HeaderBlocks, build_canonical_commit, has_gpgsig_header, join_header_body, split_header_body,
-};
-use crate::git::{GitOid, GitRepo, ObjKind, Oid};
+use crate::canonical::{B3Digest, ContextKeys, HeaderBlocks, LINKS_TOKEN, has_gpgsig_header, is_links_header, join_header_body, split_header_body};
+use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, parse_commit_tree_and_parents_oid};
 use crate::hex::to_hex;
+use std::fmt::Write;
 
-fn is_blake3_bolt_header(line: &[u8]) -> bool {
-    matches!(split_bolt_header(line), Some((_, BoltHeaderAlgo::Blake3(_))))
+fn owned_header(line: &[u8]) -> bool {
+    is_links_header(line) || matches!(split_bolt_header(line), Some((_, BoltHeaderAlgo::Blake3(_))))
 }
 
-/// Insert `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers immediately after the
-/// `committer` header block (including any space-prefixed continuation lines), preserving
-/// any unrelated headers and non-`blake3` companion `bolt-*` headers intact (`Sha1` or `Sha256`).
-pub fn insert_bolt_headers_oid(raw_commit: &[u8], tree_oid: &GitOid, tree_dig: &B3Digest, parent_digs: &[B3Digest], gitlinks: &GitlinkOidMap) -> Vec<u8> {
-    let (header_bytes, body_opt) = split_header_body(raw_commit);
-    let mut new_chunks: Vec<Vec<u8>> = Vec::with_capacity(8 + parent_digs.len() + gitlinks.len());
-    let mut insert_at: Option<usize> = None;
-
-    for block in HeaderBlocks::new(header_bytes) {
-        if block.first.is_some_and(is_blake3_bolt_header) {
+/// Encode precomputed H3 link measurements. This low-level formatter cannot
+/// verify measurements; use [`add_blake3_headers_to_commit_oid_typed`] to stamp.
+pub fn try_insert_bolt_headers_oid(
+    raw: &[u8],
+    tree: &GitOid,
+    tree_digest: &B3Digest,
+    parent_digests: &[B3Digest],
+    gitlinks: &GitlinkOidMap,
+) -> Result<Vec<u8>, ChainError> {
+    let fmt = tree.format();
+    let (actual, parents) = parse_commit_tree_and_parents_oid(raw, fmt).map_err(ChainError::malformed)?;
+    if &actual != tree || parents.len() != parent_digests.len() || gitlinks.keys().any(|id| id.format() != fmt) {
+        return Err(ChainError::malformed("measurements do not describe this commit's native links"));
+    }
+    if has_gpgsig_header(raw) {
+        return Err(ChainError::malformed("cannot change an existing signature's payload"));
+    }
+    let (headers, body) = split_header_body(raw);
+    let mut chunks = Vec::new();
+    let mut insert_at = None;
+    for block in HeaderBlocks::new(headers) {
+        if block.first.is_some_and(owned_header) {
             continue;
         }
-        new_chunks.push(block.raw.to_vec());
-        if insert_at.is_none() && block.first.is_some_and(|l| l.starts_with(b"committer ")) {
-            insert_at = Some(new_chunks.len());
+        chunks.push(block.raw);
+        if block.first.is_some_and(|l| l.starts_with(b"committer ")) {
+            insert_at.get_or_insert(chunks.len());
         }
     }
-    // When a body-less header block ends with a single trailing LF (and lacks `committer`),
-    // `HeaderBlocks` yields a trailing empty element; insert headers BEFORE it so we do not
-    // emit `\n\n` and push the `bolt-*` lines into the commit body.
-    let at = insert_at.unwrap_or_else(|| {
-        let trailing_empty = body_opt.is_none() && new_chunks.last().is_some_and(|l| l.is_empty());
-        new_chunks.len() - usize::from(trailing_empty)
-    });
-    let mut bolt_lines = Vec::with_capacity(1 + parent_digs.len() + gitlinks.len());
-    bolt_lines.push(format!("bolt-tree {HEADER_ALGO_TOKEN} {} {}", tree_oid.to_hex(), to_hex(tree_dig)).into_bytes());
-    for pd in parent_digs {
-        bolt_lines.push(format!("bolt-parent {HEADER_ALGO_TOKEN} {}", to_hex(pd)).into_bytes());
+    // Keep a single trailing LF on a body-less input out of the header payload.
+    let at = insert_at.unwrap_or_else(|| chunks.len() - usize::from(body.is_none() && chunks.last().is_some_and(|l| l.is_empty())));
+    let mut line = format!("bolt-links {LINKS_TOKEN} {} t={}:{}", fmt.as_str(), tree.to_hex(), to_hex(tree_digest));
+    let pairs = parents.len().saturating_add(gitlinks.len());
+    let line_bytes = line.len().saturating_add(pairs.saturating_mul(fmt.hex_len() + 68));
+    let existing = chunks.iter().map(|l| l.len() + 1).sum::<usize>() + body.map_or(0, |b| b.len() + 2);
+    if existing.saturating_add(line_bytes) > MAX_METADATA_OBJECT_BYTES {
+        return Err(ChainError::malformed("stamped commit exceeds metadata limit"));
     }
-    for (sub_oid, sub_b3) in gitlinks {
-        bolt_lines.push(format!("bolt-gitlink {HEADER_ALGO_TOKEN} {} {}", sub_oid.to_hex(), to_hex(sub_b3)).into_bytes());
+    for (id, d) in parents.iter().zip(parent_digests) {
+        write!(line, " p={}:{}", id.to_hex(), to_hex(d)).unwrap();
     }
-    new_chunks.splice(at..at, bolt_lines);
-
-    join_header_body(&new_chunks, body_opt)
+    for (id, d) in gitlinks {
+        write!(line, " g={}:{}", id.to_hex(), to_hex(d)).unwrap();
+    }
+    chunks.insert(at, line.as_bytes());
+    let out = join_header_body(&chunks, body);
+    let mut records = Vec::new();
+    let parsed = parse_commit_detailed(out, fmt, Some(&mut records)).map_err(|(e, _)| e)?;
+    if !matches!(records.as_slice(), [one] if one.matches(&parsed)) {
+        return Err(ChainError::malformed("invalid bolt-links output"));
+    }
+    Ok(parsed.raw)
 }
 
-/// Insert `bolt-*` headers for a SHA-1 commit (1.x compatibility API).
-pub fn insert_bolt_headers(raw_commit: &[u8], tree_oid: &Oid, tree_dig: &B3Digest, parent_digs: &[B3Digest], gitlinks: &GitlinkMap) -> Vec<u8> {
-    let gl = gitlinks_to_oid_map(gitlinks);
-    insert_bolt_headers_oid(raw_commit, &GitOid::Sha1(*tree_oid), tree_dig, parent_digs, &gl)
+/// Source-compatible byte formatter; emits v3 only. Invalid or signed inputs
+/// are unchanged. Use [`try_insert_bolt_headers_oid`] for explicit diagnostics.
+pub fn insert_bolt_headers_oid(raw: &[u8], tree: &GitOid, td: &B3Digest, parents: &[B3Digest], gitlinks: &GitlinkOidMap) -> Vec<u8> {
+    try_insert_bolt_headers_oid(raw, tree, td, parents, gitlinks).unwrap_or_else(|_| raw.to_vec())
 }
 
-/// Outcome of stamping a commit during hook execution.
+/// SHA-1 compatibility entry point, with the same v3-only output.
+pub fn insert_bolt_headers(raw: &[u8], tree: &Oid, td: &B3Digest, parents: &[B3Digest], gitlinks: &GitlinkMap) -> Vec<u8> {
+    insert_bolt_headers_oid(raw, &GitOid::Sha1(*tree), td, parents, &gitlinks_to_oid_map(gitlinks))
+}
+
 pub(crate) enum StampOutcome {
-    /// Already carrying or non-commit object; left untouched silently.
     Unchanged,
-    /// Signed commit skipped because `bolt.resign = false`.
     SkippedSigned,
-    /// Signed commit left untouched because re-signing failed (caller warns on stderr).
     ResignFailed(String),
-    /// Rewritten carrying commit written to the object store (caller runs `update-ref`).
-    Stamped { new_oid: GitOid, b3_commit: B3Digest, resigned: bool },
+    /// H1 is used for existing refname pins. H3 is reported with its own label.
+    Stamped {
+        new_oid: GitOid,
+        b3_commit: B3Digest,
+        h3: B3Digest,
+        resigned: bool,
+    },
 }
 
-/// Add `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers to commit `oid` if missing or stale
-/// (`Sha1` or `Sha256`), preserving structured [`ChainError`] diagnostics (such as
-/// [`super::ChainErrorKind::ShallowBoundary`]).
+/// Build an authorized new v3 candidate without moving a ref. Returns the input
+/// ID for an already current v3 commit, a non-commit or a signed object.
 pub fn add_blake3_headers_to_commit_oid_typed(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, ChainError> {
     let mut cache = DigestCache::open_disk(&repo.common_dir, repo.object_format);
-    let outcome = stamp_commit_in_cache(repo, oid, &mut cache, false)?;
-    match outcome {
+    match stamp_commit_in_cache(repo, oid, &mut cache, false)? {
         StampOutcome::Stamped { new_oid, .. } => {
             cache.persist();
             Ok(new_oid)
@@ -85,97 +105,92 @@ pub fn add_blake3_headers_to_commit_oid_typed(repo: &mut GitRepo, oid: &GitOid) 
     }
 }
 
-/// Add `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers to commit `oid` if missing or stale (`Sha1` or `Sha256`).
 pub fn add_blake3_headers_to_commit_oid(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, String> {
     add_blake3_headers_to_commit_oid_typed(repo, oid).map_err(|e| e.message)
 }
 
-/// Add `bolt-*` headers to a SHA-1 commit (1.x compatibility API).
 pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &Oid) -> Result<Oid, String> {
     repo.require_sha1("add_blake3_headers_to_commit")?;
     add_blake3_headers_to_commit_oid(repo, &GitOid::Sha1(*oid))?.as_sha1()
 }
 
-/// Stamp commit `oid` with `bolt-*` headers using `cache` (without persisting it yet so hook
-/// callers can commit the cache to disk strictly after `git update-ref` succeeds).
 pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mut DigestCache, resign_signed: bool) -> Result<StampOutcome, ChainError> {
     let (kind, raw) = repo.read_object_oid(oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit {
         return Ok(StampOutcome::Unchanged);
     }
-    let parsed = parse_commit_oid(raw, repo.object_format)?;
-    stamp_parsed_commit_in_cache(repo, &parsed, cache, resign_signed)
-}
-
-/// Stamp an already-parsed commit with `bolt-*` headers using `cache`.
-/// When `resign_signed` is `true` and the commit carries a signature (`gpgsig` for SHA-1,
-/// `gpgsig-sha256` for SHA-256), strips it, inserts `bolt-*` headers, and re-signs using Git's
-/// configured signing backend so the signature covers the BLAKE3 headers too; on any re-signing
-/// error, returns `ResignFailed` without touching the original commit.
-pub(crate) fn stamp_parsed_commit_in_cache(
-    repo: &mut GitRepo,
-    parsed: &ParsedCommitOid,
-    cache: &mut DigestCache,
-    resign_signed: bool,
-) -> Result<StampOutcome, ChainError> {
     let fmt = repo.object_format;
-    if matches!(parsed.class, CommitClassOid::Carrying { .. }) {
+    let mut records = Vec::new();
+    let parsed = parse_commit_detailed(raw, fmt, Some(&mut records)).map_err(|(err, _)| err)?;
+    let ctx = ContextKeys::new();
+    // A syntactically current record is not a verified record. Check even
+    // apparently stale candidates before replacing any existing evidence.
+    verify_tip(repo, &ctx, oid, None, true, cache, true)?;
+    let prior = &cache.get_verified(oid).expect("verified input").links;
+    if prior.verified() {
         return Ok(StampOutcome::Unchanged);
     }
-
-    let stripped_sig = if has_gpgsig_header(&parsed.raw) {
+    if prior.ambiguous {
+        return Err(ChainError::malformed("ambiguous gitlink context"));
+    }
+    let stripped = if has_gpgsig_header(&parsed.raw) {
         if !resign_signed {
             return Ok(StampOutcome::SkippedSigned);
         }
-        match crate::sign::extract_and_strip_gpgsig(&parsed.raw, fmt)
-            .and_then(|s| s.ok_or_else(|| "commit carries a signature header that could not be extracted for this object format".to_owned()))
-        {
-            Ok(s) => Some(s),
+        match crate::sign::extract_and_strip_gpgsig(&parsed.raw, fmt) {
+            Ok(Some(s)) => Some(s),
+            Ok(None) => return Ok(StampOutcome::ResignFailed("unrecognized signature header".into())),
             Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
         }
     } else {
         None
     };
-
-    let ctx = ContextKeys::new();
-    let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, cache)?;
-    let tree_dig = compute_tree_digest_oid(repo, &ctx, &parsed.tree, &gitlinks, cache)?;
-    let mut parent_digs = Vec::with_capacity(parsed.parents.len());
-    if !parsed.parents.is_empty() {
-        // Verify every parent commit chain before deriving `bolt-parent` digests so
-        // a forged syntactically-`Carrying` parent can never propagate bogus digests
-        // into new child commits. Reuse eligible packed carrying ancestors across runs.
-        cache.seed_verified_from_disk(repo);
-        for p in &parsed.parents {
-            let rep = verify_tip(repo, &ctx, p, None, true, cache, true)?;
-            let dig = rep.digest.ok_or_else(|| ChainError::shallow_boundary(format!("cannot compute BLAKE3 digest for parent {}", p.to_hex())))?;
-            parent_digs.push(dig);
+    let mut parents = Vec::with_capacity(parsed.parents.len());
+    for id in &parsed.parents {
+        let d = cache
+            .get_verified(id)
+            .and_then(|p| p.links.digest)
+            .ok_or_else(|| ChainError::shallow_boundary(format!("cannot fully measure parent {}", id.to_hex())))?;
+        parents.push(d);
+    }
+    let empty = GitlinkOidMap::new();
+    let legacy = match &parsed.class {
+        CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
+        _ => &empty,
+    };
+    let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, cache, legacy)?;
+    for r in records.iter().filter(|r| r.tree.0 == parsed.tree) {
+        if r.gitlinks.iter().any(|(id, d)| gitlinks.get(id) != Some(d)) {
+            return Err(ChainError::mismatch("cannot reverify bolt-links submodule assertion"));
         }
     }
-
-    let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
-    let b3_commit = ctx.hash_commit(&canon);
-
-    let unsigned_base = stripped_sig.as_ref().map_or(parsed.raw.as_slice(), |s| s.unsigned_raw.as_slice());
-    let carrying_unsigned = insert_bolt_headers_oid(unsigned_base, &parsed.tree, &tree_dig, &parent_digs, &gitlinks);
-    let (final_bytes, resigned) = match stripped_sig {
-        Some(stripped) => {
-            let signed_carrying = match crate::sign::resign_payload(repo, &stripped, &carrying_unsigned)
-                .and_then(|armor| crate::sign::attach_gpgsig_header(&carrying_unsigned, &armor, fmt))
-            {
-                Ok(b) => b,
-                Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
-            };
-            // Self-check before writing to object store: must parse as Carrying + signed!
-            let check = parse_commit_oid(signed_carrying, fmt)?;
-            if !matches!(check.class, CommitClassOid::Carrying { .. }) || !has_gpgsig_header(&check.raw) {
-                return Ok(StampOutcome::ResignFailed("re-signed commit failed self-check".into()));
-            }
-            (check.raw, true)
+    let tree = compute_tree_digest_oid(repo, &ctx, &parsed.tree, &gitlinks, cache)?;
+    let base = stripped.as_ref().map_or(parsed.raw.as_slice(), |s| &s.unsigned_raw);
+    let unsigned = try_insert_bolt_headers_oid(base, &parsed.tree, &tree, &parents, &gitlinks)?;
+    let resigned = stripped.is_some();
+    let final_bytes = if let Some(original) = stripped {
+        match crate::sign::resign_payload(repo, &original, &unsigned).and_then(|armor| crate::sign::attach_gpgsig_header(&unsigned, &armor, fmt)) {
+            Ok(raw) if has_gpgsig_header(&raw) => raw,
+            Ok(_) => return Ok(StampOutcome::ResignFailed("signature missing from final commit".into())),
+            Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
         }
-        None => (carrying_unsigned, false),
+    } else {
+        unsigned
     };
-
+    if final_bytes.len() > MAX_METADATA_OBJECT_BYTES {
+        return Err(ChainError::malformed("signed commit exceeds metadata limit"));
+    }
     let new_oid = repo.hash_object_write_oid(ObjKind::Commit, &final_bytes).map_err(ChainError::store_failure)?;
-    Ok(StampOutcome::Stamped { new_oid, b3_commit, resigned })
+    let (kind, readback) = repo.read_object_oid(&new_oid).map_err(ChainError::store)?;
+    if kind != ObjKind::Commit || readback != final_bytes {
+        return Err(ChainError::mismatch("stamped object readback mismatch"));
+    }
+    let report = verify_tip(repo, &ctx, &new_oid, None, true, cache, true)?;
+    let h3 = cache
+        .get_verified(&new_oid)
+        .filter(|v| v.links.verified())
+        .and_then(|v| v.links.digest)
+        .ok_or_else(|| ChainError::malformed("new commit did not pass v3 verification"))?;
+    let b3_commit = report.require_verified().map_err(ChainError::malformed)?;
+    Ok(StampOutcome::Stamped { new_oid, b3_commit, h3, resigned })
 }

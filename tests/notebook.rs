@@ -64,7 +64,7 @@ fn scan_records_plain_repo_without_mutating_git_and_catches_simulated_collision(
     git_ok(&repo, &home, &["commit", "-m", "initial"]);
     let head_before = git_ok(&repo, &home, &["rev-parse", "HEAD"]);
     let raw_before = git_ok(&repo, &home, &["cat-file", "commit", "HEAD"]);
-    assert!(!raw_before.contains("bolt-tree"), "repo must stay plain");
+    assert!(!raw_before.contains("bolt-tree") && !raw_before.contains("bolt-links"), "repo must stay plain");
 
     // 1. `--help` works on scan.
     let help = bolt(&repo, &home, &["scan", "--help"]);

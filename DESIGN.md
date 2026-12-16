@@ -31,9 +31,13 @@ The digest never required headers inside commits. `b3_commit` is a pure function
 
 There is no `git-bolt` server. A central service would introduce another party to authenticate, and none of the checks above needs one.
 
-Per-commit headers remain available via `git bolt enable --stamp-commits` ([ADVANCED.md](ADVANCED.md)). The `git-bolt-blake3-v1` wire format did not change.
+## Why v3 names the parents
 
-## One canonical BLAKE3 identity
+A legacy `bolt-parent` assigns a measurement by position. Replaying a patch can put another commit in that position. A v3 [`bolt-links` record](SPEC-v3.md) keeps the original names, ordered parent vector, tree context and measurements together. It is the only stamp emitted by `git bolt enable --stamp-commits` ([ADVANCED.md](ADVANCED.md)).
+
+The verifier computes both profiles in one postorder walk. Every node supplies its actual tree and ordered parents. Measurements are joined by name across the requested graph, not substituted as proof. An inapplicable record can still describe a subject on another branch. Unresolved observations stay in the session, not the Notebook. A bare tree and the same tree with a nonempty submodule assertion map have different keys. Parent and submodule observations of the same commit share a key.
+
+## Canonical BLAKE3 identities
 
 Every commit's BLAKE3 ID is computed over a canonical, signature-free byte representation (`src/canonical.rs`, specified in [SPEC.md](SPEC.md)):
 
@@ -45,7 +49,7 @@ That gives three useful properties:
 
 - Adding or removing `bolt-tree`, `bolt-parent`, `signet-tree`, or `signet-parent` headers never changes a commit's BLAKE3 ID. (Adding or removing a `bolt-gitlink` header switches a submodule entry between legacy `0x01`/`0x03` and `0x02 || b3_commit`, which does change `b3_tree` and `b3_commit`; see [SPEC.md §5.1](SPEC.md#51-commit-scope-replacement-stripped-headers-and-tag-peeling).)
 - Two commits differing only in their `gpgsig` / `gpgsig-sha256` signature share one BLAKE3 ID (`b3_commit` binds content, not signer identity; see [SPEC.md §5.2](SPEC.md#52-binding-independent-signature-and-approval-evidence-to-the-same-raw-commit)).
-- Because the canonical object model omits SHA-1 IDs (except for unasserted submodules and any raw `mergetag` header), commits already carry a stable BLAKE3 identity across a SHA-1 → SHA-256 repository conversion.
+- The historical profile H1 retains the new `bolt-links` header as ordinary bytes. H3 omits recognized v3 records and uses H3 parents recursively. Old labels including tag names and Notebook rows never switch to H3. A copied measurement is not independent evidence of authorship.
 
 The experimental pure-BLAKE3 storage engine lives in a separate repository ([git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3)) so `git-bolt` stays focused. [QUALITY.md](QUALITY.md) lists the modules and the single runtime dependency.
 
@@ -53,7 +57,7 @@ The experimental pure-BLAKE3 storage engine lives in a separate repository ([git
 
 Git also offers a native `objectFormat = sha256` repository format. `git-bolt` complements it in two ways:
 
-1. **Adopt today, convert when you can.** `git-bolt` works identically before, during, and after a SHA-1 → SHA-256 conversion, preserving the exact same 64-hex `b3_commit` ID across the conversion (for trees without unasserted submodules).
+1. **Adopt today, convert when you can.** A SHA-1 → SHA-256 conversion preserves H3 when the canonical inputs agree. Native-only submodules, retained native IDs in `mergetag`, lost submodule assertions and other changed retained bytes can break equality. A copied SHA-1 observation remains about a SHA-1 object.
 2. **Cryptographic diversity and clean domain separation.** Even on a native SHA-256 repository, `git-bolt` adds an independent 256-bit BLAKE3 commitment using native `derive_key` context separation for blobs, trees, and commits.
 
 The trade-off is explicit: `git-bolt` is an additive overlay alongside Git's object store. Stock Git continues hashing objects with SHA1DC (or SHA-256) underneath, verification runs on machines where `git-bolt` is installed, and under optional `--stamp-commits`, locally signed commits require re-signing in `post-commit` (`bolt.resign = true` by default).
@@ -63,8 +67,8 @@ The trade-off is explicit: `git-bolt` is an additive overlay alongside Git's obj
 - **Native `[hook]` entries:** `git bolt enable` configures `hook.bolt-*` instead of `core.hooksPath`, leaving existing repository hooks, Husky, and `pre-commit` intact.
 - **Untouched tag objects (under `--stamp-commits`):** Annotated tag objects are never rewritten with extra headers because `git -c fsck.extraHeaderEntry=error fsck` rejects custom tag headers. Instead, chain verification peels annotated tags (up to depth 64, verifying each declared target kind and rejecting cycles), while v2 anchor tags put `Bolt-Tree:` and `Bolt-Commit:` trailers inside the ordinary signed tag message body.
 - **Signature preservation (under `--stamp-commits`):** Locally created signed commits (`gpgsig` in SHA-1 repos; `gpgsig-sha256` in SHA-256 repos) are re-signed with Git's configured backend when `bolt.resign = true`, verifying signer key/certificate equality across SSH, OpenPGP, and X.509; foreign signature headers, `bolt.resign = false`, failed re-signs, and the non-resigning library helper leave existing signatures untouched.
-- **Stale vs. tampered detection (under `--stamp-commits`):** Repeating `<tree_oid>` inside `bolt-tree blake3 <tree_oid> <b3_tree>` distinguishes an un-hooked `git commit --amend` (`stale`) from a corrupted tree (`digest_mismatch`).
+- **Coverage vs. contradiction:** A change of tree, parent count or order can lose current coverage. A different measurement of the same full subject is a contradiction. Neither tells us who made the change or why. Historical positional claims keep their original rules.
 
 ## Frozen format (`git-bolt-blake3-v1`)
 
-The `git-bolt-blake3-v1` profile (header token `blake3`) is permanent: any future incompatible change to canonical encodings, context strings, or overlay semantics must allocate a new profile identifier and header token. [SPEC.md](SPEC.md) is the single normative definition for the canonical encodings, header grammar, shallow semantics, SHA-256 gitlinks (`0x03`), and v2 anchor/Notebook/pin formats.
+The `git-bolt-blake3-v1` profile (header token `blake3`) is permanent: any future incompatible change to canonical encodings, context strings, or overlay semantics must allocate a new profile identifier and header token. [SPEC.md](SPEC.md) defines the historical profile and v2 anchor/Notebook/pin formats. [SPEC-v3.md](SPEC-v3.md) defines the distinct `git-bolt-blake3-v3` profile (token `blake3-v3`).

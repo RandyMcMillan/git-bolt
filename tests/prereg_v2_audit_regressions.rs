@@ -478,7 +478,8 @@ fn p3_p4_continuation_headers_companion_preservation_uppercase_loose_and_tty_san
     let stamped = insert_bolt_headers_oid(with_companion.as_bytes(), &parsed.tree, &[0x11; 32], &[], &BTreeMap::new());
     let stamped_s = String::from_utf8(stamped).unwrap();
     assert!(stamped_s.contains("bolt-tree sha3-512 "));
-    assert!(stamped_s.contains("bolt-tree blake3 "));
+    assert!(stamped_s.contains("bolt-links blake3-v3 sha1 t="));
+    assert!(!stamped_s.contains("bolt-tree blake3 "));
 
     let blob_oid = repo.hash_object_write_oid(ObjKind::Blob, b"just a blob").unwrap();
     let ctx = ContextKeys::new();

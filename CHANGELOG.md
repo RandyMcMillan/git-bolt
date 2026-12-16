@@ -2,6 +2,12 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## Unreleased — v3
+
+- Opt-in stamping writes only [named `bolt-links` observations](SPEC-v3.md), on both SHA1DC and SHA-256 Git. A header copied by a rebase still describes its original objects. Parent count and order are checked separately from agreement with those named subjects.
+- V3 reads v1/v2 artifacts without relabeling them. Old readers are not supported on new stamps: upgrade required verifiers before enabling the new writer. The read-only default is unchanged.
+- `git bolt id --v3` prints a labeled H3 commit digest; `check --expect` accepts it alongside historical pins. `check --strict-v3` requires a current v3 stamp. `check --json` reports v3 measurements and partial coverage separately from historical H1 values. Earlier profiles, tags, locks and Notebook rows retain H1.
+
 ## 2.0.0 — 2026-12-15
 
 Major zero-mutation release: `git-bolt` no longer edits commits by default. Protection now

@@ -133,11 +133,12 @@ fn rejected_fetch_never_persists_disk_cache() {
     let head = repo.rev_parse("HEAD").unwrap();
     let (_, raw_head) = repo.read_object(&head).unwrap();
     let parsed = parse_commit(raw_head.clone()).unwrap();
-    let forged_bytes = insert_bolt_headers(&raw_head, &parsed.tree, &[0xaa; 32], &[[0xbb; 32]], &GitlinkMap::new());
+    let git_bolt::chain::CommitClass::Carrying { expected_parents, .. } = parsed.class else { panic!("missing original stamp") };
+    let forged_bytes = insert_bolt_headers(&raw_head, &parsed.tree, &[0xaa; 32], &expected_parents, &GitlinkMap::new());
     let forged_oid = repo.hash_object_write(ObjKind::Commit, &forged_bytes).unwrap();
 
     let err = verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/forged".into(), target: RefTarget::Object(forged_oid) }]).unwrap_err();
-    assert!(err.contains("bolt-tree mismatch"), "expected mismatch, got: {err}");
+    assert!(err.contains("bolt-links t mismatch"), "expected mismatch, got: {err}");
     assert!(!cache_path.exists(), "rejected fetch must never create .git/bolt-cache");
 
     // Populate a valid cache, then verify another rejected fetch leaves the exact file bytes untouched.
@@ -383,7 +384,7 @@ fn cached_subtree_with_submodule_still_resolves_bolt_gitlink() {
     run_git_ok(&super_dir, &home, &["update-ref", "refs/heads/main", &to_hex(&s2)]);
 
     let raw_s2 = run_git_ok(&super_dir, &home, &["cat-file", "-p", "HEAD"]);
-    assert!(raw_s2.contains("bolt-gitlink blake3 "), "cached deps/ subtree containing submodule must still resolve bolt-gitlink:\n{raw_s2}");
+    assert!(raw_s2.contains(&format!(" g={}:", to_hex(&sub_s1))), "cached subtree must still resolve gitlink:\n{raw_s2}");
     let ctx = ContextKeys::new();
     let rep = verify_commit_chain(&mut super_repo, &ctx, &s2, None, true, false).unwrap();
     assert_eq!(rep.submodules.asserted_blake3_gitlinks, 1);

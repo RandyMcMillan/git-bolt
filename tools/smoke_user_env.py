@@ -129,8 +129,8 @@ def run_smoke(bin_path: Path) -> None:
         write_and_commit(upstream, env, "a.txt", "hello world\n", "initial commit")
         write_and_commit(upstream, env, "b.txt", "second file\n", "second commit")
         raw_head = run(["git", "cat-file", "-p", "HEAD"], upstream, env).stdout.decode("utf-8", errors="replace")
-        require("\nbolt-tree " in raw_head and "\nbolt-parent " in raw_head, f"missing bolt headers:\n{raw_head}")
-        run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], upstream, env)
+        require("\nbolt-links blake3-v3 sha1 t=" in raw_head and " p=" in raw_head and "\nbolt-tree " not in raw_head, f"expected v3 only:\n{raw_head}")
+        run(["git", "bolt", "verify", "HEAD", "--strict-v3", "--no-shallow"], upstream, env)
         run(["git", "bolt", "fsck", "--no-shallow"], upstream, env)
         print("  [1/11] global enable + SHA-1 commits: OK")
 
@@ -152,7 +152,9 @@ def run_smoke(bin_path: Path) -> None:
         # 3. Shallow `git clone --depth=1` + strict `--no-shallow` rejection.
         clone_shallow = tmp / "clone-shallow"
         run(["git", "clone", "--depth=1", file_url(upstream), str(clone_shallow)], non_repo, env)
-        run(["git", "bolt", "verify", "HEAD", "--strict"], clone_shallow, env)
+        partial = run(["git", "bolt", "verify", "HEAD", "--json"], clone_shallow, env)
+        require(b'"current": true' in partial.stdout and b'"unchecked"' in partial.stdout, "shallow clone must show unchecked v3 parent")
+        require(run(["git", "bolt", "verify", "HEAD", "--strict-v3"], clone_shallow, env, check=False).returncode == 1, "a shallow cut is not verified v3 coverage")
         strict_shallow = run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], clone_shallow, env, check=False)
         require(strict_shallow.returncode != 0, "expected --no-shallow to fail closed on shallow clone")
         print("  [3/11] shallow clone + --no-shallow rejection: OK")
@@ -211,8 +213,10 @@ def run_smoke(bin_path: Path) -> None:
         # 7. `git rebase` re-stamping via `post-rewrite`.
         run(["git", "checkout", "-b", "feature", "HEAD~2"], clone_non_repo, env)
         write_and_commit(clone_non_repo, env, "feat.txt", "feature work\n", "feature commit")
+        write_and_commit(clone_non_repo, env, "second.txt", "second change\n", "feature follow-up")
         run(["git", "rebase", "main"], clone_non_repo, env)
-        run(["git", "bolt", "verify", "HEAD", "--strict", "--no-shallow"], clone_non_repo, env)
+        for rev in ("HEAD^", "HEAD"):
+            run(["git", "bolt", "verify", rev, "--strict-v3", "--no-shallow"], clone_non_repo, env)
         run(["git", "checkout", "main"], clone_non_repo, env)
         print("  [7/11] git rebase post-rewrite re-stamping: OK")
 
@@ -330,7 +334,7 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "bolt", "enable"], non_repo, env)
         write_and_commit(v2_local, env, "ro.txt", "read-only enable\n", "plain under default enable")
         ro_raw = run(["git", "cat-file", "-p", "HEAD"], v2_local, env).stdout.decode("utf-8", errors="replace")
-        require("\nbolt-tree " not in ro_raw, f"default v2 enable must not stamp commits:\n{ro_raw}")
+        require("\nbolt-tree " not in ro_raw and "\nbolt-links " not in ro_raw, f"default enable must not stamp commits:\n{ro_raw}")
         run(["git", "bolt", "disable"], non_repo, env)
         print("  [v2] zero-mutation workflow (scan/tag/verify/pins/fetch/status/ro-enable): OK")
 

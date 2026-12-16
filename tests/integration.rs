@@ -127,21 +127,21 @@ fn overlay_hooks_policy_and_tamper_detection() {
     run_bolt_ok(&repo_dir, &home, &["enable", "--global", "--stamp-commits"]);
     assert!(!run_git(&repo_dir, &home, &["config", "--global", "--get", "core.hooksPath"]).status.success());
 
-    // Normal workflow: plain git commits automatically gain bolt-tree & bolt-parent headers.
+    // Stamping emits only one named record. Even the first commit names its tree.
     fs::write(repo_dir.join("README.md"), b"# Normal App\n").unwrap();
     run_git_ok(&repo_dir, &home, &["add", "README.md"]);
     run_git_ok(&repo_dir, &home, &["commit", "-m", "initial commit"]);
     let raw1 = run_git_ok(&repo_dir, &home, &["cat-file", "-p", "HEAD"]);
-    assert!(raw1.contains("bolt-tree blake3 "), "missing bolt-tree header:\n{raw1}");
-    assert!(!raw1.contains("bolt-parent blake3 "));
+    assert!(raw1.contains("bolt-links blake3-v3 sha1 t="), "missing named tree:\n{raw1}");
+    assert!(!raw1.contains(" p=") && !raw1.contains("bolt-tree "));
 
     fs::create_dir_all(repo_dir.join("src")).unwrap();
     fs::write(repo_dir.join("src/main.rs"), b"fn main() {}\n").unwrap();
     run_git_ok(&repo_dir, &home, &["add", "src/main.rs"]);
     run_git_ok(&repo_dir, &home, &["commit", "-m", "add src/main.rs"]);
     let raw2 = run_git_ok(&repo_dir, &home, &["cat-file", "-p", "HEAD"]);
-    assert!(raw2.contains("bolt-tree blake3 "));
-    assert!(raw2.contains("bolt-parent blake3 "));
+    assert!(raw2.contains("bolt-links blake3-v3 sha1 t="));
+    assert!(raw2.contains(" p=") && !raw2.contains("bolt-parent "));
 
     // Stock `git fsck --strict` and `git bolt fsck` both pass cleanly.
     run_git_ok(&repo_dir, &home, &["fsck", "--strict"]);
@@ -179,24 +179,24 @@ fn overlay_hooks_policy_and_tamper_detection() {
         verify_ref_batch(&mut grepo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(plain_oid) }]).unwrap_err();
     assert!(err_missing.contains("bolt.missing=error"), "got: {err_missing}");
 
-    // Tampered bolt-tree digest is caught.
-    let tpos = raw2.find("bolt-tree blake3 ").unwrap() + 58;
+    // Change only the digest, retaining the same native ID.
+    let tpos = raw2.find(" t=").unwrap() + " t=".len() + 40 + 1;
     let mut bad_tree_raw = raw2.clone();
     let trepl = if &bad_tree_raw[tpos..tpos + 4] == "dead" { "beef" } else { "dead" };
     bad_tree_raw.replace_range(tpos..tpos + 4, trepl);
     let bad_tree_oid = grepo.hash_object_write(ObjKind::Commit, bad_tree_raw.as_bytes()).unwrap();
     let ctx = ContextKeys::new();
     let err_tree = verify_commit_chain(&mut grepo, &ctx, &bad_tree_oid, None, true, false).unwrap_err();
-    assert!(err_tree.message.contains("bolt-tree mismatch"), "got: {}", err_tree.message);
+    assert!(err_tree.message.contains("bolt-links t mismatch"), "got: {}", err_tree.message);
 
-    // Tampered bolt-parent digest is caught.
-    let ppos = raw2.find("bolt-parent blake3 ").unwrap() + 19;
+    // Same test for a named parent.
+    let ppos = raw2.find(" p=").unwrap() + " p=".len() + 40 + 1;
     let mut bad_p = raw2.clone();
     let repl = if &bad_p[ppos..ppos + 4] == "beef" { "cafe" } else { "beef" };
     bad_p.replace_range(ppos..ppos + 4, repl);
     let bad_p_oid = grepo.hash_object_write(ObjKind::Commit, bad_p.as_bytes()).unwrap();
     let err_parent = verify_commit_chain(&mut grepo, &ctx, &bad_p_oid, None, true, false).unwrap_err();
-    assert!(err_parent.message.contains("bolt-parent #0 mismatch"), "got: {}", err_parent.message);
+    assert!(err_parent.message.contains("bolt-links p mismatch"), "got: {}", err_parent.message);
 
     // Malformed reference-transaction record is rejected.
     assert!(parse_ref_transaction_lines(b"0000000000000000000000000000000000000000 1111111111111111111111111111111111111111\n").is_err());
@@ -256,7 +256,7 @@ fn causal_fixes_canonical_tree_headers_and_ref_tx_strictness() {
     );
     let inserted = insert_bolt_headers(raw_with_cont.as_bytes(), &[0x11; 20], &[0xaa; 32], &[], &GitlinkMap::new());
     let inserted_s = String::from_utf8(inserted).unwrap();
-    assert!(inserted_s.contains("committer A <a@b> 1 +0000\n extra-committer-line\nbolt-tree blake3 "), "got:\n{inserted_s}");
+    assert!(inserted_s.contains("committer A <a@b> 1 +0000\n extra-committer-line\nbolt-links blake3-v3 sha1 t="), "got:\n{inserted_s}");
     assert!(inserted_s.contains("signet-tree blake3 "), "unrelated headers must be preserved:\n{inserted_s}");
 
     // parse_ref_transaction_lines MUST reject invalid old IDs and empty symbolic targets.
@@ -509,7 +509,7 @@ fn audit_h1_id_rejects_tampered_carrying_commit() {
         String::from_utf8_lossy(&forged_out.stdout)
     );
     let stderr = String::from_utf8_lossy(&forged_out.stderr);
-    assert!(stderr.contains("bolt-tree mismatch"), "expected bolt-tree mismatch, got: {stderr}");
+    assert!(stderr.contains("bolt-links t mismatch"), "expected named tree mismatch, got: {stderr}");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -756,15 +756,15 @@ fn post_commit_prints_blake3_and_final_sha1() {
     run_git_ok(&repo_dir, &home, &["config", "user.email", "t@e"]);
 
     // 1. Direct __hook-post-commit invocation (works on every Git version): must print the exact
-    //    64-hex canonical BLAKE3 ID matching `git bolt id HEAD` and the 7-hex post-hook SHA-1.
+    //    labeled canonical ID matching `git bolt id --v3 HEAD` and the 7-hex post-hook SHA-1.
     fs::write(repo_dir.join("hello.txt"), b"hello\n").unwrap();
     run_git_ok(&repo_dir, &home, &["add", "hello.txt"]);
     run_git_ok(&repo_dir, &home, &["commit", "-m", "first"]);
     let pc = Command::new(bolt_bin()).arg("__hook-post-commit").current_dir(&repo_dir).env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
     assert!(pc.status.success(), "__hook-post-commit failed: {}", String::from_utf8_lossy(&pc.stderr));
     let head_sha = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    let head_b3 = run_bolt_ok(&repo_dir, &home, &["id", "HEAD"]).trim().to_owned();
-    let expected = format!("git-bolt: blake3 {head_b3} (sha1 {})", &head_sha[..7]);
+    let head_b3 = run_bolt_ok(&repo_dir, &home, &["id", "--v3", "HEAD"]).trim().to_owned();
+    let expected = format!("git-bolt: {head_b3} (sha1 {})", &head_sha[..7]);
     let stderr = String::from_utf8_lossy(&pc.stderr);
     assert!(stderr.contains(&expected), "post-commit must print {expected:?}, got stderr: {stderr:?}");
 
@@ -787,8 +787,8 @@ fn post_commit_prints_blake3_and_final_sha1() {
         let commit_out = run_git(&repo_dir, &home, &["commit", "-m", "second"]);
         assert!(commit_out.status.success(), "git commit failed: {}", String::from_utf8_lossy(&commit_out.stderr));
         let head2_sha = run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-        let head2_b3 = run_bolt_ok(&repo_dir, &home, &["id", "HEAD"]).trim().to_owned();
-        let expected2 = format!("git-bolt: blake3 {head2_b3} (sha1 {})", &head2_sha[..7]);
+        let head2_b3 = run_bolt_ok(&repo_dir, &home, &["id", "--v3", "HEAD"]).trim().to_owned();
+        let expected2 = format!("git-bolt: {head2_b3} (sha1 {})", &head2_sha[..7]);
         let commit_stderr = String::from_utf8_lossy(&commit_out.stderr);
         assert!(commit_stderr.contains(&expected2), "git commit must display {expected2:?}, got stderr: {commit_stderr:?}");
     }

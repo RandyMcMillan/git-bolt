@@ -12,7 +12,7 @@
 
 Open an issue or pull request describing the problem and the proposed change. Reviews may include automated or cross-family AI review passes alongside maintainer review.
 
-This repository uses [commit stamping](ADVANCED.md#1-stamp-headers-into-every-commit---stamp-commits-off-by-default). Enable it with `git bolt enable --local --stamp-commits` before committing. After a rebase, check the resulting commit with `git bolt check HEAD --strict --no-shallow`. Use `git rev-parse HEAD` for the final ID, not the one printed by `git commit`.
+This repository uses [commit stamping](ADVANCED.md#1-stamp-headers-into-every-commit---stamp-commits-off-by-default). Use a writer compatible with the repository's required checks. A v3 binary emits only v3 stamps, and a verifier from v1 or v2 need not accept them. Enable it with `git bolt enable --local --stamp-commits` before committing. After a rebase, check the resulting commit with `git bolt check HEAD --strict --no-shallow`. Use `git rev-parse HEAD` for the final ID, not the one printed by `git commit`.
 
 Maintainers: fast-forward `main` to the exact reviewed commit that passed CI. If `main` has moved, ask for a rebase and check the new commit again. GitHub's **Rebase and merge** creates a different commit, even for a one-commit PR.
 
@@ -37,7 +37,7 @@ cargo causal --base main --locked          # optional locally; runs in Linux CI 
 5. `cargo nextest run --locked`
 6. `cargo test --doc --locked`
 7. `python3 tools/smoke_user_env.py` (clean-`$HOME` real-user shell scenarios)
-8. `python3 tools/controls.py` (verifies all 20 planted-fault controls fail the test suite)
+8. `python3 tools/controls.py` (verifies each planted fault fails a runtime test)
 
 Linux CI additionally runs `cargo package --locked --no-verify`, the Lean 4 proof build and test-vector diff (`lean/`), `cargo-deny`/`cargo-vet`, and `cargo-causal`.
 

@@ -17,7 +17,7 @@ Every ordinary `git fetch`, `git pull`, and `git clone` now checks the objects t
 
 The hook is global and read-only. No commit changes. No signature breaks. Nobody else on your team has to install a thing.
 
-**Large repository?** Even an empty commit or a new branch can make the hook walk the entire history of commits without `bolt-*` headers. The cost can grow with the number of reachable commits, even after `git bolt scan`. To try it in just one repository, run `git bolt enable --local` there **instead of** enabling it globally.
+**Large repository?** Even an empty commit or a new branch can make the hook walk the entire history. The cost can grow with the number of reachable commits, even after `git bolt scan`. To try it in just one repository, run `git bolt enable --local` there **instead of** enabling it globally.
 
 **On older Git**, install as above, then run this once in each repository you care about:
 
@@ -61,7 +61,7 @@ The Notebook records BLAKE3 digests for commits, trees, and blobs (and rejects r
 
 - **Arriving objects.** It checks and records every verified commit, tree, and blob in the Notebook against earlier records.
 - **Anchored tags.** Does the release still match the BLAKE3 digests in its tag?
-- **Carrying chains.** Where commits carry `bolt-*` headers, do their trees and parents still match?
+- **Commit headers.** Do the measurements agree with the objects they name? Are those objects still this commit's tree and parents?
 
 To seed the Notebook for repositories you already have on disk, run `git bolt scan`. To check the Notebook, anchored tags, and workflow pins in one pass, run:
 
@@ -69,7 +69,7 @@ To seed the Notebook for repositories you already have on disk, run `git bolt sc
 git bolt verify
 ```
 
-The Notebook records what you saw, not where the next check can stop. The hook's local cache can reuse tree and blob digests and skip previously verified ancestry for eligible packed commits carrying `bolt-*` headers. It does not use plain commits as stopping points: a plain commit can have a parent that carries headers. Explicit `git bolt verify` and `git bolt scan` read objects afresh rather than using the hook's disk cache.
+The Notebook records what you saw, not where the next check can stop. A cached digest alone does not tell us which earlier link observations need comparing. Explicit `git bolt verify` and `git bolt scan` read objects afresh rather than using the hook's disk cache.
 
 The first time you see an object, the Notebook has nothing to compare it with. If that first copy already carries malware, recording it won't tell you so. A signed release tag gives you an independent point of comparison.
 
@@ -195,7 +195,7 @@ Every `git-bolt` command uses the same three exit codes:
 - **What it catches:** Substitutions in commits, trees, blobs, anchored tags, and CI workflow pins—including SHA-1 collisions that evade SHA1DC—wherever a prior Notebook record or anchor exists.
 - **What it leaves to you and Git:** It cannot judge whether original code is safe or authorize signers. Git handles SSH, OpenPGP, and X.509 authentication; `git-bolt` keeps no signing keys and manages no key files.
 - **Zero infrastructure:** No `git-bolt` server and no transparency log. Your Notebook stays on your machine. Two people shown different objects from the start, who never exchange an anchor, cannot detect it. [Security](SECURITY.md) lists every limit.
-- **Assurance:** Safe Rust (`#![forbid(unsafe_code)]`), Lean 4 proofs of the canonical core, and two rounds of pre-registered, published three-family AI security audits—plans, exact prompts, and target commits timestamped publicly before spending a single token, followed by remediation and publication of all unedited transcripts, metrics, and costs in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) and [`audits/v2.0.0-r2/REPORT.md`](audits/v2.0.0-r2/REPORT.md) (see [Quality and testing](QUALITY.md#pre-registered-and-published-ai-auditing)).
+- **Assurance:** Safe Rust (`#![forbid(unsafe_code)]`) and Lean 4 proofs of selected properties. The two published audit rounds covered **v2 development snapshots, not v3**. See the plans, exact prompts, target commits, remediation and transcripts in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) and [`audits/v2.0.0-r2/REPORT.md`](audits/v2.0.0-r2/REPORT.md) (see [Quality and testing](QUALITY.md#pre-registered-and-published-ai-auditing)).
 
 ## Command reference
 
@@ -208,20 +208,25 @@ Every `git-bolt` command uses the same three exit codes:
 | `git bolt lock` | Update `.bolt/pins.lock` at the worktree root from workflow pins. |
 | `git bolt scan` | Record a repository's reachable commits, trees, and blobs in the Notebook. |
 | `git bolt fetch` | Run `git fetch`, verify the result, and restore refs if verification fails. |
-| `git bolt id` | Print a BLAKE3 digest: `--commit` (default) or `--tree`. |
+| `git bolt id` | Print the historical digest (`--commit` or `--tree`); `--v3` selects a labeled v3 digest. |
+| `git bolt check HEAD --json` | Compare observations and inspect current coverage. `--strict-v3` requires the new stamp. |
 | `git bolt status` | Show active hooks, Notebook, policy, lockfile, and repo status. |
 | `git bolt doctor` | Diagnose Git version, hooks, policy, and repo compatibility. |
 
 The 1.x aliases `check`, `fsck`, `policy`, and `coverage` still work.
 
-For teams that want every new commit to carry its own `bolt-tree` and `bolt-parent` headers, `git bolt enable --stamp-commits` enables per-commit stamping (**off by default**). See [Advanced use](ADVANCED.md).
+## Optional: a stamp that can survive a rebase
+
+In **v3 development builds**, `git bolt enable --local --stamp-commits` writes one `bolt-links` line per new local commit. It names the Git tree and **each Git parent** beside their BLAKE3 digests. Suppose a rebase changes parent A to B but copies the line. The measurement of A is still about A. It is not a failed measurement of B. You can still check an unchanged tree, and a later stamp can cover the new history.
+
+Use `git bolt check HEAD --strict-v3 --no-shallow` to require complete current links. A match says nothing about who approved the commit. The default remains read-only. Upgrade every verifier that must accept the new stamps **before** turning on stamping: v3 reads v1/v2 artifacts, but older tools need not understand v3. See [Advanced use](ADVANCED.md).
 
 ## Further reading
 
 - [The Anchor and the Notebook](ANCHOR-AND-NOTEBOOK.md): how the two records work together
 - [Security](SECURITY.md): threat model, limits, and rejected-fetch cleanup
 - [Quality and testing](QUALITY.md): tests, proofs, and the published audit
-- [Specification](SPEC.md): the normative formats
+- [v3 links](SPEC-v3.md) and [permanent v1 profile and v2 artifacts](SPEC.md): the normative formats
 - [Design](DESIGN.md): why it's built this way
 - [Advanced use](ADVANCED.md): per-commit headers and strict policies
 - [Changelog](CHANGELOG.md) and [Contributing](CONTRIBUTING.md)

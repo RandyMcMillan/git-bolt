@@ -158,14 +158,25 @@ Proved (`lake build`; standard axioms only):
   weakening `unlisted = error`; and unconditionally never dropping a `signed-tag`
   or `pin` rule, or downgrading `commit` scope to `tree`).
 
+## Named links (`GitBolt/Links.lean`, [v3 §§2,5](../SPEC-v3.md))
+
+`copy_preserves`, `copies_trans` and `agree_after_copy` prove the conditional
+copy guarantee: if each initial record is correct for a stable function of the
+**full** subject, selection with replacement cannot contradict that function.
+This includes reordering, duplication and deletion, not edits to the records.
+`order_matters` separates ordered coverage of the carrier from that guarantee.
+The proof assumes correct initial observations and subject keys. It does not
+prove the Rust parser, implementation of the walk, or authenticity of a record.
+
 ## L3 — Rust↔Lean differential conformance (`TestVectors.lean`)
 
-`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 86 differential
+`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 98 differential
 conformance cases (11 canonical commit shapes, 9 signed anchor tag shapes,
 8 pre-canonicalization commit header shapes, 18 digest-pin refname shapes
 including multi-byte UTF-8 byte-length boundary cases, 10 Notebook TSV parse
-shapes, 5 atomic Notebook batch-merge shapes, 18 remote specifier shapes, and
-7 canonical tree byte-encoding shapes). The Rust test `tests/lean_conformance.rs`
+shapes, 5 atomic Notebook batch-merge shapes, 18 remote specifier shapes,
+7 canonical tree byte-encoding shapes and 12 v3 structural link checks via
+`parse_commit_oid` across SHA-1 and SHA-256). The Rust test `tests/lean_conformance.rs`
 runs shipped `build_canonical_commit`, `parse_anchor_tag_object`,
 `parse_commit_tree_and_parents_oid`, `extract_blake3_pin_from_refname`,
 `Notebook::parse`, `Notebook::merge_observations`, `validate_remote_spec`, and

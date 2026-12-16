@@ -203,7 +203,7 @@ fn v2_default_enable_is_read_only_records_sharded_notebook_and_aborts_collision_
     git_ok(&repo, &home, &["add", "local.txt"]);
     git_ok(&repo, &home, &["commit", "-m", "plain commit under default v2 enable"]);
     let raw = git_ok(&repo, &home, &["cat-file", "commit", "HEAD"]);
-    assert!(!raw.contains("bolt-tree"), "v2 default enable must NOT rewrite commits: {raw}");
+    assert!(!raw.contains("bolt-tree") && !raw.contains("bolt-links"), "default enable must NOT rewrite commits: {raw}");
 
     let nb_dir = home.join(".local").join("share").join("git-bolt").join("notebook");
     assert!(nb_dir.is_dir(), "read-only enable hook must automatically populate sharded notebook dir");

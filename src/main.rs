@@ -5,8 +5,9 @@ use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
     MissingPolicy, coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
-    format_bolt_tag, format_verify_report_oid_human, format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook,
-    run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report, status_report_json,
+    format_bolt_tag, format_inspection_json, format_links_human, format_verify_report_oid_human, fsck_repo_with_options, inspect_revision_links,
+    inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report,
+    status_report_json,
 };
 use git_bolt::notebook::{Notebook, scan_repo_to_path};
 use git_bolt::pins::{
@@ -30,7 +31,8 @@ Commands:
   git bolt lock [options]               update `.bolt/pins.lock` for workflow SHA pins (Dependabot-safe)
   git bolt scan [options]               read-only scan & verify against your local BLAKE3 notebook
   git bolt fetch [options] [-- ...]     zero-hook `git fetch` + immediate notebook & tag verification
-  git bolt id [<rev>] [--tree|--commit] print a commit's 64-hex BLAKE3 digest (default: --commit)
+  git bolt id [<rev>] [--v3]            print the historical ID or a labeled blake3-v3 ID
+  git bolt check [<rev>] [--strict-v3]  inspect named tree and parent observations
   git bolt status [--json]              show active hooks, notebook, policy, and lockfile summary
   git bolt doctor [--json]              diagnose Git version, hooks, policy, and repo compatibility
 
@@ -98,7 +100,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         }
         "disable" => "usage: git bolt disable [--global | --local]\n\nRemove `hook.bolt-*` and `bolt.notebook` config entries (default: --global).\n",
         "verify" => {
-            "usage:\n  git bolt verify [--personal] [--full-history] [--notebook <path>] [--read-only] [--no-shallow] [--skip-pins] [--verify-sig]\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only] [--strict] [--no-shallow]\n  git bolt verify history [<rev>] [--expect <64-hex>] [--strict] [--no-shallow] [--verify-submodules] [--all-refs] [--json]\n"
+            "usage:\n  git bolt verify [--personal] [--full-history] [--notebook <path>] [--read-only] [--no-shallow] [--skip-pins] [--verify-sig]\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only] [--strict] [--no-shallow]\n  git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--strict|--strict-v3] [--no-shallow] [--verify-submodules] [--all-refs] [--json]\n"
         }
         "tag" => {
             "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --format [--strict]\n  git bolt tag --verify <tag> [--verify-sig] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree:` and `Bolt-Commit:`. Pass `--digest-name` to append `+blake3-<64-hex>` to the tag name.\n"
@@ -113,13 +115,13 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage: git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]\n\nRun stock `git fetch` (works on any Git version) and immediately verify fetched refs against your notebook and anchored tags.\n"
         }
         "id" => {
-            "usage: git bolt id [<rev>] [--commit | --tree]\n\nPrint a commit's canonical 64-hex BLAKE3 commit digest (default: --commit) or shallow-friendly tree digest (--tree).\n"
+            "usage: git bolt id [<rev>] [--commit | --tree] [--v3]\n\nPrint a historical 64-hex BLAKE3 commit digest (default) or tree digest (--tree). Use --v3 for a separately labeled v3 measurement.\n"
         }
         "status" => "usage: git bolt status [--json]\n\nPrint a concise summary of active hooks, local notebook, policy, lockfile, and current repository.\n",
         "doctor" => "usage: git bolt doctor [--json]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n",
-        "check" => "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n",
+        "check" => "usage: git bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n",
         "verify history" => {
-            "usage: git bolt verify history [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--all-refs] [--json]\n"
+            "usage: git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--all-refs] [--json]\n"
         }
         "fsck" => "usage: git bolt fsck [--no-shallow]\n",
         "policy" => "usage: git bolt policy --missing ignore|warn|error [--global | --local]\n",
@@ -478,9 +480,11 @@ fn cmd_coverage(args: &[String]) -> CliResult {
 fn cmd_id(args: &[String]) -> CliResult {
     let mut rev: Option<&str> = None;
     let mut tree_mode: Option<bool> = None;
+    let mut v3 = false;
     for a in args {
         match a.as_str() {
             "-h" | "--help" => return print_help("id"),
+            "--v3" => v3 = true,
             "--tree" => set_exclusive(&mut tree_mode, true, "cannot pass both --tree and --commit")?,
             "--commit" => set_exclusive(&mut tree_mode, false, "cannot pass both --tree and --commit")?,
             other if other.starts_with('-') => return Err(format!("unknown option for id: {other}").into()),
@@ -494,6 +498,14 @@ fn cmd_id(args: &[String]) -> CliResult {
     }
     let target = rev.unwrap_or("HEAD");
     let mut repo = GitRepo::open(None)?;
+    if v3 {
+        let (report, links) = inspect_revision_links(&mut repo, target, None, None, false, false)?;
+        check_commitment_status(&report.status)?;
+        let links = links.ok_or("missing v3 measurements")?;
+        let (prefix, d) = if tree_mode == Some(true) { ("tree:", links.tree_digest) } else { ("", links.digest) };
+        println!("{prefix}blake3-v3:{}", to_hex(&d.ok_or("v3 measurement unavailable: incomplete or ambiguous history")?));
+        return Ok(());
+    }
     let oid = repo.rev_parse_oid(target)?;
     let commit_oid = peel_to_commit_oid(&mut repo, &oid)?;
     let ctx = ContextKeys::new();
@@ -533,7 +545,7 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return print_help("verify"),
-            "--expect" | "--strict" | "--verify-submodules" | "--json" | "--all-refs" => {
+            "--expect" | "--strict" | "--strict-v3" | "--verify-submodules" | "--json" | "--all-refs" => {
                 return cmd_verify_history(args, "verify history");
             }
             "--notebook" => nb_path = Some(PathBuf::from(it.next().ok_or("--notebook requires a path")?)),
@@ -636,6 +648,8 @@ fn cmd_verify_tag(args: &[String]) -> CliResult {
 fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     let mut rev: Option<&str> = None;
     let mut expected: Option<[u8; 32]> = None;
+    let mut expected_v3 = None;
+    let mut strict_v3 = false;
     let (mut no_shallow, mut strict, mut verify_submodules, mut all_refs, mut json) = (false, false, false, false, false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -643,11 +657,19 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
             "-h" | "--help" => return print_help(help_key),
             "--expect" => {
                 let h = it.next().ok_or("--expect requires 64-hex BLAKE3 digest")?;
-                let dig = decode_lower_hex::<32>(h)?;
-                expected = git_bolt::hex::agree(expected, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", to_hex(a), to_hex(b)))?;
+                let (slot, hex) = match h.strip_prefix("blake3-v3:") {
+                    Some(hex) => (&mut expected_v3, hex),
+                    None => (&mut expected, h.as_str()),
+                };
+                let dig = decode_lower_hex::<32>(hex)?;
+                *slot = git_bolt::hex::agree(*slot, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", to_hex(a), to_hex(b)))?;
             }
             "--no-shallow" => no_shallow = true,
             "--strict" => strict = true,
+            "--strict-v3" => {
+                strict_v3 = true;
+                strict = true;
+            }
             "--verify-submodules" => verify_submodules = true,
             "--all-refs" => all_refs = true,
             "--json" => json = true,
@@ -655,7 +677,7 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
             other => {
                 if rev.is_some() {
                     return Err(
-                        "usage: git bolt verify history [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--all-refs] [--json]"
+                        "usage: git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--all-refs] [--json]"
                             .into(),
                     );
                 }
@@ -664,7 +686,7 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
         }
     }
     if all_refs {
-        if rev.is_some() || expected.is_some() || strict || verify_submodules || json {
+        if rev.is_some() || expected.is_some() || expected_v3.is_some() || strict || verify_submodules || json {
             return Err(CliErr { code: 1, msg: "--all-refs cannot be combined with <rev>, --expect, --strict, --verify-submodules, or --json".into() });
         }
         let mut repo = GitRepo::open(None)?;
@@ -673,11 +695,14 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     }
     let mut repo = GitRepo::open(None)?;
     let target = rev.unwrap_or("HEAD");
-    let report = inspect_revision_oid(&mut repo, target, expected.as_ref(), no_shallow, verify_submodules)?;
+    let (report, links) = inspect_revision_links(&mut repo, target, expected.as_ref(), expected_v3.as_ref(), no_shallow, verify_submodules)?;
     if json {
-        println!("{}", format_verify_report_oid_json(&report));
+        println!("{}", format_inspection_json(&report, links.as_ref()));
     }
     check_commitment_status(&report.status)?;
+    if strict_v3 && !links.as_ref().is_some_and(|l| l.verified()) {
+        return Err("target lacks one complete, verified v3 stamp".into());
+    }
     if strict {
         let _ = report.require_verified()?;
         if verify_submodules && report.submodules.asserted_blake3_gitlinks > 0 {
@@ -692,6 +717,9 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     }
     if !json {
         println!("{}", format_verify_report_oid_human(target, &report)?);
+        if let Some(links) = links {
+            println!("{}", format_links_human(&links));
+        }
     }
     Ok(())
 }

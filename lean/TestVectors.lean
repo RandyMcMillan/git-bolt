@@ -1,4 +1,5 @@
 import GitBolt.Canonical
+import GitBolt.Links
 import GitBolt.Tree
 import GitBolt.Anchor
 import GitBolt.CommitHeader
@@ -460,6 +461,19 @@ def emitTree (c : TreeCase) : String :=
     ++ "TREE_ENTRIES " ++ spec ++ "\n"
     ++ "TREE_EXPECTED " ++ bytesToHex (GitBolt.canonicalTree c.entries) ++ "\n"
 
+def linkCases (fmt : String) (n : Nat) : String :=
+  let t := bytesToHex (repByte 0x10 n)
+  let a := bytesToHex (repByte 0xab n)
+  let b := bytesToHex (repByte 0xcd n)
+  let render := fun (name : String) (tree : String) (parents claimed : List String) =>
+    let line := "bolt-links blake3-v3 " ++ fmt ++ " t=" ++ t ++ ":" ++ treeHex
+      ++ String.join (claimed.map (fun p => " p=" ++ p ++ ":" ++ parentHex1))
+    let raw := rawCommit tree parents [author, committer, ⟨"bolt-links", [line]⟩] (some "links\n")
+    "LINK_CASE " ++ fmt ++ "_" ++ name ++ "\nOID_LEN " ++ toString (2*n) ++ "\nRAW " ++ reprStr raw
+      ++ "\nLINK_CURRENT " ++ toString (Links.current tree t parents claimed) ++ "\n"
+  render "root" t [] [] ++ render "merge" t [a,b] [a,b] ++ render "swap" t [b,a] [a,b]
+    ++ render "moved" a [b] [b] ++ render "reparent" t [a] [b] ++ render "repeat" t [b,b] [b]
+
 def main : IO Unit := do
   IO.print (String.join (cases.map emit))
   IO.print (String.join (anchorCases.map emitAnchor))
@@ -469,6 +483,7 @@ def main : IO Unit := do
   IO.print (String.join (notebookMergeCases.map emitNotebookMerge))
   IO.print (String.join (remoteSpecCases.map emitRemoteSpec))
   IO.print (String.join (treeCases.map emitTree))
+  IO.print (linkCases "sha1" 20 ++ linkCases "sha256" 32)
 
 end GitBolt.L3
 
