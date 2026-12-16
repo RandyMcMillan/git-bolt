@@ -1,0 +1,159 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v3.0.0-r2",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v2.0.0+blake3-929b0f7553d6b4df867bf0203964b54a742fc7328d7d06317cd391e39277bab0",
+  "candidate_commit": "fbec95af8b2e3a573d178dbd7c453302f037f293",
+  "candidate_bolt_id": "b8dde5be2ae93365b0fe27763f2d54266ce0ce3f271ac6d6bdca8b8f548663f3",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p1-v3-spec-links-parse-stamp",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC-v3.md",
+        "lean/GitBolt/Links.lean",
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/chain/links.rs",
+        "src/chain/stamp.rs"
+      ],
+      "bytes": 103853,
+      "lines": 2023,
+      "sha256": "fe998575ca4bfcb070af80eb0abb4c0b28e58fe60bcd2a7cf9f5b4d952aa2d5d",
+      "blake3": "83b47fda33e1e1111bc258d0a69ee6b659af3d29ccc2713e1c4ca9809f602f9c"
+    },
+    {
+      "name": "p2-v3-verifier-walk-hash",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC-v3.md",
+        "src/chain/hash.rs",
+        "src/chain/verify.rs",
+        "src/chain/verify/walk.rs",
+        "src/error.rs"
+      ],
+      "bytes": 111003,
+      "lines": 2119,
+      "sha256": "23ec81175a42b6e29d1b3e4635130c8a376ddc9051c1c5cb8511270754138e28",
+      "blake3": "f1254dae1627d9a2c878319eb73ac2004dec976a5bb30a5851bbe34cc260570f"
+    },
+    {
+      "name": "p3-frontier-cache-continuity",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/chain/cache.rs",
+        "src/cache.rs",
+        "src/cache/frontier.rs",
+        "src/cache/catalog.rs",
+        "src/cache/copies.rs",
+        "src/notebook/continuity.rs"
+      ],
+      "bytes": 111108,
+      "lines": 2702,
+      "sha256": "c37a2cca14bc8da520c69f301489f85ccc89d437c4a6aa36b07e878ac481e24b",
+      "blake3": "3da96b7a342e9e2b25eab81bbb817c905f39330892308c41dd4ee318d3c96099"
+    },
+    {
+      "name": "p4-hooks-notebook",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/hooks.rs",
+        "src/notebook.rs"
+      ],
+      "bytes": 117419,
+      "lines": 2522,
+      "sha256": "b977b374b14df1ad3cf246de8ec803d47e1c964ebb10c4984d7b96b50c66a267",
+      "blake3": "2feaad51aad4d2e27aa3cc3c16d1d9a397a3cccc117b9212d315827cd28630d3"
+    },
+    {
+      "name": "p5-cli-anchors",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/lib.rs",
+        "src/main.rs",
+        "src/anchor.rs",
+        "src/error.rs"
+      ],
+      "bytes": 96193,
+      "lines": 2098,
+      "sha256": "fe085cdae5cbb65b2a4a78b035a70e52754db3039a88f40b715ee44c65ba3667",
+      "blake3": "8f05e05a41c5992a9414f439daf9ceece53cd4e5a53956fe2e2bac2d8235f98f"
+    },
+    {
+      "name": "p6-git-sign-temp",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/git.rs",
+        "src/git/temp.rs",
+        "src/sign.rs"
+      ],
+      "bytes": 82712,
+      "lines": 1864,
+      "sha256": "1a863f9af9a6ee87977e41dc99f297fce74d102ac872829c9fff824a0cae8912",
+      "blake3": "769bcc9f350615bd8735e08d474c31a276696a9cc4184d48f6ee6cd9cc3d4476"
+    },
+    {
+      "name": "p7-spec-v1-pins",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC.md",
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ],
+      "bytes": 111084,
+      "lines": 1866,
+      "sha256": "d74a665b98e6a5eb8e61e7eff79324eb51d4c829f63ace72e0faa2c18050e92f",
+      "blake3": "985b7da01f00e5afec2c9ec70aa65f0ce4b82fcc49a46cb96dbba117c66722c8"
+    }
+  ]
+}

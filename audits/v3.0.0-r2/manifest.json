@@ -1,0 +1,107 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v3.0.0-r2",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v2.0.0+blake3-929b0f7553d6b4df867bf0203964b54a742fc7328d7d06317cd391e39277bab0",
+  "candidate_commit": "fbec95af8b2e3a573d178dbd7c453302f037f293",
+  "candidate_bolt_id": "b8dde5be2ae93365b0fe27763f2d54266ce0ce3f271ac6d6bdca8b8f548663f3",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p1-v3-spec-links-parse-stamp",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "SPEC-v3.md",
+        "lean/GitBolt/Links.lean",
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/chain/links.rs",
+        "src/chain/stamp.rs"
+      ]
+    },
+    {
+      "name": "p2-v3-verifier-walk-hash",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "SPEC-v3.md",
+        "src/chain/hash.rs",
+        "src/chain/verify.rs",
+        "src/chain/verify/walk.rs",
+        "src/error.rs"
+      ]
+    },
+    {
+      "name": "p3-frontier-cache-continuity",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/chain/cache.rs",
+        "src/cache.rs",
+        "src/cache/frontier.rs",
+        "src/cache/catalog.rs",
+        "src/cache/copies.rs",
+        "src/notebook/continuity.rs"
+      ]
+    },
+    {
+      "name": "p4-hooks-notebook",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/hooks.rs",
+        "src/notebook.rs"
+      ]
+    },
+    {
+      "name": "p5-cli-anchors",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/lib.rs",
+        "src/main.rs",
+        "src/anchor.rs",
+        "src/error.rs"
+      ]
+    },
+    {
+      "name": "p6-git-sign-temp",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/git.rs",
+        "src/git/temp.rs",
+        "src/sign.rs"
+      ]
+    },
+    {
+      "name": "p7-spec-v1-pins",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "SPEC.md",
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ]
+    }
+  ]
+}
