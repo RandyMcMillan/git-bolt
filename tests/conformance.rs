@@ -231,7 +231,7 @@ fn read_vector_file(name: &str) -> Json {
 #[test]
 fn v3_published_bytes_ids_and_coverage_in_both_object_formats() {
     use git_bolt::canonical::{LINKS_PROFILE_ID, LINKS_TOKEN, build_canonical_commit_v3};
-    use git_bolt::chain::{CommitmentStatus, VerifySession, parse_link_records, try_insert_bolt_headers_oid, verify_commit_chain_in_session_oid};
+    use git_bolt::chain::{CommitmentStatus, VerifySession, parse_link_records, verify_commit_chain_in_session_oid};
     let doc = read_vector_file("v3.json");
     assert_eq!(doc.get("profile").as_str(), LINKS_PROFILE_ID);
     assert_eq!(doc.get("header_algorithm_token").as_str(), LINKS_TOKEN);
@@ -258,17 +258,17 @@ fn v3_published_bytes_ids_and_coverage_in_both_object_formats() {
             let status = verify_commit_chain_in_session_oid(&mut repo, &ctx, &id, None, true, &mut session).unwrap().status;
             let links = session.links(&id).unwrap();
             let parsed = parse_commit_oid(raw.clone(), fmt).unwrap();
-            let parents: Vec<_> = parsed.parents.iter().map(|p| session.links(p).unwrap().digest.unwrap()).collect();
-            let canon = build_canonical_commit_v3(&links.tree_digest.unwrap(), &parents, &raw);
+            let parents: Vec<_> = parsed.parents.iter().map(|p| *session.links(p).unwrap().digest.unwrap().as_bytes()).collect();
+            let canon = build_canonical_commit_v3(links.tree_digest().unwrap().as_bytes(), &parents, &raw);
             assert_eq!(to_hex(&canon), v.get("example_canonical_hex").as_str(), "{name}");
-            assert_eq!(to_hex(&links.digest.unwrap()), v.get("example_commit_digest").as_str(), "{name}");
-            assert_eq!(links.digest, Some(ctx.hash_commit(&canon)));
+            assert_eq!(links.digest.unwrap().to_hex(), v.get("example_commit_digest").as_str(), "{name}");
+            assert_eq!(links.digest, Some(git_bolt::canonical::H3Digest::from_bytes(ctx.hash_commit(&canon))));
             let record = v.get("record").as_str();
             if name == "plain" {
                 assert!(record.is_empty() && status == CommitmentStatus::Absent);
             } else if name.ends_with("_intact_copy") {
                 assert_eq!(status, CommitmentStatus::Stale);
-                assert!(!links.current && links.tree_checked);
+                assert!(!links.current && links.tree_checked());
             } else {
                 assert_eq!(status, CommitmentStatus::Verified);
                 assert!(links.verified());
@@ -277,8 +277,7 @@ fn v3_published_bytes_ids_and_coverage_in_both_object_formats() {
                 let unstamped = String::from_utf8(raw.clone()).unwrap().replacen(&line, "", 1);
                 assert_ne!(unstamped.as_bytes(), raw);
                 let records = parse_link_records(&raw).unwrap();
-                let rebuilt =
-                    try_insert_bolt_headers_oid(unstamped.as_bytes(), &parsed.tree, &links.tree_digest.unwrap(), &parents, records[0].gitlinks()).unwrap();
+                let rebuilt = git_bolt::chain::insert_link_record(unstamped.as_bytes(), &records[0]).unwrap();
                 assert_eq!(rebuilt, raw, "{name}");
             }
         }
@@ -658,7 +657,7 @@ fn audit_c4_unmatched_bolt_gitlink_is_rejected_as_malformed() {
     let carrying = add_blake3_headers_to_commit(&mut repo, &head).unwrap();
     let (_, raw) = repo.read_object(&carrying).unwrap();
     let parsed = parse_commit(raw.clone()).unwrap();
-    let expected_tree = git_bolt::chain::parse_link_records(&raw).unwrap()[0].tree().1;
+    let expected_tree = *git_bolt::chain::parse_link_records(&raw).unwrap()[0].tree().1.as_bytes();
     let expected_parents = [];
     let mut bogus_gl = GitlinkMap::new();
     bogus_gl.insert([0xab; 20], [0xcd; 32]);
@@ -700,7 +699,7 @@ fn audit_c4_unmatched_bolt_gitlink_is_rejected_as_malformed() {
     assert_eq!(nested_rep.status, CommitmentStatus::Verified, "C4: nested gitlink in later sibling must verify cleanly");
     assert_eq!(nested_rep.submodules.legacy_gitlinks(), 1);
     let (_, coverage) = git_bolt::hooks::inspect_revision_links(&mut repo, &to_hex(&nested_oid), None, None, true, false).unwrap();
-    assert_eq!(coverage.unwrap().submodules.unwrap().asserted_blake3_gitlinks, 1);
+    assert_eq!(coverage.unwrap().submodules().unwrap().asserted_blake3_gitlinks, 1);
 
     let _ = std::fs::remove_dir_all(&root);
 }

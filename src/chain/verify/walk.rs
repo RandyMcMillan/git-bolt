@@ -2,11 +2,11 @@
 //! never substitute for H3 measurements. Cuts must be closed under links.
 
 use super::{CommitmentStatus, VerifiedCommitInfo, WalkScratch, header_mismatch};
-use crate::canonical::{B3Digest, ContextKeys, build_canonical_commit, build_canonical_commit_v3, hash_with_context_key};
+use crate::canonical::{B3Digest, ContextKeys, H3Digest, build_canonical_commit, build_canonical_commit_v3, hash_with_context_key};
 use crate::chain::cache::{CommitMemo, Value};
-use crate::chain::hash::{compute_tree_digest_with_coverage, ensure_oid_matches_repo, scan_tree_gitlink_coverage};
-use crate::chain::links::tree_map;
-use crate::chain::parse::parse_commit_detailed;
+use crate::chain::hash::{GitlinkLookup, compute_tree_digest_with_lookup, ensure_oid_matches_repo, scan_tree_gitlink_coverage};
+use crate::chain::links::{SelectedTreeMap, TreeCoverage, select_tree_map};
+use crate::chain::parse::{ParseView, parse_commit_detailed};
 use crate::chain::{ChainError, CommitClassOid, DigestCache, GitlinkOidMap, LinkReport, ParentCoverage};
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind};
 use std::collections::{BTreeSet, HashSet};
@@ -98,7 +98,7 @@ impl Pending {
                     if measure.is_some()
                         && let Some(d) = checked.links.digest
                     {
-                        h3.push(d);
+                        h3.push(*d.as_bytes());
                         if i.links.parents[idx] == ParentCoverage::Unchecked {
                             // Provisional until the name-based comparisons below pass.
                             i.links.parents[idx] = ParentCoverage::Verified;
@@ -108,10 +108,10 @@ impl Pending {
                 if measure.is_some() {
                     match parent.value() {
                         Value::Known(actual_p) => {
-                            if let Some(exp_p) = expected_h1.as_ref().and_then(|ps| ps.get(idx)) {
-                                if actual_p != *exp_p {
-                                    return Err(header_mismatch(format_args!("bolt-parent #{idx}"), &oid, exp_p, &actual_p));
-                                }
+                            if let Some(exp_p) = expected_h1.as_ref().and_then(|ps| ps.get(idx))
+                                && actual_p != *exp_p
+                            {
+                                return Err(header_mismatch(format_args!("bolt-parent #{idx}"), &oid, exp_p, &actual_p));
                             }
                             h1.push(actual_p);
                         }
@@ -136,12 +136,12 @@ impl Pending {
                 Value::Known(ctx.hash_commit(&build_canonical_commit(&tree_h1, h1, &raw)))
             };
             if let Some(i) = &mut info
-                && let Some(tree) = i.links.tree_digest
+                && let Some(tree) = i.links.tree_digest()
                 && h3.len() == parents.len()
             {
                 i.links.digest = match historical {
-                    Value::Known(d) if i.links.records == 0 && tree == tree_h1 && h1 == h3 => Some(d),
-                    _ => Some(ctx.hash_commit(&build_canonical_commit_v3(&tree, &h3, &raw))),
+                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && h1 == h3 => Some(H3Digest::from_unchanged_h1(d)),
+                    _ => Some(H3Digest::from_bytes(ctx.hash_commit(&build_canonical_commit_v3(tree.as_bytes(), &h3, &raw)))),
                 };
             }
             historical
@@ -214,8 +214,8 @@ pub(super) fn walk(
         }
         cache.record_input(&oid);
         let verifying = requested != Demand::Historical;
-        let mut records = Vec::new();
-        let parsed = parse_commit_detailed(raw, repo.object_format, verifying.then_some(&mut records)).map_err(|(err, unknown)| {
+        let view = if verifying { ParseView::Both } else { ParseView::Historical };
+        let (parsed, records) = parse_commit_detailed(raw, repo.object_format, view).map_err(|(err, unknown)| {
             if oid == *tip {
                 scratch.tip_unknown = unknown;
             }
@@ -236,27 +236,26 @@ pub(super) fn walk(
             active.remove(&oid);
             continue;
         }
-        let (h1, h3, tip_submodules, link_submodules) = if next == Demand::Coverage {
-            let coverage = scan_tree_gitlink_coverage(repo, &parsed.tree, cache)?;
-            (None, None, coverage, Some(coverage))
+        let (h1, tree_coverage, tip_submodules) = if next == Demand::Coverage {
+            (None, TreeCoverage::NotMeasured, scan_tree_gitlink_coverage(repo, &parsed.tree, cache)?)
         } else {
             // The Notebook key has no overlay slot. Only the bare tree is memoized.
-            let bare = compute_tree_digest_with_coverage(repo, ctx, &parsed.tree, &empty, cache)?;
-            let legacy_map = match &parsed.class {
-                CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
-                _ => &empty,
-            };
-            let (d1, cov) = if legacy_map.is_empty() { bare } else { compute_tree_digest_with_coverage(repo, ctx, &parsed.tree, legacy_map, cache)? };
-            match tree_map(&records, parsed.tree, legacy_map) {
-                Some(map) if map == legacy_map => (Some(d1), Some(d1), cov, Some(cov)),
-                Some(map) => {
-                    let (d, v3_cov) = if map.is_empty() { bare } else { compute_tree_digest_with_coverage(repo, ctx, &parsed.tree, map, cache)? };
-                    (Some(d1), Some(d), cov, Some(v3_cov))
+            let bare = compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, GitlinkLookup::Empty, cache)?;
+            let legacy_map = parsed.class.legacy_gitlinks().unwrap_or(&empty);
+            let (d1, cov) =
+                if legacy_map.is_empty() { bare } else { compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, GitlinkLookup::H1(legacy_map), cache)? };
+            let tree_cov = match select_tree_map(&records, parsed.tree, legacy_map) {
+                SelectedTreeMap::Historical(_) => TreeCoverage::Uncovered { digest: H3Digest::from_bytes(d1), submodules: cov },
+                SelectedTreeMap::Named(map) => {
+                    let (d, v3_cov) =
+                        if map.is_empty() { bare } else { compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, GitlinkLookup::H3(map), cache)? };
+                    TreeCoverage::Verified { digest: Some(H3Digest::from_bytes(d)), submodules: v3_cov }
                 }
-                None => (Some(d1), None, cov, None),
-            }
+                SelectedTreeMap::Ambiguous => TreeCoverage::Ambiguous,
+            };
+            (Some(d1), tree_cov, cov)
         };
-        let links = LinkReport::plan(&parsed, &records, h3, link_submodules);
+        let links = LinkReport::plan(&parsed, &records, tree_coverage);
         let closed = records.is_empty() || (links.current && records[0].gitlinks.is_empty());
         for record in records {
             observations.add(oid, record)?;

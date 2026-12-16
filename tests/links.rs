@@ -112,11 +112,14 @@ fn emits_only_new_links_and_preserves_labels() {
         // Historical H1 tag/Notebook/anchor labels remain strictly H1 even on a stamped chain.
         let good_tag = format!("refs/tags/ok+blake3-{h1}");
         let bad_tag = format!("refs/tags/bad+blake3-{root_d}");
-        assert!(r.repo.as_ref().unwrap().cmd().args(["update-ref", &good_tag, &stamped.to_hex()]).status().unwrap().success());
+        let update_ref = |r: &TestRepo, args: &[&str]| {
+            assert!(r.repo.as_ref().unwrap().cmd().env("HOME", &r.dir).env("GIT_CONFIG_NOSYSTEM", "1").args(args).status().unwrap().success());
+        };
+        update_ref(&r, &["update-ref", &good_tag, &stamped.to_hex()]);
         r.run(&["fsck"], 0);
-        assert!(r.repo.as_ref().unwrap().cmd().args(["update-ref", &bad_tag, &stamped.to_hex()]).status().unwrap().success());
+        update_ref(&r, &["update-ref", &bad_tag, &stamped.to_hex()]);
         r.run(&["fsck"], 2);
-        assert!(r.repo.as_ref().unwrap().cmd().args(["update-ref", "-d", &bad_tag]).status().unwrap().success());
+        update_ref(&r, &["update-ref", "-d", &bad_tag]);
         let book = r.dir.join("book");
         let seed = format!("# git-bolt-notebook-v1\ncommit\t{}\t{root_d}\n", stamped.to_hex());
         std::fs::write(&book, seed).unwrap();
@@ -322,7 +325,7 @@ fn submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout() {
         let mut s = VerifySession::new(false);
         assert_eq!(r.status(one, &mut s), CommitmentStatus::Verified);
         assert_eq!(r.status(two, &mut s), CommitmentStatus::Verified);
-        assert_ne!(s.links(&one).unwrap().tree_digest, s.links(&two).unwrap().tree_digest);
+        assert_ne!(s.links(&one).unwrap().tree_digest(), s.links(&two).unwrap().tree_digest());
         let report = r.check(two, 0);
         let (historical, links) = report.split_once("\"v3\":").unwrap();
         assert!(historical.contains("\"asserted_blake3_gitlinks\": 0") && links.contains("\"asserted_blake3_gitlinks\": 1"));
@@ -410,7 +413,98 @@ fn actual_subtrees_and_direct_refs_are_in_scope_but_unknown_names_are_not() {
     let other = r.write(&[], &format!("bolt-links blake3-v3 sha1 t={}:{}", blob.to_hex(), "d".repeat(64)), "other");
     r.run(&["check", &other.to_hex()], 0);
     for (name, oid) in [("refs/heads/main", other), ("refs/tags/z", blob)] {
-        assert!(r.repo.as_ref().unwrap().cmd().args(["update-ref", name, &oid.to_hex()]).status().unwrap().success());
+        assert!(
+            r.repo
+                .as_ref()
+                .unwrap()
+                .cmd()
+                .env("HOME", &r.dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["update-ref", name, &oid.to_hex()])
+                .status()
+                .unwrap()
+                .success()
+        );
     }
     assert!(r.run(&["fsck"], 1).contains("object kind mismatch"));
+}
+
+#[test]
+fn shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes() {
+    let mut r = TestRepo::new("sha1");
+    let root = r.root;
+    let child = r.write(&[root], "", "child");
+    let stamped_child = r.stamp(child);
+    // Legacy stale commit (bolt-tree points to a different tree OID) atop the same parent.
+    let wrong_tree = "1".repeat(40);
+    let legacy_stale = r.write(&[root], &format!("bolt-tree blake3 {wrong_tree} {}\nbolt-parent blake3 {}", "a".repeat(64), "b".repeat(64)), "legacy stale");
+    std::fs::write(r.dir.join(".git/shallow"), format!("{}\n{}\n", stamped_child.to_hex(), legacy_stale.to_hex())).unwrap();
+
+    // Current v3 tip at a shallow boundary prints "partial", NOT "stale".
+    let v3_human = r.run(&["check", &stamped_child.to_hex()], 0);
+    assert!(v3_human.contains("UNVERIFIED (partial)") && v3_human.contains("status:  partial"), "{v3_human}");
+    let v3_json = r.run(&["check", &stamped_child.to_hex(), "--json"], 0);
+    assert!(v3_json.contains("\"status\": \"partial\""), "{v3_json}");
+
+    // Genuinely stale legacy commit at a shallow boundary MUST still print "stale", NEVER "partial"!
+    let stale_human = r.run(&["check", &legacy_stale.to_hex()], 0);
+    assert!(stale_human.contains("UNVERIFIED (stale)") && stale_human.contains("status:  stale"), "{stale_human}");
+    assert!(!stale_human.contains("partial"), "legacy stale commit mislabeled as partial: {stale_human}");
+
+    // Typed exit codes: detached `bolt-links t=` contradiction against a direct standalone tree ref
+    // must exit 2 in BOTH `fsck` and `scan` (no string scraping!).
+    std::fs::remove_file(r.dir.join(".git/shallow")).unwrap();
+    let blob = r.repo.as_ref().unwrap().hash_object_write_oid(ObjKind::Blob, b"tree-target").unwrap();
+    let mut tree_raw = b"100644 f\0".to_vec();
+    tree_raw.extend_from_slice(blob.as_bytes());
+    let direct_tree = r.repo.as_ref().unwrap().hash_object_write_oid(ObjKind::Tree, &tree_raw).unwrap();
+    let liar = r.write(&[], &format!("bolt-links blake3-v3 sha1 t={}:{}", direct_tree.to_hex(), "e".repeat(64)), "liar");
+    for (name, oid) in [("refs/heads/main", liar), ("refs/trees/direct", direct_tree)] {
+        assert!(
+            r.repo
+                .as_ref()
+                .unwrap()
+                .cmd()
+                .env("HOME", &r.dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["update-ref", name, &oid.to_hex()])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(r.run(&["fsck"], 2).contains("bolt-links t mismatch"));
+    let nb = r.dir.join("nb.tsv");
+    let scan_out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+        .args(["scan", "--notebook"])
+        .arg(&nb)
+        .current_dir(&r.dir)
+        .env("HOME", &r.dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert_eq!(scan_out.status.code(), Some(2), "standalone tree contradiction must exit 2: {}", String::from_utf8_lossy(&scan_out.stderr));
+
+    // A non-collision policy/IO error whose path literally contains "DIGEST MISMATCH" and
+    // "COLLISION DETECTED" must exit 1, NOT 2 (proving CliErr uses typed BoltError, not string matching).
+    let bogus_nb = r.dir.join("COLLISION DETECTED DIGEST MISMATCH.tsv");
+    std::fs::write(&bogus_nb, "not a valid header\n").unwrap();
+    let clean = r.stamp(root);
+    for args in [&["update-ref", "refs/heads/main", &clean.to_hex()][..], &["update-ref", "-d", "refs/trees/direct"][..]] {
+        assert!(r.repo.as_ref().unwrap().cmd().env("HOME", &r.dir).env("GIT_CONFIG_NOSYSTEM", "1").args(args).status().unwrap().success());
+    }
+    let bad_nb_out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+        .args(["scan", "--notebook"])
+        .arg(&bogus_nb)
+        .current_dir(&r.dir)
+        .env("HOME", &r.dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_nb_out.status.code(),
+        Some(1),
+        "malformed notebook path containing collision text must exit 1: {}",
+        String::from_utf8_lossy(&bad_nb_out.stderr)
+    );
 }

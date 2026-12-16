@@ -10,10 +10,10 @@ mod continuity;
 pub(crate) use continuity::HookMerge;
 
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
-use crate::chain::{VerifySession, peel_target_oid};
+use crate::chain::{VerifySession, peel_target_oid, verify_ref_commit_in_session};
+use crate::error::BoltError;
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind};
 use crate::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
-use crate::hooks::verify_ref_commit_in_session;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -271,6 +271,12 @@ impl std::fmt::Display for Collision {
     }
 }
 
+impl From<Collision> for BoltError {
+    fn from(c: Collision) -> Self {
+        Self::collision(c.to_string())
+    }
+}
+
 /// Summary of a clean `scan_repo` pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanReport {
@@ -502,7 +508,7 @@ impl Notebook {
         self.write_validated(path)
     }
 
-    fn merge_iter(&mut self, observed: impl IntoIterator<Item = (ObjKind, GitOid, B3Digest)>) -> Result<(usize, usize), String> {
+    fn merge_iter(&mut self, observed: impl IntoIterator<Item = (ObjKind, GitOid, B3Digest)>) -> Result<(usize, usize), BoltError> {
         let mut collisions: Vec<String> = Vec::new();
         let mut staged: BTreeMap<GitOid, (ObjKind, B3Digest)> = BTreeMap::new();
         let mut matched = 0usize;
@@ -527,7 +533,7 @@ impl Notebook {
         if !collisions.is_empty() {
             collisions.sort();
             collisions.dedup();
-            return Err(collisions.join("\n"));
+            return Err(BoltError::collision(collisions.join("\n")));
         }
         let added = staged.len();
         self.entries.extend(staged);
@@ -538,7 +544,7 @@ impl Notebook {
     /// conflicts and cross-type Git OID collisions); on any collision return `Err` without
     /// mutating `self`. Returns `(added, matched)` on success.
     pub fn merge_observations(&mut self, observed: &[(ObjKind, GitOid, B3Digest)]) -> Result<(usize, usize), String> {
-        self.merge_iter(observed.iter().copied())
+        self.merge_iter(observed.iter().copied()).map_err(String::from)
     }
 
     /// Reload the latest on-disk notebook (single `.tsv` file OR 256-way sharded
@@ -549,10 +555,18 @@ impl Notebook {
     /// `.tsv`, or `<dir>/.notebook.lock` for sharded directories — 1 FD max); when `read_only`
     /// is true, creates no lockfiles so verification works on read-only mounts.
     pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), String> {
+        Self::merge_and_save_locked_typed(path, observed, read_only).map_err(String::from)
+    }
+
+    pub(crate) fn merge_and_save_locked_typed(
+        path: &Path,
+        observed: &[(ObjKind, GitOid, B3Digest)],
+        read_only: bool,
+    ) -> Result<(usize, usize, usize), BoltError> {
         let single_file = Self::is_single_file_path(path);
         let _lock = if read_only { None } else { Some(Self::write_lock(path, single_file)?) };
         let prepared = Self::prepare_merge(path, single_file, observed, read_only)?;
-        if read_only { Ok(prepared.counts) } else { continuity::append(path, single_file, prepared) }
+        if read_only { Ok(prepared.counts) } else { continuity::append(path, single_file, prepared).map_err(BoltError::policy) }
     }
 
     fn write_lock(path: &Path, single_file: bool) -> Result<FileLock, String> {
@@ -560,7 +574,7 @@ impl Notebook {
         if single_file { FileLock::acquire(path).map_err(with_notebook_hint) } else { FileLock::acquire(&path.join("notebook")).map_err(with_notebook_hint) }
     }
 
-    fn prepare_merge(path: &Path, single_file: bool, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<PreparedMerge, String> {
+    fn prepare_merge(path: &Path, single_file: bool, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<PreparedMerge, BoltError> {
         let targets: Vec<(PathBuf, Vec<(ObjKind, GitOid, B3Digest)>)> = if single_file {
             vec![(path.to_path_buf(), observed.to_vec())]
         } else {
@@ -577,11 +591,12 @@ impl Notebook {
         let mut dirty: Vec<(PathBuf, Notebook)> = Vec::new();
         let (mut total_added, mut total_matched, mut total_persisted) = (0usize, 0usize, 0usize);
         let mut all_errors: Vec<String> = Vec::new();
+        let mut saw_collision = false;
 
         for (target_path, items) in targets {
             let mut nb = Self::load(&target_path)?;
             let before = nb.len();
-            match nb.merge_observations(&items) {
+            match nb.merge_iter(items) {
                 Ok((added, matched)) => {
                     total_added += added;
                     total_matched += matched;
@@ -591,11 +606,15 @@ impl Notebook {
                         dirty.push((target_path, nb));
                     }
                 }
-                Err(err) => all_errors.push(err),
+                Err(err) => {
+                    saw_collision |= err.is_collision();
+                    all_errors.push(err.message);
+                }
             }
         }
         if !all_errors.is_empty() {
-            return Err(all_errors.join("\n"));
+            let msg = all_errors.join("\n");
+            return Err(if saw_collision { BoltError::collision(msg) } else { BoltError::policy(msg) });
         }
         Ok(PreparedMerge { counts: (total_added, total_matched, total_persisted), dirty })
     }
@@ -616,13 +635,13 @@ fn read_fetch_head_oids(repo: &GitRepo) -> Result<Vec<GitOid>, String> {
         .collect())
 }
 
-fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(ScanReport, Vec<(ObjKind, GitOid, B3Digest)>), String> {
-    let mut refs = crate::hooks::refs_with_detached_head(repo, allow_shallow)?;
+fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(ScanReport, Vec<(ObjKind, GitOid, B3Digest)>), BoltError> {
+    let mut refs = repo.refs_with_detached_head(allow_shallow)?;
     for oid in read_fetch_head_oids(repo)? {
         match repo.object_info_oid(&oid) {
             Ok(_) => refs.push(("FETCH_HEAD".to_owned(), oid)),
             Err(e) if e.kind == StoreErrorKind::Missing => continue,
-            Err(e) => return Err(format!("inspect FETCH_HEAD object {}: {}", oid.to_hex(), e.message)),
+            Err(e) => return Err(BoltError::policy(format!("inspect FETCH_HEAD object {}: {}", oid.to_hex(), e.message))),
         }
     }
 
@@ -633,16 +652,16 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
     for (refname, oid) in &refs {
         let safe_ref = sanitize_for_tty(refname);
         let pin = if refname == "FETCH_HEAD" { None } else { extract_blake3_pin_from_refname(refname)? };
-        let (target_kind, target_oid) = peel_target_oid(repo, oid, |_| Ok(())).map_err(|e| format!("scan ref {safe_ref}: {}", e.message))?;
+        let (target_kind, target_oid) = peel_target_oid(repo, oid, |_| Ok(())).map_err(|e| BoltError::from(e).prefix(format_args!("scan ref {safe_ref}")))?;
         match target_kind {
             ObjKind::Commit => {
                 let _ = verify_ref_commit_in_session(repo, &ctx, &safe_ref, &target_oid, pin.as_ref(), true, &mut session)?;
             }
             ObjKind::Tree | ObjKind::Blob => {
                 if pin.is_some() {
-                    return Err(format!("ref {safe_ref}: pins a BLAKE3 commit digest but points to a {}", target_kind.as_str()));
+                    return Err(BoltError::policy(format!("ref {safe_ref}: pins a BLAKE3 commit digest but points to a {}", target_kind.as_str())));
                 }
-                session.standalone(repo, &ctx, target_kind, &target_oid).map_err(|e| format!("scan {} ref {safe_ref}: {e}", target_kind.as_str()))?;
+                session.standalone(repo, &ctx, target_kind, &target_oid).map_err(|e| e.prefix(format_args!("scan {} ref {safe_ref}", target_kind.as_str())))?;
             }
             ObjKind::Tag => continue,
         }
@@ -677,16 +696,22 @@ pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: boo
     Ok(ScanReport { added, matched, total_entries: notebook.len(), ..report })
 }
 
+/// Concurrency-safe scan + locked merge-and-persist against `notebook_path`,
+/// returning typed [`BoltError`] so callers distinguish collisions without string scraping.
+pub fn scan_repo_to_path_typed(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, BoltError> {
+    let (report, observed) = collect_repo_digests(repo, allow_shallow)?;
+    let (added, matched, merged_total) = Notebook::merge_and_save_locked_typed(notebook_path, &observed, read_only)?;
+    let total_entries =
+        if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path).unwrap_or(merged_total) };
+    Ok(ScanReport { added, matched, total_entries, ..report })
+}
+
 /// Concurrency-safe scan + locked merge-and-persist against `notebook_path`.
 /// Reloads the latest on-disk notebook under an exclusive lock before saving so
 /// concurrent `git bolt watch` / `fetch` / `scan` processes can never lose updates
 /// or miss a collision race.
 pub fn scan_repo_to_path(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, String> {
-    let (report, observed) = collect_repo_digests(repo, allow_shallow)?;
-    let (added, matched, merged_total) = Notebook::merge_and_save_locked(notebook_path, &observed, read_only)?;
-    let total_entries =
-        if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path).unwrap_or(merged_total) };
-    Ok(ScanReport { added, matched, total_entries, ..report })
+    scan_repo_to_path_typed(repo, notebook_path, allow_shallow, read_only).map_err(String::from)
 }
 
 #[cfg(test)]

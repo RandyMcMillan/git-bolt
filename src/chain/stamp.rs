@@ -1,32 +1,24 @@
 //! The only stamp writer. Historical overlays are read and checked, never emitted.
 
 use super::cache::DigestCache;
-use super::hash::{compute_tree_digest_oid, resolve_local_gitlinks_cached};
-use super::links::Evidence;
-use super::parse::{BoltHeaderAlgo, ChainError, CommitClassOid, parse_commit_detailed, split_bolt_header};
+use super::hash::{GitlinkLookup, compute_tree_digest_with_lookup, resolve_v3_gitlinks_cached};
+use super::links::{Evidence, LinkRecord};
+use super::parse::{BoltHeaderAlgo, ChainError, ParseView, parse_commit_detailed, split_bolt_header};
 use super::verify::verify_tip;
 use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map};
-use crate::canonical::{B3Digest, ContextKeys, HeaderBlocks, LINKS_TOKEN, has_gpgsig_header, is_links_header, join_header_body, split_header_body};
+use crate::canonical::{B3Digest, ContextKeys, H3Digest, HeaderBlocks, has_gpgsig_header, is_links_header, join_header_body, split_header_body};
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, parse_commit_tree_and_parents_oid};
-use crate::hex::to_hex;
-use std::fmt::Write;
 
 fn owned_header(line: &[u8]) -> bool {
     is_links_header(line) || matches!(split_bolt_header(line), Some((_, BoltHeaderAlgo::Blake3(_))))
 }
 
-/// Encode precomputed H3 link measurements. This low-level formatter cannot
-/// verify measurements; use [`add_blake3_headers_to_commit_oid_typed`] to stamp.
-pub fn try_insert_bolt_headers_oid(
-    raw: &[u8],
-    tree: &GitOid,
-    tree_digest: &B3Digest,
-    parent_digests: &[B3Digest],
-    gitlinks: &GitlinkOidMap,
-) -> Result<Vec<u8>, ChainError> {
-    let fmt = tree.format();
-    let (actual, parents) = parse_commit_tree_and_parents_oid(raw, fmt).map_err(ChainError::malformed)?;
-    if &actual != tree || parents.len() != parent_digests.len() || gitlinks.keys().any(|id| id.format() != fmt) {
+/// Insert one validated [`LinkRecord`] into an unsigned raw commit, replacing any
+/// recognized prior `blake3` or `blake3-v3` stamp while preserving unrelated headers.
+pub fn insert_link_record(raw: &[u8], record: &LinkRecord) -> Result<Vec<u8>, ChainError> {
+    let fmt = record.format();
+    let (actual_tree, actual_parents) = parse_commit_tree_and_parents_oid(raw, fmt).map_err(ChainError::malformed)?;
+    if actual_tree != record.tree().0 || !record.parents().iter().map(|p| p.0).eq(actual_parents.iter().copied()) {
         return Err(ChainError::malformed("measurements do not describe this commit's native links"));
     }
     if has_gpgsig_header(raw) {
@@ -46,34 +38,45 @@ pub fn try_insert_bolt_headers_oid(
     }
     // Keep a single trailing LF on a body-less input out of the header payload.
     let at = insert_at.unwrap_or_else(|| chunks.len() - usize::from(body.is_none() && chunks.last().is_some_and(|l| l.is_empty())));
-    let mut line = format!("bolt-links {LINKS_TOKEN} {} t={}:{}", fmt.as_str(), tree.to_hex(), to_hex(tree_digest));
-    let pairs = parents.len().saturating_add(gitlinks.len());
-    let line_bytes = line.len().saturating_add(pairs.saturating_mul(fmt.hex_len() + 68));
     let existing = chunks.iter().map(|l| l.len() + 1).sum::<usize>() + body.map_or(0, |b| b.len() + 2);
-    if existing.saturating_add(line_bytes) > MAX_METADATA_OBJECT_BYTES {
+    if existing.saturating_add(record.encoded_len()) > MAX_METADATA_OBJECT_BYTES {
         return Err(ChainError::malformed("stamped commit exceeds metadata limit"));
     }
-    for (id, d) in parents.iter().zip(parent_digests) {
-        write!(line, " p={}:{}", id.to_hex(), to_hex(d)).unwrap();
-    }
-    for (id, d) in gitlinks {
-        write!(line, " g={}:{}", id.to_hex(), to_hex(d)).unwrap();
-    }
+    let line = record.encode();
     chunks.insert(at, line.as_bytes());
     let out = join_header_body(&chunks, body);
-    let mut records = Vec::new();
-    let parsed = parse_commit_detailed(out, fmt, Some(&mut records)).map_err(|(e, _)| e)?;
+    let (parsed, records) = parse_commit_detailed(out, fmt, ParseView::Both).map_err(|(e, _)| e)?;
     if !matches!(records.as_slice(), [one] if one.matches(&parsed)) {
         return Err(ChainError::malformed("invalid bolt-links output"));
     }
     Ok(parsed.raw)
 }
 
+/// Encode precomputed H3 link measurements. Prefer [`insert_link_record`] with typed
+/// [`H3Digest`] values, or [`add_blake3_headers_to_commit_oid_typed`] to derive and stamp.
+pub fn try_insert_bolt_headers_oid(
+    raw: &[u8],
+    tree: &GitOid,
+    tree_digest: &B3Digest,
+    parent_digests: &[B3Digest],
+    gitlinks: &GitlinkOidMap,
+) -> Result<Vec<u8>, ChainError> {
+    let fmt = tree.format();
+    let (_, parents) = parse_commit_tree_and_parents_oid(raw, fmt).map_err(ChainError::malformed)?;
+    if parents.len() != parent_digests.len() {
+        return Err(ChainError::malformed("measurements do not describe this commit's native links"));
+    }
+    let parent_pairs = parents.into_iter().zip(parent_digests).map(|(id, &d)| (id, H3Digest::from_bytes(d))).collect();
+    let gl = gitlinks.iter().map(|(&id, &d)| (id, H3Digest::from_bytes(d))).collect();
+    let record = LinkRecord::new((*tree, H3Digest::from_bytes(*tree_digest)), parent_pairs, gl)?;
+    insert_link_record(raw, &record)
+}
+
 /// Source-compatible, **v3-only** byte formatter. This is not a verifier.
 /// Parent and submodule values MUST be H3, for example from `verify_commit_v3_oid`,
 /// NOT `compute_commit_digest_oid` or an old `blake3:` expectation. Invalid or
 /// signed inputs are unchanged. Prefer [`add_blake3_headers_to_commit_oid_typed`]
-/// to derive all measurements, or [`try_insert_bolt_headers_oid`] for diagnostics.
+/// to derive all measurements, or [`insert_link_record`] for typed formatting.
 pub fn insert_bolt_headers_oid(raw: &[u8], tree: &GitOid, td: &B3Digest, parents: &[B3Digest], gitlinks: &GitlinkOidMap) -> Vec<u8> {
     try_insert_bolt_headers_oid(raw, tree, td, parents, gitlinks).unwrap_or_else(|_| raw.to_vec())
 }
@@ -91,7 +94,7 @@ pub(crate) enum StampOutcome {
     Stamped {
         new_oid: GitOid,
         b3_commit: B3Digest,
-        h3: B3Digest,
+        h3: H3Digest,
         resigned: bool,
     },
 }
@@ -124,8 +127,7 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
         return Ok(StampOutcome::Unchanged);
     }
     let fmt = repo.object_format;
-    let mut records = Vec::new();
-    let parsed = parse_commit_detailed(raw, fmt, Some(&mut records)).map_err(|(err, _)| err)?;
+    let (parsed, records) = parse_commit_detailed(raw, fmt, ParseView::Both).map_err(|(err, _)| err)?;
     let ctx = ContextKeys::new();
     // A syntactically current record is not a verified record. Check even
     // apparently stale candidates before replacing any existing evidence.
@@ -145,7 +147,7 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     if prior.verified() {
         return Ok(StampOutcome::Unchanged);
     }
-    if prior.ambiguous {
+    if prior.is_ambiguous() {
         return Err(ChainError::malformed("ambiguous gitlink context"));
     }
     let stripped = if has_gpgsig_header(&parsed.raw) {
@@ -160,20 +162,17 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     } else {
         None
     };
-    let mut parents = Vec::with_capacity(parsed.parents.len());
-    for id in &parsed.parents {
-        let d = cache.get_verified(id).and_then(|p| p.links.digest).ok_or_else(|| {
+    let mut parent_pairs = Vec::with_capacity(parsed.parents.len());
+    for &id in &parsed.parents {
+        let d = cache.get_verified(&id).and_then(|p| p.links.digest).ok_or_else(|| {
             let reason = format!("cannot fully measure parent {}", id.to_hex());
             if input.shallow_boundary_hit { ChainError::shallow_boundary(reason) } else { ChainError::incomplete(reason) }
         })?;
-        parents.push(d);
+        parent_pairs.push((id, d));
     }
     let empty = GitlinkOidMap::new();
-    let legacy = match &parsed.class {
-        CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
-        _ => &empty,
-    };
-    let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, cache, Some(legacy))?;
+    let legacy = parsed.class.legacy_gitlinks().unwrap_or(&empty);
+    let gitlinks = resolve_v3_gitlinks_cached(repo, &ctx, &parsed.tree, cache, legacy)?;
     for r in records.iter().filter(|r| r.tree.0 == parsed.tree) {
         for (id, expected) in &r.gitlinks {
             let actual = gitlinks.get(id).ok_or_else(|| ChainError::incomplete(format!("cannot reverify submodule {}", id.to_hex())))?;
@@ -182,9 +181,10 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
             }
         }
     }
-    let tree = compute_tree_digest_oid(repo, &ctx, &parsed.tree, &gitlinks, cache)?;
+    let (tree_bytes, _) = compute_tree_digest_with_lookup(repo, &ctx, &parsed.tree, GitlinkLookup::H3(&gitlinks), cache)?;
+    let record = LinkRecord::new((parsed.tree, H3Digest::from_bytes(tree_bytes)), parent_pairs, gitlinks)?;
     let base = stripped.as_ref().map_or(parsed.raw.as_slice(), |s| &s.unsigned_raw);
-    let unsigned = try_insert_bolt_headers_oid(base, &parsed.tree, &tree, &parents, &gitlinks)?;
+    let unsigned = insert_link_record(base, &record)?;
     let resigned = stripped.is_some();
     let final_bytes = if let Some(original) = stripped {
         match crate::sign::resign_payload(repo, &original, &unsigned).and_then(|armor| crate::sign::attach_gpgsig_header(&unsigned, &armor, fmt)) {

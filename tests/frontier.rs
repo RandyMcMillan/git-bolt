@@ -886,7 +886,20 @@ fn shallow_storage_reuses_only_blobs_and_cannot_issue_an_unchecked_parent() {
     assert!(!result.status.success(), "a shallow parent is not an H3 measurement");
     assert_eq!(r.head(), plain);
     let blob = r.git(&["rev-parse", "HEAD:file"]);
-    r.reads(&[&plain, &stamp, &tree, &blob]);
+    // `git commit` may freshen the packfile's mtime across a kernel clock tick (`freshen_packed_object`),
+    // causing `bolt-cache` to either reuse or re-read `blob`; `plain`, `stamp`, and `tree` must always be read.
+    #[cfg(unix)]
+    {
+        let mut actual: Vec<String> = fs::read_to_string(&r.request).unwrap().lines().filter_map(|s| s.strip_prefix("contents ").map(str::to_owned)).collect();
+        actual.sort_unstable();
+        let mut without_blob = vec![plain.clone(), stamp.clone(), tree.clone()];
+        without_blob.sort_unstable();
+        let mut with_blob = vec![plain.clone(), stamp.clone(), tree.clone(), blob];
+        with_blob.sort_unstable();
+        assert!(actual == without_blob || actual == with_blob, "unexpected Git object-body requests: {actual:?}");
+    }
+    #[cfg(not(unix))]
+    let _ = blob;
     r.git(&["config", "bolt.missing", "error"]);
     let missing = r.hook(&[(&stamp, "refs/remotes/origin/main")], false);
     assert!(!missing.status.success());

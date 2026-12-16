@@ -383,9 +383,9 @@ impl Sources {
     }
 }
 
-fn store(common: &Path, fmt: ObjectFormat, shallow: bool, budget: LooseBudget) -> Option<StoreFiles> {
-    // Never accept a commit cut if the shallow file appeared after open.
-    if !shallow && common.join("shallow").try_exists().ok()? {
+fn store(common: &Path, fmt: ObjectFormat, budget: LooseBudget) -> Option<StoreFiles> {
+    // Never accept a commit cut if a shallow boundary exists.
+    if common.join("shallow").try_exists().ok()? {
         return None;
     }
     StoreFiles::scan(common, fmt, budget)
@@ -415,7 +415,6 @@ impl Mark {
 pub(crate) struct Frontier {
     common: PathBuf,
     fmt: ObjectFormat,
-    shallow: bool,
     budget: LooseBudget,
     seal: Seal,
     sources: Sources,
@@ -474,7 +473,7 @@ impl Frontier {
             super::Scope::Notebook => LooseBudget::all(MAX_LOOSE),
             super::Scope::Storage => LooseBudget { scan: MAX_LOOSE_SCAN, retain: MAX_LOOSE },
         };
-        let files = store(common, fmt, shallow, budget)?;
+        let files = store(common, fmt, budget)?;
         // Only a covered generation may omit observations. A stamp or a
         // Notebook-disabled update needs storage evidence alone.
         if reuse
@@ -488,13 +487,12 @@ impl Frontier {
             let changed = seal.packs != old.packs
                 || (scope == super::Scope::Notebook && seal.loose != old.loose)
                 || (cutoff != old.cutoff && old.loose.values().any(|(p, _)| !old.cutoff.stable(*p) && cutoff.stable(*p)));
-            return Some(Self { common: common.clone(), fmt, shallow, budget, seal, sources, changed, prior: mark, used: false, catalog, new_loose });
+            return Some(Self { common: common.clone(), fmt, budget, seal, sources, changed, prior: mark, used: false, catalog, new_loose });
         }
         let (seal, sources) = Seal::capture(common, &files, cutoff, None)?;
         Some(Self {
             common: common.clone(),
             fmt,
-            shallow,
             budget,
             seal,
             sources,
@@ -517,9 +515,6 @@ impl Frontier {
             return None;
         }
         let fact = self.catalog.lookup(&self.common, oid)?;
-        if self.shallow && !matches!(fact, Fact::Tree(..) | Fact::Blob(_)) {
-            return None;
-        }
         self.used = true;
         Some(fact)
     }
@@ -527,14 +522,14 @@ impl Frontier {
     /// Under the Notebook lock, never enroll packs or open pack views.
     /// A concurrent change can be checked by a fresh walk outside the lock.
     pub(crate) fn current(&self) -> bool {
-        store(&self.common, self.fmt, self.shallow, self.budget).is_some_and(|files| self.seal.still_same(&self.common, &files))
+        store(&self.common, self.fmt, self.budget).is_some_and(|files| self.seal.still_same(&self.common, &files))
     }
 
     /// The new loose commit must not change any earlier resolution.
     pub(crate) fn after_stamp(&mut self) -> bool {
         // The output may be the first file over either input limit.
         let budget = LooseBudget { scan: self.budget.scan + 1, retain: self.budget.retain + 1 };
-        let Some(files) = store(&self.common, self.fmt, self.shallow, budget) else {
+        let Some(files) = store(&self.common, self.fmt, budget) else {
             return false;
         };
         if self.seal.still_same(&self.common, &files) {
@@ -557,7 +552,7 @@ impl Frontier {
             return None;
         }
         drop(self.sources);
-        let mut facts = facts.filter(|(_, f)| !self.shallow || matches!(f, Fact::Tree(..) | Fact::Blob(_))).peekable();
+        let mut facts = facts.peekable();
         if facts.peek().is_none() {
             if !self.changed && self.prior == book {
                 return Some(());
@@ -590,7 +585,7 @@ impl Frontier {
         buf.extend_from_slice(&checksum);
         if buf.len() as u64 > MAX_MANIFEST
             || self.seal.loose.len() > MAX_LOOSE
-            || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.shallow, self.budget)?)
+            || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?)
         {
             return None;
         }

@@ -1,22 +1,18 @@
 //! Re-signing support for locally created signed commits (`bolt.resign`, enabled by default).
 //!
-//! Stock Git signs commits before `post-commit` runs, so adding `bolt-*` headers requires
-//! stripping `gpgsig`, inserting the `bolt-tree` / `bolt-parent` / `bolt-gitlink` headers,
-//! and re-signing the updated commit payload with Git's configured signing backend
-//! (`gpg.format` = `ssh`, `openpgp`, or `x509`). The resulting `gpgsig` binds the 256-bit
-//! BLAKE3 headers too, while `b3_commit` remains invariant under `gpgsig`.
+//! Stock Git signs commits before `post-commit` runs, so adding a `bolt-links` header requires
+//! stripping `gpgsig` / `gpgsig-sha256`, inserting the v3 `bolt-links` line, and re-signing
+//! the updated commit payload with Git's configured signing backend (`gpg.format` = `ssh`,
+//! `openpgp`, or `x509`). The resulting signature binds the `bolt-links` header bytes too,
+//! while canonical commit digests remain invariant under `gpgsig`.
 
 use crate::canonical::{HeaderBlocks, join_header_body, split_header_body};
-use crate::git::{GitRepo, ObjectFormat};
+use crate::git::{GitRepo, ObjectFormat, TempDirGuard};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SigFormat {
@@ -306,35 +302,16 @@ fn split_git_cmdline(s: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-/// RAII exclusive `0o700` temporary signing directory, removed automatically on drop (unwind-safe).
-struct PrivateTempDir(PathBuf);
+/// RAII exclusive `0o700` temporary signing directory beneath `repo.git_dir`.
+struct PrivateTempDir(TempDirGuard);
 
 impl PrivateTempDir {
     fn new(git_dir: &Path) -> Result<Self, String> {
-        let pid = std::process::id();
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        let builder = {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut builder = builder;
-            builder.mode(0o700);
-            builder
-        };
-        for _ in 0..32 {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = git_dir.join(format!("bolt-resign-{pid}-{seq}-{nanos}"));
-            match builder.create(&dir) {
-                Ok(()) => return Ok(Self(dir)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("create temp signing dir: {e}")),
-            }
-        }
-        Err("could not allocate unique temp signing dir".into())
+        TempDirGuard::create_in(git_dir, "resign").map(Self)
     }
 
     fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        self.0.path().join(name)
     }
 
     fn write_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -353,12 +330,6 @@ impl PrivateTempDir {
 
     fn write_sig(&self, label: &str, armor: &str) -> Result<PathBuf, String> {
         self.write_file(&format!("{label}.sig"), format!("{}\n", normalize_armor(armor)).as_bytes())
-    }
-}
-
-impl Drop for PrivateTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

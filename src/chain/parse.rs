@@ -15,6 +15,15 @@ pub enum CommitClassOid {
     Unsupported,
 }
 
+impl CommitClassOid {
+    pub(super) fn legacy_gitlinks(&self) -> Option<&GitlinkOidMap> {
+        match self {
+            Self::Carrying { gitlinks, .. } => Some(gitlinks),
+            _ => None,
+        }
+    }
+}
+
 /// Format-aware parsed Git commit (`Sha1` or `Sha256`).
 #[derive(Clone, Debug)]
 pub struct ParsedCommitOid {
@@ -269,25 +278,26 @@ fn classify_parsed_commit(
     Ok((tree, parents, class))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParseView {
+    Historical,
+    Both,
+}
+
 /// Parse a raw commit's `tree`, `parent`, and `bolt-*` headers for `fmt`; on failure, still
 /// finishes collecting any valid unknown companion algorithm tokens alongside the first [`ChainError`].
-pub(super) fn parse_commit_detailed(
-    raw: Vec<u8>,
-    fmt: ObjectFormat,
-    mut records: Option<&mut Vec<LinkRecord>>,
-) -> Result<ParsedCommitOid, (ChainError, Vec<String>)> {
+pub(super) fn parse_commit_detailed(raw: Vec<u8>, fmt: ObjectFormat, view: ParseView) -> Result<(ParsedCommitOid, Vec<LinkRecord>), (ChainError, Vec<String>)> {
     let tree_parents = parse_commit_tree_and_parents_oid(&raw, fmt);
     let (header_bytes, _) = split_header_body(&raw);
     let mut st = BoltHeaderState::default();
+    let mut records = Vec::new();
     let mut first_bolt_err: Option<ChainError> = None;
 
     for b in HeaderBlocks::new(header_bytes) {
         let Some(line) = b.first else { continue };
         let continued = b.raw.len() != line.len();
-        let result = if let Some(out) = records.as_deref_mut()
-            && line.starts_with(b"bolt-links")
-        {
-            links::parse_line(line, continued, out, &mut st.unknown_algos)
+        let result = if view == ParseView::Both && line.starts_with(b"bolt-links") {
+            links::parse_line(line, continued, &mut records, &mut st.unknown_algos)
         } else {
             parse_bolt_header_line(line, continued, fmt, &mut st)
         };
@@ -298,7 +308,7 @@ pub(super) fn parse_commit_detailed(
 
     let unknown_algorithms: Vec<String> = std::mem::take(&mut st.unknown_algos).into_iter().collect();
     match classify_parsed_commit(tree_parents, first_bolt_err, st, !unknown_algorithms.is_empty()) {
-        Ok((tree, parents, class)) => Ok(ParsedCommitOid { raw, tree, parents, class, unknown_algorithms }),
+        Ok((tree, parents, class)) => Ok((ParsedCommitOid { raw, tree, parents, class, unknown_algorithms }, records)),
         Err(e) => Err((e, unknown_algorithms)),
     }
 }
@@ -317,15 +327,13 @@ pub fn parse_link_records(raw: &[u8]) -> Result<Vec<LinkRecord>, ChainError> {
 
 /// H1 calculations must see the literal historical view even of a mixed commit.
 pub(super) fn parse_historical(raw: Vec<u8>, fmt: ObjectFormat) -> Result<ParsedCommitOid, ChainError> {
-    parse_commit_detailed(raw, fmt, None).map_err(|(e, _)| e)
+    parse_commit_detailed(raw, fmt, ParseView::Historical).map(|(p, _)| p).map_err(|(e, _)| e)
 }
 
 /// Validate both families in one pass. The first result retains the legacy
 /// positional H1 fields; the second contains all named H3 records.
 pub fn parse_commit_links_oid(raw: Vec<u8>, fmt: ObjectFormat) -> Result<(ParsedCommitOid, Vec<LinkRecord>), ChainError> {
-    let mut records = Vec::new();
-    let parsed = parse_commit_detailed(raw, fmt, Some(&mut records)).map_err(|(e, _)| e)?;
-    Ok((parsed, records))
+    parse_commit_detailed(raw, fmt, ParseView::Both).map_err(|(e, _)| e)
 }
 
 /// Historical structural view. Never put H3 parent measurements in H1 slots.

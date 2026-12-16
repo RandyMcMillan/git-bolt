@@ -133,7 +133,7 @@ fn rejected_fetch_never_persists_disk_cache() {
     let head = repo.rev_parse("HEAD").unwrap();
     let (_, raw_head) = repo.read_object(&head).unwrap();
     let parsed = parse_commit(raw_head.clone()).unwrap();
-    let expected_parents: Vec<_> = git_bolt::chain::parse_link_records(&raw_head).unwrap()[0].parents().iter().map(|p| p.1).collect();
+    let expected_parents: Vec<_> = git_bolt::chain::parse_link_records(&raw_head).unwrap()[0].parents().iter().map(|p| *p.1.as_bytes()).collect();
     let forged_bytes = insert_bolt_headers(&raw_head, &parsed.tree, &[0xaa; 32], &expected_parents, &GitlinkMap::new());
     let forged_oid = repo.hash_object_write(ObjKind::Commit, &forged_bytes).unwrap();
 
@@ -362,7 +362,7 @@ fn cached_subtree_with_submodule_still_resolves_bolt_gitlink() {
     let rep = verify_commit_chain(&mut super_repo, &ctx, &s2, None, true, false).unwrap();
     assert_eq!(rep.submodules.legacy_gitlinks(), 1);
     let (_, links) = git_bolt::hooks::inspect_revision_links(&mut super_repo, "HEAD", None, None, true, false).unwrap();
-    assert_eq!(links.unwrap().submodules.unwrap().asserted_blake3_gitlinks, 1);
+    assert_eq!(links.unwrap().submodules().unwrap().asserted_blake3_gitlinks, 1);
 
     let _ = fs::remove_dir_all(&root);
 }

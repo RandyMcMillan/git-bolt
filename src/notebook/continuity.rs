@@ -7,6 +7,7 @@
 use super::{Notebook, atomic_write_new_file, read_bounded_regular_bytes_opt};
 use crate::cache::{Cutoff, FileFingerprint, Mark, witness};
 use crate::canonical::{B3Digest, hash_with_context_key};
+use crate::error::BoltError;
 use crate::git::{GitOid, ObjKind};
 use std::{fs, io::Write, path::Path};
 
@@ -129,7 +130,7 @@ impl Notebook {
         observed: &[(ObjKind, GitOid, B3Digest)],
         prior: Option<Mark>,
         store_covered: impl FnOnce() -> bool,
-    ) -> Result<HookMerge, String> {
+    ) -> Result<HookMerge, BoltError> {
         let single = Self::is_single_file_path(path);
         let _lock = Self::write_lock(path, single)?;
         let trail = if single { None } else { Trail::load(path) };

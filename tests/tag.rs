@@ -257,5 +257,30 @@ fn plain_repo_tag_format_works_without_stamping_and_strict_fails_closed() {
     let strict_fmt = run_bolt(&["tag", "v2.0.0", "--format", "--strict"]);
     assert!(!strict_fmt.status.success(), "--format --strict must reject plain commit");
 
+    // Tag filter contract (`All` vs `DigestBoundOnly`) + honest `displayed_scope()` on Bolt-Tree-only tag:
+    // 1. Add a plain-named anchor tag (`v1.0.0`) and an unanchored tag (`v0.1.0`).
+    let plain_anchor = run_bolt(&["tag", "v1.0.0", "--unsigned", "-m", "Plain anchor"]);
+    assert!(plain_anchor.status.success(), "stderr: {}", String::from_utf8_lossy(&plain_anchor.stderr));
+    run_git_ok(&repo_dir, &home, &["tag", "v0.1.0", "HEAD"]);
+
+    // `--verify-all` fails closed because `v0.1.0` is unanchored.
+    assert!(!run_bolt(&["tag", "--verify-all"]).status.success());
+
+    // `--verify-all --only-digest-bound` verifies ONLY `v2.0.0+blake3-...` (count == 1),
+    // skipping BOTH unanchored `v0.1.0` AND plain-named anchor `v1.0.0`.
+    let only_db = run_bolt(&["tag", "--verify-all", "--only-digest-bound"]);
+    assert!(only_db.status.success(), "stderr: {}", String::from_utf8_lossy(&only_db.stderr));
+    assert!(String::from_utf8_lossy(&only_db.stdout).contains("verified 1 anchored tag(s)"), "stdout: {}", String::from_utf8_lossy(&only_db.stdout));
+
+    // A `Bolt-Tree:`-only tag (without `Bolt-Commit:`) verified without `--tree-only` must report
+    // `(tree:blake3:...)`, NOT `(commit:blake3:...)`.
+    let tree_hex = String::from_utf8_lossy(&run_bolt(&["id", "--tree"]).stdout).trim().to_owned();
+    let msg = format!("Tree-only release\n\nBolt-Tree: blake3:{tree_hex}\n");
+    run_git_ok(&repo_dir, &home, &["tag", "-a", "-m", &msg, "v-tree-only", "HEAD"]);
+    let vt = run_bolt(&["verify", "tag", "v-tree-only", "--allow-unsigned"]);
+    assert!(vt.status.success(), "stderr: {}", String::from_utf8_lossy(&vt.stderr));
+    let vt_out = String::from_utf8_lossy(&vt.stdout);
+    assert!(vt_out.contains(&format!("(tree:blake3:{tree_hex}")), "expected honest tree scope, got: {vt_out}");
+
     let _ = fs::remove_dir_all(&root);
 }

@@ -216,6 +216,6 @@ fn non_utf8_checked_out_submodule_path_is_resolved_on_unix() {
     let mut s = VerifySession::new(false);
     let rep = verify_commit_chain_in_session_oid(&mut super_repo, &ContextKeys::new(), &stamped_oid, None, true, &mut s).unwrap();
     assert_eq!(rep.submodules.legacy_gitlinks(), 1);
-    assert_eq!(s.links(&stamped_oid).unwrap().submodules.unwrap().asserted_blake3_gitlinks, 1);
+    assert_eq!(s.links(&stamped_oid).unwrap().submodules().unwrap().asserted_blake3_gitlinks, 1);
     let _ = fs::remove_dir_all(&root);
 }

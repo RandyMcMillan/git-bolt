@@ -25,7 +25,8 @@ pub use hash::{
     compute_commit_digest, compute_commit_digest_oid, compute_commit_tree_digest_oid, compute_tree_digest, compute_tree_digest_oid, hash_blob_streaming,
     hash_blob_streaming_oid, peel_to_commit, peel_to_commit_oid, resolve_local_gitlinks, resolve_local_gitlinks_oid, resolve_v3_gitlinks_oid,
 };
-pub use links::{LinkRecord, LinkReport, ParentCoverage};
+pub(crate) use links::is_carrying_commit;
+pub use links::{H3GitlinkMap, LinkRecord, LinkReport, LinkStatus, ParentCoverage, TreeCoverage};
 pub use parse::{
     ChainError, ChainErrorKind, CommitClass, CommitClassOid, ParsedCommit, ParsedCommitOid, parse_commit, parse_commit_links_oid, parse_commit_oid,
     parse_link_records,
@@ -33,8 +34,9 @@ pub use parse::{
 pub(crate) use stamp::{StampOutcome, stamp_commit_in_cache};
 pub use stamp::{
     add_blake3_headers_to_commit, add_blake3_headers_to_commit_oid, add_blake3_headers_to_commit_oid_typed, insert_bolt_headers, insert_bolt_headers_oid,
-    try_insert_bolt_headers_oid,
+    insert_link_record, try_insert_bolt_headers_oid,
 };
+pub(crate) use verify::verify_ref_commit_in_session;
 pub use verify::{
     AncestryCoverage, AncestryCoverageOid, CommitmentStatus, SubmoduleCoverage, VerifyReport, VerifyReportOid, VerifySession, inspect_commit_chain,
     inspect_commit_chain_in_session, inspect_commit_chain_in_session_oid, inspect_commit_chain_oid, verify_checked_out_submodules,

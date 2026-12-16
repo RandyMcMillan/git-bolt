@@ -4,7 +4,7 @@
 //! million-row hash map. Each page is bound to its parent by a BLAKE3 digest.
 //! Replacing a file concurrently or dropping an old run can only cause misses.
 use super::{B3Digest, GitOid, ObjectFormat, Path, Reader, hash_with_context_key, put_u32_count};
-use crate::canonical::MAX_TREE_DEPTH;
+use crate::canonical::{H3Digest, MAX_TREE_DEPTH};
 use crate::notebook::atomic_write_new_file;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -23,9 +23,9 @@ const MAX_LEVEL: u8 = 3; // 128^4 records
 /// separate slots even where their numerical values happen to coincide.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Fact {
-    Plain(B3Digest, B3Digest, usize),
-    Carrying(B3Digest, B3Digest, usize),
-    Named(B3Digest, B3Digest, usize),
+    Plain(B3Digest, H3Digest, usize),
+    Carrying(B3Digest, H3Digest, usize),
+    Named(B3Digest, H3Digest, usize),
     Tree(B3Digest, usize, usize), // digest, height, legacy gitlink count
     Blob(B3Digest),
 }
@@ -42,7 +42,7 @@ impl Fact {
         out.push(tag);
         out.extend_from_slice(&digest);
         if let Some(d) = h3 {
-            out.extend_from_slice(&d);
+            out.extend_from_slice(d.as_bytes());
         }
         out.extend_from_slice(&(height as u16).to_le_bytes()); // MAX_TREE_DEPTH = 4096
         out.extend_from_slice(&(links as u64).to_le_bytes());
@@ -51,7 +51,7 @@ impl Fact {
     fn decode(r: &mut Reader<'_>) -> Option<Self> {
         let tag = r.arr::<1>()?[0];
         let dig = r.arr()?;
-        let h3 = if matches!(tag, 1 | 2 | 5) { Some(r.arr()?) } else { None };
+        let h3 = if matches!(tag, 1 | 2 | 5) { Some(H3Digest::from_bytes(r.arr()?)) } else { None };
         let height = usize::from(r.u16()?);
         let links = usize::try_from(r.u64()?).ok()?;
         match (tag, height, links) {

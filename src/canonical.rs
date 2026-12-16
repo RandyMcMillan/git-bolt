@@ -12,8 +12,38 @@ use convenience::Hasher;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-/// 32-byte canonical BLAKE3 digest (`b3_blob`, `b3_tree`, or `b3_commit`).
+/// 32-byte canonical BLAKE3 digest (`b3_blob`, `b3_tree`, or historical H1 `b3_commit`).
 pub type B3Digest = [u8; 32];
+
+/// 32-byte digest measured under the `git-bolt-blake3-v3` profile (H3).
+/// Kept distinct from [`B3Digest`] so H3 values cannot silently enter H1 slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct H3Digest([u8; 32]);
+
+impl H3Digest {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        to_hex(&self.0)
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self, String> {
+        crate::hex::decode_lower_hex::<32>(s).map(Self)
+    }
+
+    /// Explicit bridge for the single legitimate identity crossing: when a commit
+    /// carries zero v3 records and its tree and ordered parent inputs are identical
+    /// across H1 and H3.
+    pub(crate) const fn from_unchanged_h1(digest: B3Digest) -> Self {
+        Self(digest)
+    }
+}
 
 pub const MAX_TREE_DEPTH: usize = 4_096;
 pub const SMALL_BLOB_THRESHOLD: usize = 16_384;

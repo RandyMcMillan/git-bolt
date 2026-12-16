@@ -58,7 +58,7 @@ impl ObjectFormat {
         }
     }
 
-    fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
             "sha1" => Some(Self::Sha1),
             "sha256" => Some(Self::Sha256),
@@ -492,6 +492,20 @@ impl GitRepo {
             ObjectFormat::Sha1 => !self.shallow.is_empty(),
             ObjectFormat::Sha256 => !self.shallow_sha256.is_empty(),
         }
+    }
+
+    /// Collect every ref under `refs/`, plus detached `HEAD` when present.
+    /// Rejects shallow repositories up front when `allow_shallow` is false.
+    pub(crate) fn refs_with_detached_head(&self, allow_shallow: bool) -> Result<Vec<(String, GitOid)>, String> {
+        if !allow_shallow && self.has_shallow_grafts() {
+            return Err("repository is a shallow clone (unshallow first)".into());
+        }
+        let mut refs = self.for_each_ref_oid(None)?;
+        if self.head_symref()?.is_none() {
+            let head_oid = self.rev_parse_oid("HEAD")?;
+            refs.push(("HEAD".to_owned(), head_oid));
+        }
+        Ok(refs)
     }
 
     /// Snapshot of all active shallow grafts in format-tagged form (single source of truth).

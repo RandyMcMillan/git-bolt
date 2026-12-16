@@ -2,38 +2,81 @@
 //! not what to measure after the enclosing commit has been rewritten.
 
 use super::cache::CommitMemo;
-use super::hash::compute_tree_digest_oid;
-use super::{ChainError, CommitClassOid, DigestCache, GitlinkOidMap, ParsedCommitOid};
-use crate::canonical::{B3Digest, ContextKeys, LINKS_TOKEN};
+use super::hash::{GitlinkLookup, compute_tree_digest_with_lookup};
+use super::{ChainError, CommitClassOid, DigestCache, GitlinkOidMap, ParsedCommitOid, SubmoduleCoverage};
+use crate::canonical::{ContextKeys, H3Digest, LINKS_TOKEN};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
-use crate::hex::{decode_lower_hex, to_hex};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write;
 
-type Pair = (GitOid, B3Digest);
+/// Submodule commit OID -> H3 commit digest assertions carried in a v3 record (`g=`).
+pub type H3GitlinkMap = BTreeMap<GitOid, H3Digest>;
 
-/// A syntactically valid observation, independent of the carrier's object format and links.
+type Pair = (GitOid, H3Digest);
+
+/// A syntactically valid v3 observation, independent of the carrier's object format and links.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkRecord {
     pub(super) tree: Pair,
     pub(super) parents: Vec<Pair>,
-    pub(super) gitlinks: GitlinkOidMap,
+    pub(super) gitlinks: H3GitlinkMap,
 }
 
 impl LinkRecord {
+    /// Construct a valid single-format v3 observation record.
+    pub fn new(tree: Pair, parents: Vec<Pair>, gitlinks: H3GitlinkMap) -> Result<Self, ChainError> {
+        let fmt = tree.0.format();
+        if parents.iter().any(|(id, _)| id.format() != fmt) || gitlinks.keys().any(|id| id.format() != fmt) {
+            return Err(ChainError::malformed("bolt-links entries must share one native object format"));
+        }
+        Ok(Self { tree, parents, gitlinks })
+    }
+
+    pub fn format(&self) -> ObjectFormat {
+        self.tree.0.format()
+    }
     pub fn tree(&self) -> Pair {
         self.tree
     }
     pub fn parents(&self) -> &[Pair] {
         &self.parents
     }
-    pub fn gitlinks(&self) -> &GitlinkOidMap {
+    pub fn gitlinks(&self) -> &H3GitlinkMap {
         &self.gitlinks
+    }
+
+    /// Exact byte length of [`Self::encode`] without the trailing LF.
+    pub fn encoded_len(&self) -> usize {
+        let fmt = self.format();
+        let prefix = "bolt-links ".len() + LINKS_TOKEN.len() + 1 + fmt.as_str().len();
+        let pair_len = 3 + fmt.hex_len() + 1 + 64; // " t=" / " p=" / " g=" + oid + ":" + b3
+        prefix.saturating_add(pair_len.saturating_mul(1 + self.parents.len() + self.gitlinks.len()))
+    }
+
+    /// Single-line canonical wire encoding (`SPEC-v3.md §3`, without trailing LF).
+    pub fn encode(&self) -> String {
+        let fmt = self.format();
+        let mut line = String::with_capacity(self.encoded_len());
+        write!(line, "bolt-links {LINKS_TOKEN} {} t={}:{}", fmt.as_str(), self.tree.0.to_hex(), self.tree.1.to_hex()).unwrap();
+        for (id, d) in &self.parents {
+            write!(line, " p={}:{}", id.to_hex(), d.to_hex()).unwrap();
+        }
+        for (id, d) in &self.gitlinks {
+            write!(line, " g={}:{}", id.to_hex(), d.to_hex()).unwrap();
+        }
+        line
     }
 
     /// Exact structural agreement, including parent order and multiplicity. Not verification.
     pub fn matches(&self, parsed: &ParsedCommitOid) -> bool {
         self.tree.0 == parsed.tree && self.parents.iter().map(|p| p.0).eq(parsed.parents.iter().copied())
     }
+}
+
+/// True iff this commit carries a structurally current stamp of either generation
+/// (not a verification verdict; shared by `LinkReport::plan` and `status`/`doctor`).
+pub(crate) fn is_carrying_commit(parsed: &ParsedCommitOid, records: &[LinkRecord]) -> bool {
+    matches!(parsed.class, CommitClassOid::Carrying { .. }) || (!matches!(parsed.class, CommitClassOid::Stale) && matches!(records, [r] if r.matches(parsed)))
 }
 
 fn malformed(reason: &str) -> ChainError {
@@ -43,7 +86,7 @@ fn malformed(reason: &str) -> ChainError {
 fn pair(field: &str, fmt: ObjectFormat) -> Result<Pair, ChainError> {
     let (id, digest) = field.split_once(':').ok_or_else(|| malformed("expected oid:digest"))?;
     let id = GitOid::from_hex(id, fmt).map_err(|_| malformed("invalid native object ID"))?;
-    let digest = decode_lower_hex::<32>(digest).map_err(|_| malformed("invalid BLAKE3 digest"))?;
+    let digest = H3Digest::from_hex(digest).map_err(|_| malformed("invalid BLAKE3 digest"))?;
     Ok((id, digest))
 }
 
@@ -64,14 +107,10 @@ pub(super) fn parse_line(line: &[u8], continued: bool, records: &mut Vec<LinkRec
         return Err(malformed("continuations are not allowed"));
     }
     let mut fields = std::str::from_utf8(rest).map_err(|_| malformed("non-ASCII record"))?.split(' ').skip(1);
-    let fmt = match fields.next() {
-        Some("sha1") => ObjectFormat::Sha1,
-        Some("sha256") => ObjectFormat::Sha256,
-        _ => return Err(malformed("expected sha1 or sha256")),
-    };
+    let fmt = fields.next().and_then(ObjectFormat::from_name).ok_or_else(|| malformed("expected sha1 or sha256"))?;
     let tree = pair(fields.next().and_then(|s| s.strip_prefix("t=")).ok_or_else(|| malformed("missing tree"))?, fmt)?;
     let mut parents = Vec::new();
-    let mut gitlinks = GitlinkOidMap::new();
+    let mut gitlinks = H3GitlinkMap::new();
     for field in fields {
         if let Some(value) = field.strip_prefix("p=")
             && gitlinks.is_empty()
@@ -91,12 +130,86 @@ pub(super) fn parse_line(line: &[u8], continued: bool, records: &mut Vec<LinkRec
     Ok(())
 }
 
+/// Authoritative provenance of the gitlink assertion map selected for a commit's tree.
+#[derive(Clone, Copy)]
+pub(super) enum SelectedTreeMap<'a> {
+    Historical(&'a GitlinkOidMap),
+    Named(&'a H3GitlinkMap),
+    Ambiguous,
+}
+
 /// Select context by the *named tree*, never by a digest that happens to pass.
-/// `None` means that several different maps apply. Empty is a real map.
-pub(super) fn tree_map<'a>(records: &'a [LinkRecord], tree: GitOid, fallback: &'a GitlinkOidMap) -> Option<&'a GitlinkOidMap> {
+/// Empty is a real map. Preserves whether the map came from v3 records or legacy fallback.
+pub(super) fn select_tree_map<'a>(records: &'a [LinkRecord], tree: GitOid, fallback: &'a GitlinkOidMap) -> SelectedTreeMap<'a> {
     let mut maps = records.iter().filter(|r| r.tree.0 == tree).map(|r| &r.gitlinks);
-    let first = maps.next().unwrap_or(fallback);
-    maps.all(|map| map == first).then_some(first)
+    let Some(first) = maps.next() else {
+        return SelectedTreeMap::Historical(fallback);
+    };
+    if maps.all(|map| map == first) { SelectedTreeMap::Named(first) } else { SelectedTreeMap::Ambiguous }
+}
+
+/// Authoritative state of the commit's root tree under the v3 profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TreeCoverage {
+    /// Tree was not hashed (coverage-only hook trial or unmeasured plain commit).
+    #[default]
+    NotMeasured,
+    Uncovered {
+        digest: H3Digest,
+        submodules: SubmoduleCoverage,
+    },
+    /// Root tree matched a v3 `t=` record (`digest` is `Some` on raw walks and
+    /// `None` only on hook-internal link-closed frontier cuts).
+    Verified {
+        digest: Option<H3Digest>,
+        submodules: SubmoduleCoverage,
+    },
+    Ambiguous,
+}
+
+impl TreeCoverage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotMeasured | Self::Uncovered { .. } => "uncovered",
+            Self::Verified { .. } => "verified",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+
+    pub const fn digest(self) -> Option<H3Digest> {
+        match self {
+            Self::Uncovered { digest, .. } => Some(digest),
+            Self::Verified { digest, .. } => digest,
+            Self::NotMeasured | Self::Ambiguous => None,
+        }
+    }
+
+    pub const fn submodules(self) -> Option<SubmoduleCoverage> {
+        match self {
+            Self::Uncovered { submodules, .. } | Self::Verified { submodules, .. } => Some(submodules),
+            Self::NotMeasured | Self::Ambiguous => None,
+        }
+    }
+}
+
+/// Single authoritative v3 link-coverage summary for a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStatus {
+    None,
+    Copied,
+    Partial,
+    Verified,
+}
+
+impl LinkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Copied => "copied",
+            Self::Partial => "partial",
+            Self::Verified => "verified",
+        }
+    }
 }
 
 /// Evidence for one of the actual parents, in the carrier's order.
@@ -120,26 +233,55 @@ impl ParentCoverage {
 /// Results for the new profile only. `VerifyReportOid::digest` continues to mean H1.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkReport {
-    /// Recomputed H3, even on plain or stale commits, when the full inputs exist.
-    pub digest: Option<B3Digest>,
-    pub tree_digest: Option<B3Digest>,
+    /// Recomputed H3 commit digest, even on plain or stale commits, when full inputs exist.
+    pub digest: Option<H3Digest>,
+    /// Authoritative root tree state under H3.
+    pub tree: TreeCoverage,
     pub records: usize,
     pub current: bool,
     pub legacy_verified: bool,
-    pub tree_checked: bool,
-    pub ambiguous: bool,
-    /// Coverage under H3 only, or None when no single tree context applies.
-    pub submodules: Option<super::SubmoduleCoverage>,
     pub parents: Vec<ParentCoverage>,
 }
 
 impl LinkReport {
-    /// Exactly one writer-form stamp, with every required direct link checked.
-    pub fn verified(&self) -> bool {
-        self.current && self.digest.is_some() && self.tree_checked && self.parents.iter().all(|p| *p == ParentCoverage::Verified)
+    pub const fn tree_digest(&self) -> Option<H3Digest> {
+        self.tree.digest()
     }
 
-    pub(super) fn plan(parsed: &ParsedCommitOid, records: &[LinkRecord], tree_digest: Option<B3Digest>, submodules: Option<super::SubmoduleCoverage>) -> Self {
+    pub const fn submodules(&self) -> Option<SubmoduleCoverage> {
+        self.tree.submodules()
+    }
+
+    pub const fn tree_checked(&self) -> bool {
+        matches!(self.tree, TreeCoverage::Verified { .. })
+    }
+
+    pub const fn is_ambiguous(&self) -> bool {
+        matches!(self.tree, TreeCoverage::Ambiguous)
+    }
+
+    pub const fn tree_label(&self) -> &'static str {
+        self.tree.as_str()
+    }
+
+    /// Exactly one writer-form stamp, with every required direct link checked.
+    pub fn verified(&self) -> bool {
+        self.current && self.digest.is_some() && self.tree_checked() && self.parents.iter().all(|p| *p == ParentCoverage::Verified)
+    }
+
+    pub fn status(&self) -> LinkStatus {
+        if self.verified() {
+            LinkStatus::Verified
+        } else if self.current {
+            LinkStatus::Partial
+        } else if self.records > 0 {
+            LinkStatus::Copied
+        } else {
+            LinkStatus::None
+        }
+    }
+
+    pub(super) fn plan(parsed: &ParsedCommitOid, records: &[LinkRecord], tree: TreeCoverage) -> Self {
         let aligned = matches!(records, [r] if r.matches(parsed));
         let parents = if aligned {
             vec![ParentCoverage::Unchecked; parsed.parents.len()]
@@ -151,13 +293,10 @@ impl LinkReport {
         };
         Self {
             digest: None,
-            tree_digest,
+            tree,
             records: records.len(),
             current: aligned && !matches!(parsed.class, CommitClassOid::Carrying { .. } | CommitClassOid::Stale),
             legacy_verified: matches!(parsed.class, CommitClassOid::Carrying { .. }),
-            tree_checked: records.iter().any(|r| r.tree.0 == parsed.tree),
-            ambiguous: submodules.is_none(),
-            submodules,
             parents,
         }
     }
@@ -167,20 +306,20 @@ impl LinkReport {
 struct Claim {
     carrier: GitOid,
     role: &'static str,
-    digest: B3Digest,
+    digest: H3Digest,
 }
 
 impl Claim {
-    fn check(self, id: GitOid, measured: B3Digest) -> Result<(), ChainError> {
+    fn check(self, id: GitOid, measured: H3Digest) -> Result<(), ChainError> {
         if measured != self.digest {
             return Err(ChainError::mismatch(format!(
                 "bolt-links {} mismatch for {} {}: header {} on {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
                 self.role,
                 id.format().as_str(),
                 id.to_hex(),
-                to_hex(&self.digest),
+                self.digest.to_hex(),
                 self.carrier.to_hex(),
-                to_hex(&measured)
+                measured.to_hex()
             )));
         }
         Ok(())
@@ -192,7 +331,7 @@ impl Claim {
 #[derive(Clone, Default)]
 pub(super) struct Evidence {
     commits: HashMap<GitOid, Claim>,
-    trees: HashMap<(GitOid, GitlinkOidMap), Claim>,
+    trees: HashMap<(GitOid, H3GitlinkMap), Claim>,
 }
 
 fn record<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Claim>, key: K, id: GitOid, claim: Claim) -> Result<(), ChainError> {
@@ -202,9 +341,9 @@ fn record<K: Eq + std::hash::Hash>(map: &mut HashMap<K, Claim>, key: K, id: GitO
             "conflicting bolt-links observations for {} {}: {} on {} vs {} on {}",
             id.format().as_str(),
             id.to_hex(),
-            to_hex(&prior.digest),
+            prior.digest.to_hex(),
             prior.carrier.to_hex(),
-            to_hex(&claim.digest),
+            claim.digest.to_hex(),
             claim.carrier.to_hex()
         )));
     }
@@ -254,8 +393,8 @@ impl Evidence {
                 return Err(wrong_kind(id));
             }
             if cache.saw_tree(&id) {
-                let measured = compute_tree_digest_oid(repo, ctx, &id, &map, cache)?;
-                claim.check(id, measured)?;
+                let (measured, _) = compute_tree_digest_with_lookup(repo, ctx, &id, GitlinkLookup::H3(&map), cache)?;
+                claim.check(id, H3Digest::from_bytes(measured))?;
             } else {
                 pending.trees.insert((id, map), claim);
             }

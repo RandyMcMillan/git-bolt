@@ -297,6 +297,12 @@ fn doctor_json_requires_a_complete_verification_hook() {
     let incomplete = diagnose();
     assert!(incomplete.contains(r#""code":"hooks.review","level":"WARN""#), "{incomplete}");
     assert!(!incomplete.contains("hooks.verify"));
+    // Plain-text `doctor` and `status` must agree with JSON and NEVER claim read-only verification is active.
+    let doc_text = String::from_utf8(bolt(&repo, &home, &["doctor"]).stdout).unwrap();
+    assert!(doc_text.contains("WARN hooks:"), "plain doctor must warn on missing event binding: {doc_text}");
+    assert!(!doc_text.contains("PASS hooks: read-only"), "plain doctor lied about read-only hooks: {doc_text}");
+    let status_text = String::from_utf8(bolt(&repo, &home, &["status"]).stdout).unwrap();
+    assert!(status_text.contains("hooks:    review"), "plain status must match status --json review: {status_text}");
     fs::remove_dir_all(root).unwrap();
 }
 

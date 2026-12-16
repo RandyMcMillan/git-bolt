@@ -2,7 +2,7 @@
 //! can consult the sealed catalog or reuse individual blobs, never both.
 
 use super::links::Evidence;
-use super::verify::VerifiedCommitInfo;
+use super::verify::{ClosedStamp, VerifiedCommitInfo};
 use crate::cache::{Fact, HookCache, Scope};
 use crate::canonical::B3Digest;
 use crate::git::{GitOid, GitRepo, ObjKind, Oid};
@@ -48,30 +48,42 @@ impl CommitMemo {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TreeMemo {
+    Computed(PlainTreeMemo),
+    Cut(PlainTreeMemo),
+}
+
+impl TreeMemo {
+    fn memo(self) -> PlainTreeMemo {
+        match self {
+            Self::Computed(m) | Self::Cut(m) => m,
+        }
+    }
+}
+
 /// Scratch values belong to one operation. Audit commands and public
 /// digest callers always start with `memory_only()`.
 pub struct DigestCache {
     blobs: HashMap<GitOid, B3Digest>,
-    trees_plain: HashMap<GitOid, PlainTreeMemo>,
+    trees: HashMap<GitOid, TreeMemo>,
     pub(super) commits: HashMap<GitOid, CommitMemo>,
     backing: Option<HookCache>,
     pub(super) pending: Evidence,
     pub(super) coverage_trial: bool,
     pub(super) preloaded: Option<(GitOid, Vec<u8>)>,
-    tree_hits: HashMap<GitOid, PlainTreeMemo>,
 }
 
 impl DigestCache {
     pub fn memory_only() -> Self {
         Self {
             blobs: HashMap::new(),
-            trees_plain: HashMap::new(),
+            trees: HashMap::new(),
             commits: HashMap::new(),
             backing: None,
             pending: Evidence::default(),
             coverage_trial: false,
             preloaded: None,
-            tree_hits: HashMap::new(),
         }
     }
 
@@ -90,13 +102,13 @@ impl DigestCache {
     }
 
     pub(super) fn load_cut(&mut self, oid: &GitOid) {
-        let (d, h3, legacy, carrying, named) = match self.lookup(oid) {
-            Some(Fact::Carrying(d, h3, n)) => (d, h3, n, true, false),
-            Some(Fact::Named(d, h3, n)) => (d, h3, n, false, true),
-            Some(Fact::Plain(d, h3, n)) => (d, h3, n, false, false),
+        let (d, h3, legacy, stamp) = match self.lookup(oid) {
+            Some(Fact::Carrying(d, h3, n)) => (d, h3, n, ClosedStamp::Legacy),
+            Some(Fact::Named(d, h3, n)) => (d, h3, n, ClosedStamp::Named),
+            Some(Fact::Plain(d, h3, n)) => (d, h3, n, ClosedStamp::Plain),
             _ => return,
         };
-        self.commits.insert(*oid, CommitMemo::Cut(d, VerifiedCommitInfo::complete(legacy, carrying, named, h3)));
+        self.commits.insert(*oid, CommitMemo::Cut(d, VerifiedCommitInfo::complete(legacy, stamp, h3)));
     }
 
     pub(super) fn get_verified(&self, oid: &GitOid) -> Option<&VerifiedCommitInfo> {
@@ -104,7 +116,7 @@ impl DigestCache {
     }
 
     pub(super) fn saw_tree(&self, oid: &GitOid) -> bool {
-        self.trees_plain.contains_key(oid) || self.tree_hits.contains_key(oid)
+        self.trees.contains_key(oid)
     }
 
     pub(super) fn saw_blob(&self, oid: &GitOid) -> bool {
@@ -128,7 +140,10 @@ impl DigestCache {
             CommitMemo::Checked(Value::Known(d), info) => Some((oid, info.fact(d)?)),
             _ => None,
         });
-        let trees = self.trees_plain.into_iter().filter_map(|(oid, m)| Some((oid, Fact::Tree(m.digest?, m.height, m.legacy_gitlinks))));
+        let trees = self.trees.into_iter().filter_map(|(oid, m)| match m {
+            TreeMemo::Computed(m) => Some((oid, Fact::Tree(m.digest?, m.height, m.legacy_gitlinks))),
+            TreeMemo::Cut(_) => None,
+        });
         let blobs = self.blobs.into_iter().map(|(oid, d)| (oid, Fact::Blob(d)));
         Some((self.backing?, commits.chain(trees).chain(blobs)))
     }
@@ -194,7 +209,7 @@ impl DigestCache {
     }
 
     pub fn get_tree_plain_oid(&self, oid: &GitOid) -> Option<(B3Digest, usize)> {
-        let m = self.trees_plain.get(oid)?;
+        let m = self.trees.get(oid)?.memo();
         Some((m.digest?, m.height))
     }
 
@@ -203,18 +218,18 @@ impl DigestCache {
     }
 
     pub(super) fn get_plain_tree_memo(&mut self, oid: &GitOid) -> Option<PlainTreeMemo> {
-        if let Some(hit) = self.trees_plain.get(oid).or_else(|| self.tree_hits.get(oid)) {
-            return Some(*hit);
+        if let Some(hit) = self.trees.get(oid) {
+            return Some(hit.memo());
         }
         let Fact::Tree(d, height, legacy_gitlinks) = self.lookup(oid)? else { return None };
         let memo = PlainTreeMemo { height, legacy_gitlinks, digest: Some(d) };
-        self.tree_hits.insert(*oid, memo);
+        self.trees.insert(*oid, TreeMemo::Cut(memo));
         Some(memo)
     }
 
     pub(super) fn put_tree_plain(&mut self, oid: GitOid, memo: PlainTreeMemo) {
-        if memo.digest.is_some() || !self.trees_plain.contains_key(&oid) {
-            self.trees_plain.insert(oid, memo);
+        if memo.digest.is_some() || !self.trees.contains_key(&oid) {
+            self.trees.insert(oid, TreeMemo::Computed(memo));
         }
     }
 
@@ -237,7 +252,10 @@ impl DigestCache {
     /// covered cuts and operation-local trees with gitlink assertions.
     pub fn iter_computed_digests(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
         let blobs = self.blobs.iter().map(|(&oid, &d)| (ObjKind::Blob, oid, d));
-        let trees = self.trees_plain.iter().filter_map(|(&oid, m)| Some((ObjKind::Tree, oid, m.digest?)));
+        let trees = self.trees.iter().filter_map(|(&oid, &m)| match m {
+            TreeMemo::Computed(m) => Some((ObjKind::Tree, oid, m.digest?)),
+            TreeMemo::Cut(_) => None,
+        });
         let commits = self.commits.iter().filter_map(|(&oid, m)| match m {
             CommitMemo::Checked(Value::Known(d), _) | CommitMemo::DigestOnly(Value::Known(d)) => Some((ObjKind::Commit, oid, *d)),
             _ => None,

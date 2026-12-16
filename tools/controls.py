@@ -19,8 +19,8 @@ CONTROLS = [
     (
         "skip_bolt_parent_compare",
         "src/chain/verify/walk.rs",
-        "if actual_p != *exp_p {",
-        "if false && actual_p != *exp_p {",
+        "&& actual_p != *exp_p",
+        "&& false && actual_p != *exp_p",
     ),
     (
         "ignore_missing_error_policy",
@@ -138,7 +138,7 @@ CONTROLS = [
 FRONTIER_CONTROLS = [
     (
         "frontier_plain_as_stamped", "src/chain/cache.rs",
-        "Some(Fact::Plain(d, h3, n)) => (d, h3, n, false, false)", "Some(Fact::Plain(d, h3, n)) => (d, h3, n, true, false)",
+        "Some(Fact::Plain(d, h3, n)) => (d, h3, n, ClosedStamp::Plain),", "Some(Fact::Plain(d, h3, n)) => (d, h3, n, ClosedStamp::Legacy),",
         "plain_is_not_stamped_policies_and_rejected_transactions_still_apply",
     ),
     (
@@ -255,11 +255,11 @@ FRONTIER_CONTROLS = [
     ("v3_duplicate_records", "src/chain/links.rs", "let aligned = matches!(records, [r] if r.matches(parsed));", "let aligned = records.iter().any(|r| r.matches(parsed));", "copied_observations_follow_names_not_slots"),
     ("v3_sorted_gitlinks", "src/chain/links.rs", "prev >= sub", "prev > sub", "reject_bad_v3_grammar_without_reinterpreting_other_headers"),
     ("v3_continuations", "src/chain/links.rs", "if continued {", "if false && continued {", "reject_bad_v3_grammar_without_reinterpreting_other_headers"),
-    ("v3_context", "src/chain/links.rs", "maps.all(|map| map == first).then_some(first)", "Some(first)", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
+    ("v3_context", "src/chain/links.rs", "if maps.all(|map| map == first) { SelectedTreeMap::Named(first) } else { SelectedTreeMap::Ambiguous }", "SelectedTreeMap::Named(first)", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_tree_scope", "src/chain/links.rs", "records.iter().filter(|r| r.tree.0 == tree)", "records.iter()", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_type_labels", "src/canonical.rs", "(v3 && is_links_header(line))", "is_links_header(line)", "emits_only_new_links_and_preserves_labels"),
     ("v3_expected_digest", "src/hooks.rs", "if &actual != expected {", "if false && &actual != expected {", "emits_only_new_links_and_preserves_labels"),
-    ("v3_legacy_downgrade", "src/chain/hash.rs", "if let Some(legacy) = legacy_pins_for_v3\n        && legacy.keys().any(|id| !out.contains_key(id))", "if false", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
+    ("v3_legacy_downgrade", "src/chain/hash.rs", "if legacy_pins.keys().any(|id| !out.contains_key(id)) {", "if false {", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_partial_parent", "src/chain/verify/walk.rs", "if i.links.parents[idx] == ParentCoverage::Unchecked {", "if true {", "copied_observations_follow_names_not_slots"),
     ("v3_detached_replay", "src/hooks.rs", "if memo.needs_replay() {\n            continue;\n        }", "let _ = memo.needs_replay();", "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict"),
     ("v3_unpinned_ref_label", "src/hex.rs", "if payload.len() >= 8 && payload.starts_with(\"v3-\") {", "if false && payload.starts_with(\"v3-\") {", "emits_only_new_links_and_preserves_labels"),
@@ -267,6 +267,12 @@ FRONTIER_CONTROLS = [
         "storage_only_as_covered", "src/cache/frontier.rs",
         "scope == super::Scope::Storage || mark.is_some()", "true",
         "storage_only_checkpoints_do_not_imply_notebook_coverage",
+    ),
+    (
+        "v3_shallow_stale_mislabeled_partial", "src/hooks.rs",
+        "if report.status == CommitmentStatus::Stale && links.is_some_and(|l| l.status() == LinkStatus::Partial) {",
+        "if report.status == CommitmentStatus::Stale && report.shallow_boundary_hit {",
+        "shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes",
     ),
 ]
 

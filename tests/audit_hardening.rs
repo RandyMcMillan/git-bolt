@@ -284,7 +284,7 @@ fn m9_ancestor_carrying_tree_tamper_and_bare_repo_refs_heads_enforcement() {
         to_hex(&c1_parsed.tree),
         to_hex(&c1_forged),
         to_hex(&c1_parsed.tree),
-        to_hex(&c1_tree_dig),
+        c1_tree_dig.to_hex(),
         to_hex(&c1_forged_dig),
     );
     let c2_carrying = repo.hash_object_write(ObjKind::Commit, c2_carrying_raw.as_bytes()).unwrap();
@@ -633,7 +633,7 @@ fn audit_a14_submodule_dotgit_steering_outside_repo_is_rejected() {
     run_git(&super_repo_dir, &home, &["reset", "--hard", "-q", &to_hex(&stamped_super)]);
     fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", external.join(".git").display())).unwrap();
     let coverage =
-        |repo: &mut GitRepo, check| git_bolt::hooks::inspect_revision_links(repo, "HEAD", None, None, true, check).unwrap().1.unwrap().submodules.unwrap();
+        |repo: &mut GitRepo, check| git_bolt::hooks::inspect_revision_links(repo, "HEAD", None, None, true, check).unwrap().1.unwrap().submodules().unwrap();
     assert_eq!(coverage(&mut super_repo, false).asserted_blake3_gitlinks, 1);
     let outside = coverage(&mut super_repo, true);
     assert_eq!(outside.verified_submodules, 0, "A14: an outside pointer is not a verified submodule");

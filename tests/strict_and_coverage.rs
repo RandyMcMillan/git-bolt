@@ -289,7 +289,7 @@ fn submodule_coverage_reports_legacy_asserted_and_independently_verified_submodu
     let stamped = add_blake3_headers_to_commit(&mut super_repo, &plain_tip).unwrap();
     let (historical, v3) = git_bolt::hooks::inspect_revision_links(&mut super_repo, &to_hex(&stamped), None, None, true, true).unwrap();
     assert_eq!(historical.submodules.legacy_gitlinks(), 1);
-    assert_eq!(v3.unwrap().submodules.unwrap().verified_submodules, 1);
+    assert_eq!(v3.unwrap().submodules().unwrap().verified_submodules, 1);
     let raw = String::from_utf8(super_repo.read_object(&plain_tip).unwrap().1).unwrap();
     let tree = parse_commit(raw.as_bytes().to_vec()).unwrap().tree;
     let legacy = git_bolt::chain::resolve_local_gitlinks(&mut super_repo, &ctx, &tree).unwrap();

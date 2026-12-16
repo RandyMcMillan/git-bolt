@@ -1,7 +1,8 @@
 //! Canonical BLAKE3 blob, tree, submodule gitlink, and commit digest computation.
 
 use super::cache::{DigestCache, PlainTreeMemo};
-use super::parse::{ChainError, ChainErrorKind, CommitClassOid, parse_historical};
+use super::links::H3GitlinkMap;
+use super::parse::{ChainError, ChainErrorKind, parse_historical};
 use super::verify::{SubmoduleCoverage, verify_commit_v3_with_pin};
 use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map, gitlinks_to_sha1_map};
 use crate::canonical::{
@@ -205,40 +206,15 @@ pub(super) fn walk_checked_out_gitlinks(
 /// Historical API: H1 values for legacy `bolt-gitlink` statements.
 /// Use [`resolve_v3_gitlinks_oid`] for new `g=` fields.
 pub fn resolve_local_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<GitlinkOidMap, ChainError> {
-    let mut empty = DigestCache::memory_only();
-    resolve_local_gitlinks_cached(repo, ctx, root_tree, &mut empty, None)
-}
-
-/// Checked H3 values for the `g=` fields of a v3 record.
-pub fn resolve_v3_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<GitlinkOidMap, ChainError> {
-    resolve_local_gitlinks_cached(repo, ctx, root_tree, &mut DigestCache::memory_only(), Some(&EMPTY_GITLINKS))
-}
-
-/// Resolve locally checked-out SHA-1 submodule gitlinks (1.x compatibility API).
-pub fn resolve_local_gitlinks(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &Oid) -> Result<GitlinkMap, ChainError> {
-    let gl = resolve_local_gitlinks_oid(repo, ctx, &GitOid::Sha1(*root_tree))?;
-    gitlinks_to_sha1_map(&gl).map_err(ChainError::malformed)
-}
-
-pub(super) fn resolve_local_gitlinks_cached(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    root_tree: &GitOid,
-    cache: &mut DigestCache,
-    legacy_pins_for_v3: Option<&GitlinkOidMap>,
-) -> Result<GitlinkOidMap, ChainError> {
+    let mut cache = DigestCache::memory_only();
     let mut out = BTreeMap::new();
-    walk_checked_out_gitlinks(repo, root_tree, cache, |gitlink_oid, _child_path, open_sub| {
+    walk_checked_out_gitlinks(repo, root_tree, &mut cache, |gitlink_oid, _child_path, open_sub| {
         if let Some(mut sub_repo) = open_sub().map_err(ChainError::store_failure)?
             && sub_repo.object_format == gitlink_oid.format()
         {
-            let digest = if let Some(legacy) = legacy_pins_for_v3 {
-                verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy.get(&gitlink_oid))
-            } else {
-                super::verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, None, true, true)
-                    .and_then(|r| r.digest.filter(|_| !r.shallow_boundary_hit).ok_or_else(|| ChainError::incomplete("incomplete H1 submodule")))
-            };
-            match digest {
+            match super::verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, None, true, true)
+                .and_then(|r| r.digest.filter(|_| !r.shallow_boundary_hit).ok_or_else(|| ChainError::incomplete("incomplete H1 submodule")))
+            {
                 Ok(digest) => {
                     if let Some(prior) = out.insert(gitlink_oid, digest)
                         && prior != digest
@@ -252,12 +228,94 @@ pub(super) fn resolve_local_gitlinks_cached(
         }
         Ok(())
     })?;
-    if let Some(legacy) = legacy_pins_for_v3
-        && legacy.keys().any(|id| !out.contains_key(id))
-    {
+    Ok(out)
+}
+
+/// Checked H3 values for the `g=` fields of a v3 record.
+pub fn resolve_v3_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<H3GitlinkMap, ChainError> {
+    resolve_v3_gitlinks_cached(repo, ctx, root_tree, &mut DigestCache::memory_only(), &EMPTY_GITLINKS)
+}
+
+/// Resolve locally checked-out SHA-1 submodule gitlinks (1.x compatibility API).
+pub fn resolve_local_gitlinks(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &Oid) -> Result<GitlinkMap, ChainError> {
+    let gl = resolve_local_gitlinks_oid(repo, ctx, &GitOid::Sha1(*root_tree))?;
+    gitlinks_to_sha1_map(&gl).map_err(ChainError::malformed)
+}
+
+pub(super) fn resolve_v3_gitlinks_cached(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    root_tree: &GitOid,
+    cache: &mut DigestCache,
+    legacy_pins: &GitlinkOidMap,
+) -> Result<H3GitlinkMap, ChainError> {
+    let mut out = H3GitlinkMap::new();
+    walk_checked_out_gitlinks(repo, root_tree, cache, |gitlink_oid, _child_path, open_sub| {
+        if let Some(mut sub_repo) = open_sub().map_err(ChainError::store_failure)?
+            && sub_repo.object_format == gitlink_oid.format()
+        {
+            match verify_commit_v3_with_pin(&mut sub_repo, ctx, &gitlink_oid, legacy_pins.get(&gitlink_oid)) {
+                Ok(digest) => {
+                    if let Some(prior) = out.insert(gitlink_oid, digest)
+                        && prior != digest
+                    {
+                        return Err(ChainError::mismatch("different submodule measurements for the same gitlink ID"));
+                    }
+                }
+                Err(e) if matches!(e.kind, ChainErrorKind::Incomplete | ChainErrorKind::ShallowBoundary) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })?;
+    if legacy_pins.keys().any(|id| !out.contains_key(id)) {
         return Err(ChainError::incomplete("cannot reverify legacy submodule assertion"));
     }
     Ok(out)
+}
+
+/// Hash a direct non-commit (`tree` or `blob`) object into `cache`.
+pub(crate) fn hash_standalone_object(repo: &mut GitRepo, ctx: &ContextKeys, kind: ObjKind, oid: &GitOid, cache: &mut DigestCache) -> Result<(), ChainError> {
+    match kind {
+        ObjKind::Tree => {
+            let _ = compute_tree_digest_oid(repo, ctx, oid, &EMPTY_GITLINKS, cache)?;
+        }
+        ObjKind::Blob => {
+            let _ = hash_blob_streaming_oid(repo, ctx, oid, cache)?;
+        }
+        ObjKind::Commit | ObjKind::Tag => {}
+    }
+    Ok(())
+}
+
+/// Profile-tagged read-only view over either an H1 or H3 gitlink map.
+#[derive(Clone, Copy)]
+pub(super) enum GitlinkLookup<'a> {
+    Empty,
+    H1(&'a GitlinkOidMap),
+    H3(&'a H3GitlinkMap),
+}
+
+impl<'a> GitlinkLookup<'a> {
+    fn get(self, oid: &GitOid) -> Option<B3Digest> {
+        match self {
+            Self::Empty => None,
+            Self::H1(m) => m.get(oid).copied(),
+            Self::H3(m) => m.get(oid).map(|d| *d.as_bytes()),
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::H1(m) => m.len(),
+            Self::H3(m) => m.len(),
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Compute the canonical BLAKE3 directory digest (`CTX_DIR`, `SPEC.md §2.2`) of `root_oid`.
@@ -285,10 +343,7 @@ pub(super) fn compute_commit_tree_cached(repo: &mut GitRepo, ctx: &ContextKeys, 
         return Err(ChainError::not_a_commit(format!("object {} is {}, not commit", commit_oid.to_hex(), kind.as_str())));
     }
     let parsed = parse_historical(raw, repo.object_format)?;
-    let gl = match &parsed.class {
-        CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
-        _ => &EMPTY_GITLINKS,
-    };
+    let gl = parsed.class.legacy_gitlinks().unwrap_or(&EMPTY_GITLINKS);
     compute_tree_digest_oid(repo, ctx, &parsed.tree, gl, cache)
 }
 
@@ -315,6 +370,16 @@ pub(super) fn compute_tree_digest_with_coverage(
     gitlinks: &GitlinkOidMap,
     cache: &mut DigestCache,
 ) -> Result<(B3Digest, SubmoduleCoverage), ChainError> {
+    compute_tree_digest_with_lookup(repo, ctx, root_oid, GitlinkLookup::H1(gitlinks), cache)
+}
+
+pub(super) fn compute_tree_digest_with_lookup(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    root_oid: &GitOid,
+    gitlinks: GitlinkLookup<'_>,
+    cache: &mut DigestCache,
+) -> Result<(B3Digest, SubmoduleCoverage), ChainError> {
     let res = walk_tree(repo, TreeWalkMode::Digest { ctx, gitlinks }, root_oid, cache)?;
     Ok((res.digest.expect("digest walk always produces a digest"), res.coverage()))
 }
@@ -337,7 +402,7 @@ fn legacy_gitlink_target(oid: GitOid) -> GitlinkTargetOid {
 #[derive(Clone, Copy)]
 enum TreeWalkMode<'a> {
     ScanGitlinks,
-    Digest { ctx: &'a ContextKeys, gitlinks: &'a GitlinkOidMap },
+    Digest { ctx: &'a ContextKeys, gitlinks: GitlinkLookup<'a> },
 }
 
 impl<'a> TreeWalkMode<'a> {
@@ -348,9 +413,9 @@ impl<'a> TreeWalkMode<'a> {
         }
     }
 
-    fn gitlinks(self) -> &'a GitlinkOidMap {
+    fn gitlinks(self) -> GitlinkLookup<'a> {
         match self {
-            Self::ScanGitlinks => &EMPTY_GITLINKS,
+            Self::ScanGitlinks => GitlinkLookup::Empty,
             Self::Digest { gitlinks, .. } => gitlinks,
         }
     }
@@ -456,7 +521,7 @@ fn walk_tree(repo: &mut GitRepo, mode: TreeWalkMode<'_>, root_oid: &GitOid, cach
         if let Some(e) = top.entries.next() {
             if e.is_gitlink {
                 let target = match gitlinks.get(&e.oid) {
-                    Some(&b3) => {
+                    Some(b3) => {
                         top.asserted_gl = checked_add_cov(top.asserted_gl, 1)?;
                         matched_gitlinks.insert(e.oid);
                         GitlinkTargetOid::Blake3(b3)

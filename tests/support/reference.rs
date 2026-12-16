@@ -70,12 +70,13 @@ impl Reference {
         let bare = self.tree(c.tree, &GitlinkOidMap::new());
         let tree = if let [record] = records.as_slice() {
             assert!(record.matches(&c));
-            let tree = self.tree(c.tree, record.gitlinks());
-            if tree != record.tree().1 {
+            let gl: GitlinkOidMap = record.gitlinks().iter().map(|(&id, &d)| (id, *d.as_bytes())).collect();
+            let tree = self.tree(c.tree, &gl);
+            if tree != *record.tree().1.as_bytes() {
                 return Err("tree");
             }
             for (computed, (_, claim)) in parents.iter().zip(record.parents()) {
-                if computed.is_some_and(|(_, h3)| h3 != *claim) {
+                if computed.is_some_and(|(_, h3)| h3 != *claim.as_bytes()) {
                     return Err("parent");
                 }
             }
@@ -133,7 +134,7 @@ fn independent_reference_matches_cold_warm_and_shallow_merges() {
                 assert_eq!(report.digest, expected.map(|(h1, _)| h1), "incorrect ordered digest");
                 let mut session = git_bolt::chain::VerifySession::new(true);
                 git_bolt::chain::verify_commit_chain_in_session_oid(&mut repo, &oracle.ctx, &id, None, true, &mut session).unwrap();
-                assert_eq!(session.links(&id).unwrap().digest, expected.map(|(_, h3)| h3));
+                assert_eq!(session.links(&id).unwrap().digest, expected.map(|(_, h3)| git_bolt::canonical::H3Digest::from_bytes(h3)));
                 assert_eq!(
                     report.status,
                     if target != &stamp {

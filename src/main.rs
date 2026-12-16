@@ -1,18 +1,21 @@
-use git_bolt::anchor::{AnchorTagOptions, create_anchor_tag, verify_all_anchor_tags, verify_anchor_tag_with_options};
-use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{ChainError, ChainErrorKind, CommitmentStatus, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
+use git_bolt::anchor::{
+    AnchorTagOptions, TagFilter, create_anchor_tag_typed, validate_tag_prefix, verify_all_anchor_tags_filtered, verify_anchor_tag_with_options_typed,
+};
+use git_bolt::canonical::{ContextKeys, H3Digest};
+use git_bolt::chain::{ChainError, CommitmentStatus, LinkStatus, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
+use git_bolt::error::BoltError;
 use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    MissingPolicy, coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
-    format_bolt_tag, format_inspection_json, format_links_human, format_verify_report_oid_human, fsck_repo_with_options, inspect_revision_links,
-    inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report,
-    status_report_json,
+    MissingPolicy, coverage_report_verbose_typed, create_bolt_tag, disable_bolt, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
+    format_bolt_tag, format_inspection_human, format_inspection_json, format_links_human, fsck_repo_with_options_typed, inspect_revision_links_typed,
+    run_post_commit_hook_typed, run_post_merge_hook_typed, run_post_rewrite_hook_typed, run_reference_transaction_hook_typed, set_missing_policy,
+    status_report, status_report_json,
 };
-use git_bolt::notebook::{Notebook, scan_repo_to_path};
+use git_bolt::notebook::{Notebook, scan_repo_to_path_typed};
 use git_bolt::pins::{
-    DEFAULT_LOCKFILE_REL, DEFAULT_POLICY_REL, LockEntry, PinError, PinFailureKind, PinOptions, PinVerifyReport, PolicyLayer, UnlistedPolicy,
-    collect_workflow_files, default_user_policy_path, lock_pins, parse_lockfile, parse_policy_file, verify_pins,
+    DEFAULT_LOCKFILE_REL, DEFAULT_POLICY_REL, LockEntry, PinError, PinOptions, PinVerifyReport, PolicyLayer, UnlistedPolicy, collect_workflow_files,
+    default_user_policy_path, lock_pins, parse_lockfile, parse_policy_file, verify_pins,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -45,49 +48,33 @@ struct CliErr {
     msg: String,
 }
 
-impl CliErr {
-    fn from_msg(msg: impl Into<String>) -> Self {
-        let msg = msg.into();
-        // Match explicit uppercase cryptographic-collision markers emitted by library verifiers
-        // (never arbitrary lowercase refnames or directory paths containing the word "collision").
-        let code = if msg.contains("COLLISION DETECTED")
-            || msg.contains("DIGEST MISMATCH")
-            || msg.contains("BLAKE3 digest mismatch")
-            || msg.contains("BLAKE3 MISMATCH")
-            || msg.contains("blake3 mismatch")
-        {
-            2
-        } else {
-            1
-        };
-        Self { code, msg }
+impl From<BoltError> for CliErr {
+    fn from(err: BoltError) -> Self {
+        Self { code: err.exit_code(), msg: err.message }
     }
+}
 
-    fn from_pin(err: PinError) -> Self {
-        let code = match err.kind {
-            PinFailureKind::Collision => 2,
-            PinFailureKind::PolicyOrMissing => 1,
-        };
-        Self { code, msg: err.message }
+impl From<PinError> for CliErr {
+    fn from(err: PinError) -> Self {
+        BoltError::from(err).into()
     }
 }
 
 impl From<String> for CliErr {
-    fn from(s: String) -> Self {
-        Self::from_msg(s)
+    fn from(msg: String) -> Self {
+        Self { code: 1, msg }
     }
 }
 
 impl From<&str> for CliErr {
-    fn from(s: &str) -> Self {
-        Self::from_msg(s)
+    fn from(msg: &str) -> Self {
+        Self { code: 1, msg: msg.to_owned() }
     }
 }
 
 impl From<ChainError> for CliErr {
     fn from(e: ChainError) -> Self {
-        let code = if e.kind == ChainErrorKind::Mismatch { 2 } else { 1 };
-        Self { code, msg: e.message }
+        BoltError::from(e).into()
     }
 }
 
@@ -160,10 +147,10 @@ fn main() -> ExitCode {
     }
 
     let res: CliResult = match args[0].as_str() {
-        "__hook-post-commit" => run_post_commit_hook().map_err(CliErr::from),
-        "__hook-post-merge" => run_post_merge_hook().map_err(CliErr::from),
-        "__hook-post-rewrite" => run_post_rewrite_hook().map_err(CliErr::from),
-        "__hook-reference-transaction" => run_reference_transaction_hook(args.get(1).map_or("", String::as_str)).map_err(CliErr::from),
+        "__hook-post-commit" => run_post_commit_hook_typed().map_err(CliErr::from),
+        "__hook-post-merge" => run_post_merge_hook_typed().map_err(CliErr::from),
+        "__hook-post-rewrite" => run_post_rewrite_hook_typed().map_err(CliErr::from),
+        "__hook-reference-transaction" => run_reference_transaction_hook_typed(args.get(1).map_or("", String::as_str)).map_err(CliErr::from),
         "enable" => cmd_enable_disable(&args[1..], true),
         "disable" => cmd_enable_disable(&args[1..], false),
         "verify" => cmd_verify(&args[1..]),
@@ -242,11 +229,11 @@ fn verify_tags_then_scan(
     verify_sig: bool,
     allow_shallow: bool,
     read_only: bool,
-) -> Result<(git_bolt::notebook::ScanReport, usize), String> {
+) -> Result<(git_bolt::notebook::ScanReport, usize), BoltError> {
     // Always verify anchor tags BEFORE recording new observations in the notebook so objects
     // rejected by a signed anchor tag never poison the local notebook.
-    let tags = verify_all_anchor_tags(repo, true, verify_sig, false, allow_shallow)?;
-    let scan = scan_repo_to_path(repo, notebook_path, allow_shallow, read_only)?;
+    let tags = verify_all_anchor_tags_filtered(repo, TagFilter::Anchored, verify_sig, false, allow_shallow)?;
+    let scan = scan_repo_to_path_typed(repo, notebook_path, allow_shallow, read_only)?;
     Ok((scan, tags))
 }
 
@@ -357,7 +344,7 @@ impl PinCliArgs {
     }
 
     fn verify_and_print(&self, wf: &[PathBuf], layers: &[PolicyLayer], locks: &BTreeMap<(String, GitOid), LockEntry>) -> Result<PinVerifyReport, CliErr> {
-        let report = verify_pins(wf, layers, locks, &self.opts).map_err(CliErr::from_pin)?;
+        let report = verify_pins(wf, layers, locks, &self.opts)?;
         for line in &report.verified_lines {
             println!("{line}");
         }
@@ -473,7 +460,7 @@ fn cmd_coverage(args: &[String]) -> CliResult {
         }
     }
     let mut repo = GitRepo::open(None)?;
-    println!("{}", coverage_report_verbose(&mut repo, verbose)?);
+    println!("{}", coverage_report_verbose_typed(&mut repo, verbose)?);
     Ok(())
 }
 
@@ -490,7 +477,7 @@ fn cmd_id(args: &[String]) -> CliResult {
             other if other.starts_with('-') => return Err(format!("unknown option for id: {other}").into()),
             other => {
                 if rev.is_some() {
-                    return Err("usage: git bolt id [<rev>] [--commit | --tree]".into());
+                    return Err("usage: git bolt id [<rev>] [--commit | --tree] [--v3]".into());
                 }
                 rev = Some(other);
             }
@@ -499,11 +486,11 @@ fn cmd_id(args: &[String]) -> CliResult {
     let target = rev.unwrap_or("HEAD");
     let mut repo = GitRepo::open(None)?;
     if v3 {
-        let (report, links) = inspect_revision_links(&mut repo, target, None, None, false, false)?;
+        let (report, links) = inspect_revision_links_typed(&mut repo, target, None, None, false, false)?;
         check_commitment_status(&report.status)?;
         let links = links.ok_or("missing v3 measurements")?;
-        let (prefix, d) = if tree_mode == Some(true) { ("tree:", links.tree_digest) } else { ("", links.digest) };
-        println!("{prefix}blake3-v3:{}", to_hex(&d.ok_or("v3 measurement unavailable: incomplete or ambiguous history")?));
+        let (prefix, d) = if tree_mode == Some(true) { ("tree:", links.tree_digest()) } else { ("", links.digest) };
+        println!("{prefix}blake3-v3:{}", d.ok_or("v3 measurement unavailable: incomplete or ambiguous history")?.to_hex());
         return Ok(());
     }
     let oid = repo.rev_parse_oid(target)?;
@@ -514,7 +501,6 @@ fn cmd_id(args: &[String]) -> CliResult {
         println!("{}", to_hex(&dig));
     } else {
         let report = verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, true, true)?;
-        check_commitment_status(&report.status)?;
         let dig = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
         println!("{}", to_hex(&dig));
     }
@@ -634,13 +620,13 @@ fn cmd_verify_tag(args: &[String]) -> CliResult {
     }
     let name = tag.ok_or("usage: git bolt verify tag <name> [--allow-unsigned] [--tree-only] [--strict] [--no-shallow]")?;
     let mut repo = GitRepo::open(None)?;
-    let v = verify_anchor_tag_with_options(&mut repo, &name, !allow_unsigned, tree_only, strict, !no_shallow)?;
+    let v = verify_anchor_tag_with_options_typed(&mut repo, &name, !allow_unsigned, tree_only, strict, !no_shallow)?;
     let sig_note = match (&v.signer, v.signature_verified) {
         (Some(s), true) => format!(", sig verified: {s}"),
         (None, true) => ", sig verified".to_owned(),
         (_, false) => ", unsigned allowed".to_owned(),
     };
-    let mode_note = if tree_only { "tree" } else { "commit" };
+    let mode_note = v.displayed_scope();
     println!("OK {} ({mode_note}:blake3:{}{sig_note})", v.tag, to_hex(&v.digest));
     Ok(())
 }
@@ -648,7 +634,7 @@ fn cmd_verify_tag(args: &[String]) -> CliResult {
 fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     let mut rev: Option<&str> = None;
     let mut expected: Option<[u8; 32]> = None;
-    let mut expected_v3 = None;
+    let mut expected_v3: Option<H3Digest> = None;
     let mut strict_v3 = false;
     let (mut no_shallow, mut strict, mut verify_submodules, mut all_refs, mut json) = (false, false, false, false, false);
     let mut it = args.iter();
@@ -657,12 +643,14 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
             "-h" | "--help" => return print_help(help_key),
             "--expect" => {
                 let h = it.next().ok_or("--expect requires 64-hex BLAKE3 digest")?;
-                let (slot, hex) = match h.strip_prefix("blake3-v3:") {
-                    Some(hex) => (&mut expected_v3, hex),
-                    None => (&mut expected, h.as_str()),
-                };
-                let dig = decode_lower_hex::<32>(hex)?;
-                *slot = git_bolt::hex::agree(*slot, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", to_hex(a), to_hex(b)))?;
+                if let Some(hex) = h.strip_prefix("blake3-v3:") {
+                    let dig = H3Digest::from_hex(hex)?;
+                    expected_v3 =
+                        git_bolt::hex::agree(expected_v3, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", a.to_hex(), b.to_hex()))?;
+                } else {
+                    let dig = decode_lower_hex::<32>(h)?;
+                    expected = git_bolt::hex::agree(expected, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", to_hex(a), to_hex(b)))?;
+                }
             }
             "--no-shallow" => no_shallow = true,
             "--strict" => strict = true,
@@ -690,17 +678,17 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
             return Err(CliErr { code: 1, msg: "--all-refs cannot be combined with <rev>, --expect, --strict, --verify-submodules, or --json".into() });
         }
         let mut repo = GitRepo::open(None)?;
-        println!("{}", fsck_repo_with_options(&mut repo, !no_shallow)?);
+        println!("{}", fsck_repo_with_options_typed(&mut repo, !no_shallow)?);
         return Ok(());
     }
     let mut repo = GitRepo::open(None)?;
     let target = rev.unwrap_or("HEAD");
-    let (report, links) = inspect_revision_links(&mut repo, target, expected.as_ref(), expected_v3.as_ref(), no_shallow, verify_submodules)?;
+    let (report, links) = inspect_revision_links_typed(&mut repo, target, expected.as_ref(), expected_v3.as_ref(), no_shallow, verify_submodules)?;
     if json {
         println!("{}", format_inspection_json(&report, links.as_ref()));
     }
     check_commitment_status(&report.status)?;
-    if strict && links.as_ref().is_some_and(|l| l.current && !l.verified()) {
+    if strict && links.as_ref().is_some_and(|l| l.status() == LinkStatus::Partial) {
         return Err("current v3 record has incomplete coverage (shallow ancestry or ambiguous context)".into());
     }
     if strict_v3 && !links.as_ref().is_some_and(|l| l.verified()) {
@@ -709,7 +697,7 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     if strict {
         let _ = report.require_verified()?;
         if verify_submodules {
-            for (profile, coverage) in [("blake3", Some(report.submodules)), ("blake3-v3", links.as_ref().and_then(|l| l.submodules))] {
+            for (profile, coverage) in [("blake3", Some(report.submodules)), ("blake3-v3", links.as_ref().and_then(|l| l.submodules()))] {
                 if let Some(c) = coverage
                     && c.asserted_blake3_gitlinks > 0
                 {
@@ -723,7 +711,7 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
         }
     }
     if !json {
-        println!("{}", format_verify_report_oid_human(target, &report)?);
+        println!("{}", format_inspection_human(target, &report, links.as_ref())?);
         if let Some(links) = links {
             println!("{}", format_links_human(&links));
         }
@@ -741,7 +729,7 @@ fn cmd_fsck(args: &[String]) -> CliResult {
         }
     }
     let mut repo = GitRepo::open(None)?;
-    println!("{}", fsck_repo_with_options(&mut repo, !no_shallow)?);
+    println!("{}", fsck_repo_with_options_typed(&mut repo, !no_shallow)?);
     Ok(())
 }
 
@@ -766,7 +754,7 @@ fn cmd_lock(args: &[String]) -> CliResult {
     }
     let layers = pin_args.load_policy(&root)?;
     let lf = pin_args.lockfile.unwrap_or_else(|| repo_rel_path(&root, Path::new(DEFAULT_LOCKFILE_REL)));
-    let (checked, added, pruned) = lock_pins(&wf_files, &layers, &lf, check_only, &pin_args.opts).map_err(CliErr::from_pin)?;
+    let (checked, added, pruned) = lock_pins(&wf_files, &layers, &lf, check_only, &pin_args.opts)?;
     if check_only {
         if added > 0 || pruned > 0 {
             return Err(format!("{} is out of date (+{added} new, -{pruned} stale; run `git bolt lock`)", lf.display()).into());
@@ -794,7 +782,7 @@ fn cmd_scan(args: &[String]) -> CliResult {
     }
     let path = resolve_notebook_path(notebook_path)?;
     let mut repo = GitRepo::open(None)?;
-    let report = scan_repo_to_path(&mut repo, &path, !no_shallow, read_only)?;
+    let report = scan_repo_to_path_typed(&mut repo, &path, !no_shallow, read_only)?;
     let mode = if read_only { " (read-only)" } else { "" };
     println!(
         "git-bolt scan{mode}: {} ref(s), {} commit(s), {} tree(s), {} blob(s) checked (+{} new, {} matched; {} total in {})",
@@ -958,12 +946,13 @@ fn cmd_fetch(args: &[String]) -> CliResult {
 
     // Always verify fetched objects/refs even when `git fetch` exited non-zero (partial update).
     match verify_tags_then_scan(&mut repo, &path, verify_sig, true, read_only) {
-        Err(err) => {
+        Err(mut err) => {
             let rollback_note = match snapshot.restore(&repo) {
                 Ok(()) => "Pre-fetch refs were restored; run `git gc --prune=now --no-cruft` to purge dangling fetched objects.".to_owned(),
                 Err(rb) => format!("WARNING: failed to restore pre-fetch refs ({rb}); inspect refs before running `git gc`."),
             };
-            Err(CliErr::from_msg(format!("{err}\n{rollback_note}")))
+            err.message = format!("{}\n{rollback_note}", err.message);
+            Err(err.into())
         }
         Ok((scan, tags)) => {
             if !status.success() {
@@ -1070,12 +1059,13 @@ fn cmd_tag(args: &[String]) -> CliResult {
     let mut repo = GitRepo::open(None)?;
     match mode {
         TagMode::VerifyOne(t) => {
-            let v = verify_anchor_tag_with_options(&mut repo, &t, verify_sig, false, strict, false)?;
+            let v = verify_anchor_tag_with_options_typed(&mut repo, &t, verify_sig, false, strict, false)?;
             let sig_note = if v.signature_verified { ", sig verified" } else { "" };
             println!("OK {} ({}{sig_note})", v.tag, to_hex(&v.digest));
         }
         TagMode::VerifyAll => {
-            let count = verify_all_anchor_tags(&mut repo, only_digest_bound, verify_sig, strict, false)?;
+            let filter = if only_digest_bound { TagFilter::DigestBoundOnly } else { TagFilter::All };
+            let count = verify_all_anchor_tags_filtered(&mut repo, filter, verify_sig, strict, false)?;
             println!("OK: verified {count} anchored tag(s).");
         }
         TagMode::Format => {
@@ -1090,8 +1080,8 @@ fn cmd_tag(args: &[String]) -> CliResult {
             let tag = if strict {
                 format_bolt_tag(&mut repo, prefix, rev)?.0
             } else {
-                git_bolt::hooks::validate_tag_prefix(prefix)?;
-                let report = inspect_revision_oid(&mut repo, rev, None, true, false)?;
+                validate_tag_prefix(prefix)?;
+                let (report, _) = inspect_revision_links_typed(&mut repo, rev, None, None, true, false)?;
                 check_commitment_status(&report.status)?;
                 let dig = report.digest.ok_or("could not compute BLAKE3 commit digest (shallow history?)")?;
                 format!("{prefix}+blake3-{}", to_hex(&dig))
@@ -1112,7 +1102,7 @@ fn cmd_tag(args: &[String]) -> CliResult {
             } else {
                 let opts =
                     AnchorTagOptions { sign: create.sign.unwrap_or(true), digest_name: create.digest_name, message: create.message, allow_shallow: false };
-                create_anchor_tag(&mut repo, name, rev, &opts)?
+                create_anchor_tag_typed(&mut repo, name, rev, &opts)?
             };
             println!("{tag}");
         }
