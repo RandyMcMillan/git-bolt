@@ -286,6 +286,12 @@ FRONTIER_CONTROLS = [
         "let _ = rc;",
         "cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping",
     ),
+    (
+        "ghsa_reject_discrepant_tree_mode", "src/canonical.rs",
+        "mode_val <= 0o177777 && matches!(mode_val & 0o170000, 0o100000 | 0o120000)",
+        "mode_val != 0o040000 && mode_val != 0o160000",
+        "ghsa_7ppm_tree_mode_classification_and_shallow_id_tree_v3",
+    ),
 ]
 
 
@@ -318,7 +324,7 @@ def main():
             if witness:
                 if witness.startswith("cache::"):
                     command += ["--lib"]
-                elif name.startswith("p7_"):
+                elif name.startswith(("p7_", "ghsa_")):
                     command += ["--test", "prereg_v3_audit_regressions"]
                 elif name.startswith("v3_") and witness != "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict":
                     command += ["--test", "links"]

@@ -13,7 +13,7 @@ mod temp;
 pub(crate) use temp::TempDirGuard;
 
 pub use crate::canonical::{MAX_TREE_DEPTH, sanitize_for_tty, split_header_body};
-use crate::canonical::{canonicalize_mode, validate_tree_entry_name};
+use crate::canonical::{canonicalize_mode, is_git_consistent_blob_mode, validate_tree_entry_name};
 use crate::hex::{decode_lower_hex, to_hex};
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -884,6 +884,9 @@ pub fn parse_git_tree_oid(raw: &[u8], fmt: ObjectFormat) -> Result<Vec<GitTreeEn
             return Err("malformed git tree: missing space after mode".into());
         };
         let (canon_mode, mode_val) = canonicalize_mode(&raw[off..off + sp])?;
+        if mode_val != 0o040000 && mode_val != 0o160000 && !is_git_consistent_blob_mode(mode_val) {
+            return Err(format!("unsupported git tree mode {:?}: Git classifies this mode differently from a blob", String::from_utf8_lossy(&canon_mode)));
+        }
         let name_start = off + sp + 1;
         let Some(nul) = raw[name_start..].iter().position(|&b| b == 0) else {
             return Err("malformed git tree: missing NUL after name".into());

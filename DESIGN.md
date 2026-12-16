@@ -25,7 +25,7 @@ The digest never required headers inside commits. `b3_commit` is a pure function
 
 - **Signed tags** carry `Bolt-Tree` and `Bolt-Commit` trailers. `git tag -s` signs them; `git verify-tag` checks the signature. `git-bolt` owns no key files.
 - **`.bolt/pins.lock`** carries digests for workflow pins at the worktree root. Humans maintain `.bolt/policy`; `git bolt lock` writes the lockfile; workflow YAML stays read-only. Each check fetches into an ephemeral temporary repository and keeps no mirror between runs.
-- **The Notebook** stores append-only TSV records across 256 shards selected by the first byte of the object ID. Writers acquire advisory locks in ascending byte order and verify every touched shard before writing any.
+- **The Notebook** stores append-only TSV records across 256 shards selected by the first byte of the object ID. Writers acquire a single directory advisory lock and verify every touched shard before writing any.
 - **The read-only hook** installed by `git bolt enable` uses Git 2.54+ native `[hook]` entries, leaves `core.hooksPath` alone, and never rewrites a commit.
 - **`git bolt fetch`** gives older Git the same verification without hooks, restoring refs if verification fails.
 

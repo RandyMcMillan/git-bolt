@@ -229,6 +229,14 @@ fn parse_octal_u32(raw: &[u8]) -> Option<u32> {
     raw.iter().try_fold(0u32, |acc, &b| acc.checked_mul(8)?.checked_add(u32::from(b - b'0')))
 }
 
+/// Return `true` iff `mode_val` is a valid Git blob mode (`S_IFREG` `100xxx` or `S_IFLNK`
+/// `120xxx`, <= `0o177777`) whose Git `canon_mode()` classification agrees with `git-bolt`.
+/// Rejects ambiguous modes (`0`, `644`, `10064`, `1000000`, `40755`, `160755`, ...) that
+/// Git classifies as gitlinks (`160000`) or directories (`40000`) (`GHSA-7ppm-c92j-8qw4`).
+pub(crate) const fn is_git_consistent_blob_mode(mode_val: u32) -> bool {
+    mode_val <= 0o177777 && matches!(mode_val & 0o170000, 0o100000 | 0o120000)
+}
+
 /// Validate an octal Git tree mode string and strip leading zeros (`040000` -> `40000`).
 pub fn canonicalize_mode(raw: &[u8]) -> Result<(Vec<u8>, u32), String> {
     if raw.is_empty() || !is_all_octal(raw) {
@@ -365,7 +373,7 @@ fn validate_canonical_tree_mode(mode: &[u8], mode_val: u32, target: &CanonicalTr
     }
     match (parsed, target) {
         (0o040000, CanonicalTreeTargetOid::Tree(_)) | (0o160000, CanonicalTreeTargetOid::Gitlink(_)) => Ok(()),
-        (m, CanonicalTreeTargetOid::Blob(_)) if m != 0o040000 && m != 0o160000 => Ok(()),
+        (m, CanonicalTreeTargetOid::Blob(_)) if is_git_consistent_blob_mode(m) => Ok(()),
         _ => Err(format!("tree entry mode {mode_str:?} incompatible with target kind")),
     }
 }
@@ -458,13 +466,18 @@ pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_c
 }
 
 /// Build H3 bytes after validating the headers and resolving the actual H3 tree and parents.
-pub fn build_canonical_commit_v3(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u8]) -> Vec<u8> {
-    canonical_commit(tree_b3, parent_b3s, raw_commit, true)
+pub fn build_canonical_commit_v3(tree_h3: &H3Digest, parent_h3s: &[H3Digest], raw_commit: &[u8]) -> Vec<u8> {
+    canonical_commit_bytes(tree_h3.as_bytes(), parent_h3s.iter().map(H3Digest::as_bytes), raw_commit, true)
 }
 
 fn canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u8], v3: bool) -> Vec<u8> {
+    canonical_commit_bytes(tree_b3, parent_b3s.iter(), raw_commit, v3)
+}
+
+fn canonical_commit_bytes<'a>(tree_b3: &B3Digest, parent_b3s: impl ExactSizeIterator<Item = &'a B3Digest>, raw_commit: &[u8], v3: bool) -> Vec<u8> {
     let (header_bytes, body_opt) = split_header_body(raw_commit);
-    let mut out = Vec::with_capacity(raw_commit.len() + 64 * (1 + parent_b3s.len()));
+    let parent_count = parent_b3s.len();
+    let mut out = Vec::with_capacity(raw_commit.len() + 64 * (1 + parent_count));
     out.extend_from_slice(b"tree ");
     out.extend_from_slice(to_hex(tree_b3).as_bytes());
     out.push(b'\n');
@@ -485,7 +498,7 @@ fn canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_commit: &[u
     if let Some(body) = body_opt {
         out.push(b'\n');
         out.extend_from_slice(body);
-    } else if kept_any || !parent_b3s.is_empty() {
+    } else if kept_any || parent_count > 0 {
         out.pop();
     }
     out

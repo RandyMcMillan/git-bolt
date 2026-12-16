@@ -74,7 +74,7 @@ A `CanonicalTree` is the concatenation of zero or more sorted entries.
 
 Entry validation rules:
 
-- Mode: ASCII octal digits (`'0'`–`'7'`) representing a valid 32-bit unsigned integer. Leading `'0'` digits from stock Git trees MUST be stripped, retaining a single `'0'` digit for an all-zero mode (for example, `040000` becomes `40000`, and `000` becomes `0`). Standard Git tree modes are `40000` (directory), `100644` (regular file), `100755` (executable file), `120000` (symbolic link), and `160000` (gitlink / submodule).
+- Mode: ASCII octal digits (`'0'`–`'7'`) representing a valid 16-bit POSIX mode (`<= 0o177777`) whose Git `canon_mode()` classification agrees with `git-bolt`. Leading `'0'` digits from stock Git trees MUST be stripped (for example, `040000` becomes `40000`). Valid modes are exact `40000` (directory), exact `160000` (gitlink / submodule), `S_IFREG` (`100000`–`107777`, including standard `100644`, `100755`, and historical `100664`), and `S_IFLNK` (`120000`–`127777`, including standard `120000`). Modes whose Git `canon_mode()` classification differs (such as `0`, `644`, `10064`, `1000000`, `40755`, or `160755`) MUST be rejected fail-closed as malformed.
 - Name: MUST be non-empty, MUST NOT be `.` or `..`, and MUST NOT contain `/` (`0x2F`) or NUL (`0x00`).
 - Sorting and uniqueness: entries MUST be strictly ascending under Git's tree sort order (raw byte comparison where directory entries with mode `40000` sort as if suffixed with `'/'`). Duplicate raw entry names MUST be rejected even when non-adjacent in sort order (for example, file `"a"`, file `"a.c"`, directory `"a"`).
 - Maximum recursion depth while traversing trees MUST be bounded at `4096`; cycles or deeper trees MUST be rejected.
@@ -127,7 +127,7 @@ A `CanonicalCommit` is constructed from `(b3_tree, ordered parent b3_commit list
    - If `body_bytes` is present (including empty `body_bytes = ""`), emit `\n` followed by `body_bytes` verbatim (preserving whether `body_bytes` ends with `\n` or not).
    - If `body_bytes` is absent (no `\n\n` separator in `raw_commit`), `header_bytes.split('\n')` emits any trailing empty element as a blank line, and if at least one header line or parent line was emitted, strip the single trailing `\n`.
 
-Note on tree mode classification: exact octal mode `40000` is classified as a directory (`tree` object), exact octal mode `160000` is classified as a gitlink (submodule), and every other valid ASCII octal mode is hashed as a `blob` object (failing closed if the target object is not a blob).
+Note on tree mode classification: exact octal mode `40000` is classified as a directory (`tree` object), exact octal mode `160000` is classified as a gitlink (submodule), `S_IFREG` (`100000`–`107777`) and `S_IFLNK` (`120000`–`127777`) modes are hashed as `blob` objects (failing closed if the target object is not a blob), and any other mode (which Git's `canon_mode()` classifies differently from a blob) MUST be rejected as malformed.
 
 Note on `bolt-gitlink` headers: every `bolt-gitlink` header on a carrying commit MUST match at least one `160000` gitlink entry in that commit's tree; unmatched `bolt-gitlink` headers are rejected as `malformed`.
 

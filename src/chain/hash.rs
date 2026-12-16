@@ -6,8 +6,8 @@ use super::parse::{ChainError, ChainErrorKind, parse_historical};
 use super::verify::{SubmoduleCoverage, verify_commit_v3_with_pin};
 use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map, gitlinks_to_sha1_map};
 use crate::canonical::{
-    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD, encode_canonical_tree_oid,
-    validate_sorted_unique, validate_tree_entry_name,
+    B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, H3Digest, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD,
+    encode_canonical_tree_oid, validate_sorted_unique, validate_tree_entry_name,
 };
 use crate::git::{GitOid, GitRepo, GitTreeEntry, ObjKind, Oid, parse_git_tree_oid, parse_tag_target_oid};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -343,6 +343,33 @@ pub fn compute_tree_digest_oid(
 /// and incorporates any `bolt-gitlink` assertions carried by the commit.
 pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid) -> Result<B3Digest, ChainError> {
     compute_commit_tree_cached(repo, ctx, commit_oid, &mut DigestCache::memory_only())
+}
+
+/// Compute the v3 (`git-bolt-blake3-v3`) root tree digest (`Tree3(T, G)`) for a single
+/// commit object without walking parent commits (works on `--depth=1` shallow clones).
+pub fn compute_commit_tree_v3_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid) -> Result<H3Digest, ChainError> {
+    ensure_oid_matches_repo(repo, commit_oid)?;
+    let (kind, raw) = repo.read_object_oid(commit_oid).map_err(ChainError::store)?;
+    if kind != ObjKind::Commit {
+        return Err(ChainError::not_a_commit(format!("object {} is {}, not commit", commit_oid.to_hex(), kind.as_str())));
+    }
+    let (parsed, records) = super::parse::parse_commit_detailed(raw, repo.object_format, super::parse::ParseView::Both).map_err(|(e, _)| e)?;
+    let legacy_map = parsed.class.legacy_gitlinks().unwrap_or(&EMPTY_GITLINKS);
+    let mut cache = DigestCache::memory_only();
+    let (dig, _) = match super::links::select_tree_map(&records, parsed.tree, legacy_map) {
+        super::links::SelectedTreeMap::Historical(map) => {
+            let lookup = if map.is_empty() { GitlinkLookup::Empty } else { GitlinkLookup::H1(map) };
+            compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, lookup, &mut cache)?
+        }
+        super::links::SelectedTreeMap::Named(map) => {
+            let lookup = if map.is_empty() { GitlinkLookup::Empty } else { GitlinkLookup::H3(map) };
+            compute_tree_digest_with_lookup(repo, ctx, &parsed.tree, lookup, &mut cache)?
+        }
+        super::links::SelectedTreeMap::Ambiguous => {
+            return Err(ChainError::incomplete("ambiguous v3 submodule gitlink maps on commit"));
+        }
+    };
+    Ok(H3Digest::from_bytes(dig))
 }
 
 pub(super) fn compute_commit_tree_cached(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {

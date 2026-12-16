@@ -79,8 +79,8 @@ Plain SemVer (`git bolt tag v1.2.3`) is the default because some external ecosys
 ```sh
 git bolt tag v1.2.3 --digest-name            # creates signed v1.2.3+blake3-<64-hex>
 git bolt tag v1.2.3 --format                 # print the digest-bound name for scripts/CI
-git bolt tag --verify-all                    # verify every anchored/digest-bound tag
-git bolt tag --verify-all --only-digest-bound
+git bolt tag --verify-all                    # verify every tag (fails closed if any tag is unanchored)
+git bolt tag --verify-all --only-digest-bound # verify only +blake3- digest-bound tags
 ```
 
 `--format` works on both plain and `--stamp-commits` repositories (add `--strict` to require carrying `bolt-*` headers).

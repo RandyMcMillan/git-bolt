@@ -80,8 +80,8 @@ impl Pending {
         room: &mut usize,
     ) -> Result<(), ChainError> {
         let Self { parents, graft, measure, expected_h1, open_records, mut info } = self;
-        let mut h1 = Vec::new();
-        let mut h3 = Vec::new();
+        let mut h1: Vec<B3Digest> = Vec::new();
+        let mut h3: Vec<H3Digest> = Vec::new();
         let mut blocked = None;
         let mut inherited_single: Option<Rc<Evidence>> = None;
         let mut merged_claims: Option<Evidence> = None;
@@ -115,7 +115,7 @@ impl Pending {
                     if measure.is_some()
                         && let Some(d) = checked.links.digest
                     {
-                        h3.push(*d.as_bytes());
+                        h3.push(d);
                         if i.links.parents[idx] == ParentCoverage::Unchecked {
                             // Provisional until the name-based comparisons below pass.
                             i.links.parents[idx] = ParentCoverage::Verified;
@@ -156,9 +156,10 @@ impl Pending {
                 && let Some(tree) = i.links.tree_digest()
                 && h3.len() == parents.len()
             {
+                let parents_match_h1 = h1.len() == h3.len() && h1.iter().zip(&h3).all(|(a, b)| a == b.as_bytes());
                 i.links.digest = match historical {
-                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && h1 == h3 => Some(H3Digest::from_unchanged_h1(d)),
-                    _ => Some(H3Digest::from_bytes(ctx.hash_commit(&build_canonical_commit_v3(tree.as_bytes(), &h3, &raw)))),
+                    Value::Known(d) if i.links.records == 0 && *tree.as_bytes() == tree_h1 && parents_match_h1 => Some(H3Digest::from_unchanged_h1(d)),
+                    _ => Some(H3Digest::from_bytes(ctx.hash_commit(&build_canonical_commit_v3(&tree, &h3, &raw)))),
                 };
             }
             historical
@@ -172,29 +173,19 @@ impl Pending {
             // Capture bounded ancestral unresolved claims (`g=` submodule assertions or copied
             // v3 headers) so descendant commits stay checkpointable without losing conflict checks.
             if i.closed {
-                if merged_claims.is_none() && open_records.is_empty() {
-                    if let Some(rc) = inherited_single {
-                        // Fast O(1) path: reuse parent's Rc<Evidence> when this commit resolves
-                        // none of its keys (true for 99.9% of commits atop a submodule/copied ancestor).
-                        let mut ev = (*rc).clone();
-                        ev.retain_unresolved(cache, &scratch.done);
-                        if let Some(d) = i.links.digest {
-                            ev.check_commit(oid, d)?;
-                        }
-                        if ev == *rc {
-                            i.open_claims = Some(rc);
-                        } else if !ev.is_empty() {
-                            if ev.to_sealed().is_some() {
-                                i.open_claims = Some(Rc::new(ev));
-                            } else {
-                                i.closed = false;
-                            }
-                        }
+                if merged_claims.is_none()
+                    && open_records.is_empty()
+                    && let Some(rc) = &inherited_single
+                    && !rc.has_resolved(cache, &scratch.done)
+                {
+                    if let Some(d) = i.links.digest {
+                        rc.check_commit(oid, d)?;
                     }
-                } else {
+                    i.open_claims = Some(Rc::clone(rc));
+                } else if merged_claims.is_some() || inherited_single.is_some() || !open_records.is_empty() {
                     let mut ev = merged_claims.unwrap_or_else(|| inherited_single.as_ref().map(|r| (**r).clone()).unwrap_or_default());
                     for rec in &open_records {
-                        ev.add_ref(oid, rec)?;
+                        ev.add(oid, rec)?;
                     }
                     ev.retain_unresolved(cache, &scratch.done);
                     if let Some(d) = i.links.digest {
@@ -205,7 +196,7 @@ impl Pending {
                             && ev == *rc
                         {
                             i.open_claims = Some(rc);
-                        } else if ev.to_sealed().is_some() {
+                        } else if ev.is_sealable() {
                             i.open_claims = Some(Rc::new(ev));
                         } else {
                             i.closed = false;
@@ -328,10 +319,10 @@ pub(super) fn walk(
         let needs_open = !(records.is_empty() || (links.current && records[0].gitlinks.is_empty()));
         let mut open_records = Vec::new();
         for record in records {
+            observations.add(oid, &record)?;
             if needs_open {
-                open_records.push(record.clone());
+                open_records.push(record);
             }
-            observations.add(oid, record)?;
         }
         let mut unknown = parsed.unknown_algorithms;
         let (status, expected_h1) = match parsed.class {

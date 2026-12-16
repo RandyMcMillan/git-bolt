@@ -409,9 +409,20 @@ impl TagAnchors {
     }
 }
 
-/// Enforce SPEC §6.1 rule 5: recompute and compare `Bolt-Tree:` against `exp_tree`.
-fn verify_tree_anchor(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid, bare: &str, exp_tree: B3Digest) -> Result<(), BoltError> {
-    let actual_tree = compute_commit_tree_digest_oid(repo, ctx, commit_oid)?;
+/// Enforce SPEC §6.1 rule 5: recompute and compare `Bolt-Tree:` against `exp_tree`,
+/// reusing `session` when provided so multi-tag audits avoid O(tags * history) work.
+fn verify_tree_anchor(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    commit_oid: &GitOid,
+    bare: &str,
+    exp_tree: B3Digest,
+    session: Option<&mut crate::chain::VerifySession>,
+) -> Result<(), BoltError> {
+    let actual_tree = match session {
+        Some(s) => s.anchored_tree(repo, ctx, commit_oid)?,
+        None => compute_commit_tree_digest_oid(repo, ctx, commit_oid)?,
+    };
     if actual_tree != exp_tree {
         return Err(BoltError::collision(format!(
             "COLLISION / DIGEST MISMATCH on tag {:?} Bolt-Tree: expected {}, got {}",
@@ -431,6 +442,7 @@ fn verify_anchor_tag_oid(
     ref_oid: &GitOid,
     preloaded: Option<(ObjKind, Vec<u8>)>,
     opts: VerifyTagOpts,
+    mut session: Option<&mut crate::chain::VerifySession>,
 ) -> Result<VerifiedAnchorTag, BoltError> {
     let bare = bare_tag_name(full_ref);
     let (obj_kind, raw_obj) = match preloaded {
@@ -460,13 +472,16 @@ fn verify_anchor_tag_oid(
     let ctx = ContextKeys::new();
 
     if let Some(exp_tree) = anchors.tree {
-        verify_tree_anchor(repo, &ctx, &commit_oid, bare, exp_tree)?;
+        verify_tree_anchor(repo, &ctx, &commit_oid, bare, exp_tree, session.as_deref_mut())?;
     }
 
     let (commit_digest, digest) = match opts.mode {
         VerifyTagMode::TreeOnly => (None, anchors.require_tree_only(bare)?),
         VerifyTagMode::Commit { require_carrying } => {
-            let report = verify_commit_chain_oid(repo, &ctx, &commit_oid, anchors.commit.as_ref(), opts.allow_shallow, anchors.commit.is_some())?;
+            let report = match session {
+                Some(s) => crate::chain::verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, anchors.commit.as_ref(), anchors.commit.is_some(), s)?,
+                None => verify_commit_chain_oid(repo, &ctx, &commit_oid, anchors.commit.as_ref(), opts.allow_shallow, anchors.commit.is_some())?,
+            };
             if require_carrying {
                 let _ = report.require_verified()?;
             }
@@ -509,7 +524,7 @@ pub fn verify_anchor_tag_with_options_typed(
     let full_ref = format!("refs/tags/{bare}");
     let ref_oid = resolve_tag_ref(repo, &full_ref)?.ok_or_else(|| BoltError::policy(format!("tag {:?} does not exist", sanitize_for_tty(bare))))?;
     let mode = if tree_only { VerifyTagMode::TreeOnly } else { VerifyTagMode::Commit { require_carrying } };
-    verify_anchor_tag_oid(repo, &full_ref, &ref_oid, None, VerifyTagOpts { verify_sig, mode, allow_shallow })
+    verify_anchor_tag_oid(repo, &full_ref, &ref_oid, None, VerifyTagOpts { verify_sig, mode, allow_shallow }, None)
 }
 
 /// Verify an anchor tag (supporting `Bolt-Tree:`, `Bolt-Commit:`, and `+blake3-` names).
@@ -611,7 +626,7 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
             },
             AnchorDigestMode::Commit(_) => {
                 if let Some(exp_tree) = anchors.tree {
-                    verify_tree_anchor(repo, &ContextKeys::new(), commit_oid, bare, exp_tree)?;
+                    verify_tree_anchor(repo, &ContextKeys::new(), commit_oid, bare, exp_tree, None)?;
                 }
                 match anchors.commit {
                     Some(d) => d,
@@ -691,14 +706,15 @@ pub fn tag_has_bolt_anchor(repo: &mut GitRepo, bare: &str) -> Result<bool, Strin
     Ok(parsed.tree_digest.is_some() || parsed.commit_digest.is_some())
 }
 
-/// Verify tags matching `filter` (`All`, `Anchored`, or `DigestBoundOnly`), preserving
-/// structured collision vs. policy errors.
-pub fn verify_all_anchor_tags_filtered(
+/// Verify tags matching `filter` (`All`, `Anchored`, or `DigestBoundOnly`) using a shared
+/// `VerifySession` so multi-tag audits stay O(tags + commits) instead of O(tags * commits).
+pub fn verify_all_anchor_tags_in_session(
     repo: &mut GitRepo,
     filter: TagFilter,
     verify_sig: bool,
     require_carrying: bool,
     allow_shallow: bool,
+    session: &mut crate::chain::VerifySession,
 ) -> Result<usize, BoltError> {
     let tags = repo.for_each_ref_oid(Some("refs/tags"))?;
     let opts = VerifyTagOpts { verify_sig, mode: VerifyTagMode::Commit { require_carrying }, allow_shallow };
@@ -722,10 +738,23 @@ pub fn verify_all_anchor_tags_filtered(
                 Some((kind, raw))
             }
         };
-        let _ = verify_anchor_tag_oid(repo, &refname, &tag_oid, preloaded, opts)?;
+        let _ = verify_anchor_tag_oid(repo, &refname, &tag_oid, preloaded, opts, Some(session))?;
         verified += 1;
     }
     Ok(verified)
+}
+
+/// Verify tags matching `filter` (`All`, `Anchored`, or `DigestBoundOnly`), preserving
+/// structured collision vs. policy errors.
+pub fn verify_all_anchor_tags_filtered(
+    repo: &mut GitRepo,
+    filter: TagFilter,
+    verify_sig: bool,
+    require_carrying: bool,
+    allow_shallow: bool,
+) -> Result<usize, BoltError> {
+    let mut session = crate::chain::VerifySession::new(allow_shallow);
+    verify_all_anchor_tags_in_session(repo, filter, verify_sig, require_carrying, allow_shallow, &mut session)
 }
 
 /// Verify all tags (or all anchored tags when `only_anchored` is true).

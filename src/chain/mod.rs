@@ -22,8 +22,9 @@ use std::collections::BTreeMap;
 
 pub use cache::DigestCache;
 pub use hash::{
-    compute_commit_digest, compute_commit_digest_oid, compute_commit_tree_digest_oid, compute_tree_digest, compute_tree_digest_oid, hash_blob_streaming,
-    hash_blob_streaming_oid, peel_to_commit, peel_to_commit_oid, resolve_local_gitlinks, resolve_local_gitlinks_oid, resolve_v3_gitlinks_oid,
+    compute_commit_digest, compute_commit_digest_oid, compute_commit_tree_digest_oid, compute_commit_tree_v3_oid, compute_tree_digest, compute_tree_digest_oid,
+    hash_blob_streaming, hash_blob_streaming_oid, peel_to_commit, peel_to_commit_oid, resolve_local_gitlinks, resolve_local_gitlinks_oid,
+    resolve_v3_gitlinks_oid,
 };
 pub(crate) use links::is_carrying_commit;
 pub use links::{H3GitlinkMap, LinkRecord, LinkReport, LinkStatus, ParentCoverage, TreeCoverage};

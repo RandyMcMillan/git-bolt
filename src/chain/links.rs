@@ -303,9 +303,26 @@ impl LinkReport {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaimRole {
+    Tree,
+    Parent,
+    Gitlink,
+}
+
+impl ClaimRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tree => "t",
+            Self::Parent => "p",
+            Self::Gitlink => "g",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Claim {
     carrier: GitOid,
-    role: &'static str,
+    role: ClaimRole,
     digest: H3Digest,
 }
 
@@ -314,7 +331,7 @@ impl Claim {
         if measured != self.digest {
             return Err(ChainError::mismatch(format!(
                 "bolt-links {} mismatch for {} {}: header {} on {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
-                self.role,
+                self.role.as_str(),
                 id.format().as_str(),
                 id.to_hex(),
                 self.digest.to_hex(),
@@ -405,54 +422,50 @@ impl Evidence {
         for item in sealed {
             match item {
                 crate::cache::SealedClaim::Commit { id, carrier, is_gitlink, digest } => {
-                    let role = if *is_gitlink { "g" } else { "p" };
+                    let role = if *is_gitlink { ClaimRole::Gitlink } else { ClaimRole::Parent };
                     record(&mut ev.commits, *id, *id, Claim { carrier: *carrier, role, digest: *digest }).ok()?;
                 }
                 crate::cache::SealedClaim::Tree { id, carrier, gitlinks, digest } => {
-                    record(&mut ev.trees, (*id, gitlinks.clone()), *id, Claim { carrier: *carrier, role: "t", digest: *digest }).ok()?;
+                    record(&mut ev.trees, (*id, gitlinks.clone()), *id, Claim { carrier: *carrier, role: ClaimRole::Tree, digest: *digest }).ok()?;
                 }
             }
         }
         Some(ev)
     }
 
+    pub(super) fn is_sealable(&self) -> bool {
+        self.len() <= crate::cache::MAX_CLAIMS_PER_SET && self.trees.keys().all(|(_, map)| map.len() <= crate::cache::MAX_GITLINKS_PER_CLAIM)
+    }
+
     pub(super) fn to_sealed(&self) -> Option<Vec<crate::cache::SealedClaim>> {
-        if self.len() > crate::cache::MAX_CLAIMS_PER_SET {
+        if !self.is_sealable() {
             return None;
         }
         let mut out = Vec::with_capacity(self.len());
         for (&id, &claim) in &self.commits {
-            out.push(crate::cache::SealedClaim::Commit { id, carrier: claim.carrier, is_gitlink: claim.role == "g", digest: claim.digest });
+            out.push(crate::cache::SealedClaim::Commit { id, carrier: claim.carrier, is_gitlink: claim.role == ClaimRole::Gitlink, digest: claim.digest });
         }
         for ((id, map), &claim) in &self.trees {
-            if map.len() > crate::cache::MAX_GITLINKS_PER_CLAIM {
-                return None;
-            }
             out.push(crate::cache::SealedClaim::Tree { id: *id, carrier: claim.carrier, gitlinks: map.clone(), digest: claim.digest });
         }
         Some(out)
     }
 
-    pub(super) fn add(&mut self, carrier: GitOid, links: LinkRecord) -> Result<(), ChainError> {
-        for (id, digest) in links.parents {
-            record(&mut self.commits, id, id, Claim { carrier, role: "p", digest })?;
+    pub(super) fn add(&mut self, carrier: GitOid, links: &LinkRecord) -> Result<(), ChainError> {
+        for &(id, digest) in &links.parents {
+            record(&mut self.commits, id, id, Claim { carrier, role: ClaimRole::Parent, digest })?;
         }
         for (&id, &digest) in &links.gitlinks {
-            record(&mut self.commits, id, id, Claim { carrier, role: "g", digest })?;
+            record(&mut self.commits, id, id, Claim { carrier, role: ClaimRole::Gitlink, digest })?;
         }
         let (id, digest) = links.tree;
-        record(&mut self.trees, (id, links.gitlinks), id, Claim { carrier, role: "t", digest })
+        record(&mut self.trees, (id, links.gitlinks.clone()), id, Claim { carrier, role: ClaimRole::Tree, digest })
     }
 
-    pub(super) fn add_ref(&mut self, carrier: GitOid, links: &LinkRecord) -> Result<(), ChainError> {
-        for &(id, digest) in &links.parents {
-            record(&mut self.commits, id, id, Claim { carrier, role: "p", digest })?;
-        }
-        for (&id, &digest) in &links.gitlinks {
-            record(&mut self.commits, id, id, Claim { carrier, role: "g", digest })?;
-        }
-        let (id, digest) = links.tree;
-        record(&mut self.trees, (id, links.gitlinks.clone()), id, Claim { carrier, role: "t", digest })
+    /// True if any open claim can be discharged by objects already verified in this walk.
+    pub(super) fn has_resolved(&self, cache: &DigestCache, done: &HashMap<GitOid, CommitMemo>) -> bool {
+        self.commits.keys().any(|id| done.get(id).or_else(|| cache.commits.get(id)).and_then(CommitMemo::verified).and_then(|v| v.links.digest).is_some())
+            || self.trees.keys().any(|(id, _)| cache.saw_tree(id))
     }
 
     /// Discharge claims already resolved by objects verified in this walk, returning remaining open claims.

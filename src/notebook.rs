@@ -630,22 +630,29 @@ impl Notebook {
     }
 }
 
+pub fn parse_fetch_head_oids(raw: &[u8], fmt: crate::git::ObjectFormat) -> Vec<GitOid> {
+    let want_len = fmt.hex_len();
+    raw.split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let tok = line.split(|&b| b == b'\t' || b == b' ' || b == b'\r').next()?;
+            (tok.len() == want_len).then(|| std::str::from_utf8(tok).ok().and_then(|s| GitOid::from_hex(s, fmt).ok()))?
+        })
+        .collect()
+}
+
 fn read_fetch_head_oids(repo: &GitRepo) -> Result<Vec<GitOid>, String> {
     let fh = repo.git_dir.join("FETCH_HEAD");
     let Some(raw) = read_bounded_regular_bytes_opt(&fh, MAX_METADATA_OBJECT_BYTES as u64, "FETCH_HEAD")? else {
         return Ok(Vec::new());
     };
-    let want_len = repo.object_format.hex_len();
-    Ok(raw
-        .split(|&b| b == b'\n')
-        .filter_map(|line| {
-            let tok = line.split(|&b| b == b'\t' || b == b' ' || b == b'\r').next()?;
-            (tok.len() == want_len).then(|| std::str::from_utf8(tok).ok().and_then(|s| GitOid::from_hex(s, repo.object_format).ok()))?
-        })
-        .collect())
+    Ok(parse_fetch_head_oids(&raw, repo.object_format))
 }
 
-fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(ScanReport, Vec<(ObjKind, GitOid, B3Digest)>), BoltError> {
+fn collect_repo_digests_in_session(
+    repo: &mut GitRepo,
+    allow_shallow: bool,
+    mut session: VerifySession,
+) -> Result<(ScanReport, Vec<(ObjKind, GitOid, B3Digest)>), BoltError> {
     let mut refs = repo.refs_with_detached_head(allow_shallow)?;
     for oid in read_fetch_head_oids(repo)? {
         match repo.object_info_oid(&oid) {
@@ -656,7 +663,6 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
     }
 
     let ctx = ContextKeys::new();
-    let mut session = VerifySession::new(allow_shallow);
     let mut refs_checked = 0usize;
 
     for (refname, oid) in &refs {
@@ -704,6 +710,10 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(Scan
     Ok((report, observed))
 }
 
+fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(ScanReport, Vec<(ObjKind, GitOid, B3Digest)>), BoltError> {
+    collect_repo_digests_in_session(repo, allow_shallow, VerifySession::new(allow_shallow))
+}
+
 /// Scan every reachable commit, tree, and blob in `repo` (including `FETCH_HEAD` and
 /// non-commit blob/tree refs; 100% read-only toward Git) and verify every computed
 /// canonical BLAKE3 digest against `notebook`.
@@ -717,12 +727,24 @@ pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: boo
 }
 
 /// Concurrency-safe scan + locked merge-and-persist against `notebook_path`,
-/// returning typed [`BoltError`] so callers distinguish collisions without string scraping.
-pub fn scan_repo_to_path_typed(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, BoltError> {
-    let (report, observed) = collect_repo_digests(repo, allow_shallow)?;
+/// reusing an existing memory-only `VerifySession` (e.g. after verifying anchored tags).
+pub fn scan_repo_to_path_in_session(
+    repo: &mut GitRepo,
+    notebook_path: &Path,
+    allow_shallow: bool,
+    read_only: bool,
+    session: VerifySession,
+) -> Result<ScanReport, BoltError> {
+    let (report, observed) = collect_repo_digests_in_session(repo, allow_shallow, session)?;
     let (added, matched, merged_total) = Notebook::merge_and_save_locked_typed(notebook_path, &observed, read_only)?;
     let total_entries = if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path)? };
     Ok(ScanReport { added, matched, total_entries, ..report })
+}
+
+/// Concurrency-safe scan + locked merge-and-persist against `notebook_path`,
+/// returning typed [`BoltError`] so callers distinguish collisions without string scraping.
+pub fn scan_repo_to_path_typed(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, BoltError> {
+    scan_repo_to_path_in_session(repo, notebook_path, allow_shallow, read_only, VerifySession::new(allow_shallow))
 }
 
 /// Concurrency-safe scan + locked merge-and-persist against `notebook_path`.

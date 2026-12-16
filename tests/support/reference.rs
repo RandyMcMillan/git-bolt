@@ -90,7 +90,8 @@ impl Reference {
         let Some(ordered) = parents.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
         let (old, new): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
         let h1 = self.ctx.hash_commit(&build_canonical_commit(&bare, &old, &c.raw));
-        let h3 = self.ctx.hash_commit(&git_bolt::canonical::build_canonical_commit_v3(&tree, &new, &c.raw));
+        let new_h3: Vec<_> = new.into_iter().map(git_bolt::canonical::H3Digest::from_bytes).collect();
+        let h3 = self.ctx.hash_commit(&git_bolt::canonical::build_canonical_commit_v3(&git_bolt::canonical::H3Digest::from_bytes(tree), &new_h3, &c.raw));
         self.record("commit", id, h1);
         Ok(Some((h1, h3)))
     }

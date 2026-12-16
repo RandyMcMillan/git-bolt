@@ -258,8 +258,8 @@ fn v3_published_bytes_ids_and_coverage_in_both_object_formats() {
             let status = verify_commit_chain_in_session_oid(&mut repo, &ctx, &id, None, true, &mut session).unwrap().status;
             let links = session.links(&id).unwrap();
             let parsed = parse_commit_oid(raw.clone(), fmt).unwrap();
-            let parents: Vec<_> = parsed.parents.iter().map(|p| *session.links(p).unwrap().digest.unwrap().as_bytes()).collect();
-            let canon = build_canonical_commit_v3(links.tree_digest().unwrap().as_bytes(), &parents, &raw);
+            let parents: Vec<_> = parsed.parents.iter().map(|p| session.links(p).unwrap().digest.unwrap()).collect();
+            let canon = build_canonical_commit_v3(&links.tree_digest().unwrap(), &parents, &raw);
             assert_eq!(to_hex(&canon), v.get("example_canonical_hex").as_str(), "{name}");
             assert_eq!(links.digest.unwrap().to_hex(), v.get("example_commit_digest").as_str(), "{name}");
             assert_eq!(links.digest, Some(git_bolt::canonical::H3Digest::from_bytes(ctx.hash_commit(&canon))));

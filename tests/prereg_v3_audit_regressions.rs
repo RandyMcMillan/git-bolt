@@ -419,3 +419,69 @@ fn p6_leading_dash_pin_cross_format_batch_and_gpg_config_precedence() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// GHSA-7ppm-c92j-8qw4 + Round 2 simplicity (`id --tree --v3` shallow O(1)):
+/// - Non-canonical tree modes Git classifies as gitlinks or directories (`0`, `644`, `10064`,
+///   `1000000`, `40755`, `160755`) MUST fail closed in both `parse_git_tree_oid` and
+///   `encode_canonical_tree_oid`, while standard & historical S_IFREG (`100644`, `100755`,
+///   `100664`), S_IFLNK (`120000`), `40000`, and `160000` remain accepted.
+/// - `git bolt id --tree --v3` works on `--depth=1` shallow clones without walking parents.
+#[test]
+fn ghsa_7ppm_tree_mode_classification_and_shallow_id_tree_v3() {
+    use git_bolt::canonical::{CanonicalTreeEntryOid, CanonicalTreeTargetOid, encode_canonical_tree_oid};
+    use git_bolt::git::{ObjectFormat, parse_git_tree_oid};
+
+    let oid_bytes = [0x11u8; 20];
+    for bad_mode in [b"0".as_slice(), b"644", b"10064", b"1000000", b"40755", b"160755", b"20000", b"140000"] {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(bad_mode);
+        raw.extend_from_slice(b" lib\0");
+        raw.extend_from_slice(&oid_bytes);
+        assert!(
+            parse_git_tree_oid(&raw, ObjectFormat::Sha1).is_err(),
+            "discrepant mode {:?} must fail closed in parse_git_tree_oid",
+            String::from_utf8_lossy(bad_mode)
+        );
+
+        let mode_val = u32::from_str_radix(std::str::from_utf8(bad_mode).unwrap(), 8).unwrap();
+        let entry = CanonicalTreeEntryOid { mode: bad_mode.to_vec(), mode_val, name: b"lib".to_vec(), target: CanonicalTreeTargetOid::Blob([0x22; 32]) };
+        assert!(
+            encode_canonical_tree_oid(&[entry]).is_err(),
+            "discrepant mode {:?} must fail closed in encode_canonical_tree_oid",
+            String::from_utf8_lossy(bad_mode)
+        );
+    }
+
+    for good_blob_mode in [b"100644".as_slice(), b"100755", b"100664", b"120000"] {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(good_blob_mode);
+        raw.extend_from_slice(b" ok\0");
+        raw.extend_from_slice(&oid_bytes);
+        assert!(parse_git_tree_oid(&raw, ObjectFormat::Sha1).is_ok(), "valid Git blob mode {:?} must parse", String::from_utf8_lossy(good_blob_mode));
+    }
+
+    // `git bolt id --tree --v3` succeeds on a `--depth=1` shallow clone (O(1) commit read).
+    let root = temp_dir("shallow-id-tree-v3");
+    let home = root.join("home");
+    let up = root.join("up");
+    let shallow = root.join("shallow");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&up).unwrap();
+    git_ok(&up, &home, &["init", "-q", "-b", "main"]);
+    fs::write(up.join("f.txt"), "one\n").unwrap();
+    git_ok(&up, &home, &["add", "."]);
+    git_ok(&up, &home, &["commit", "-q", "-m", "c1"]);
+    fs::write(up.join("f.txt"), "two\n").unwrap();
+    git_ok(&up, &home, &["add", "."]);
+    git_ok(&up, &home, &["commit", "-q", "-m", "c2"]);
+
+    let url = format!("file://{}", up.display());
+    git_ok(&root, &home, &["clone", "-q", "--depth=1", &url, shallow.to_str().unwrap()]);
+    let full_id = bolt(&up, &home, &["id", "--tree", "--v3"]);
+    let shallow_id = bolt(&shallow, &home, &["id", "--tree", "--v3"]);
+    assert!(full_id.status.success(), "full id --tree --v3 failed: {}", String::from_utf8_lossy(&full_id.stderr));
+    assert!(shallow_id.status.success(), "shallow id --tree --v3 failed: {}", String::from_utf8_lossy(&shallow_id.stderr));
+    assert_eq!(full_id.stdout, shallow_id.stdout);
+
+    let _ = fs::remove_dir_all(&root);
+}
