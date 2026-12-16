@@ -2,6 +2,21 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## 3.0.1 — 2026-12-16
+
+Patch release fixing `GIT_DIR` handling in opt-in stamping hooks for detached
+`--git-dir`/`--work-tree` repositories.
+
+### Fixed
+- **Stamping hooks honor `GIT_DIR` (`#168`):** `post-commit`, `post-merge`, and
+  `post-rewrite` now open the repository via `open_repo_for_hook()` (matching
+  `reference-transaction`, fixed in `#75`), so committing to a detached
+  `--git-dir`/`--work-tree` repository (such as a bare dotfiles repo) under opt-in
+  `--stamp-commits` stamps the target repository instead of failing outside a checkout
+  or rewriting an enclosing unrelated repository's `HEAD`. Normal `git bolt` CLI commands
+  and `-C` submodule opens retain `GIT_DIR` scrubbing. Added regression test coverage
+  and planted-fault control #67 (`hook_post_commit_honor_git_dir`).
+
 ## 3.0.0 — 2026-12-16
 
 Major upgrade introducing **copy-safe `bolt-links blake3-v3` commit headers** (`SPEC-v3.md`,
