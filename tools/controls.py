@@ -310,6 +310,12 @@ FRONTIER_CONTROLS = [
         "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, extract_blake3_pin_from_refname(&full_ref)?);",
         "r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors",
     ),
+    (
+        "hook_post_commit_honor_git_dir", "src/hooks.rs",
+        "    // Honor Git's `GIT_DIR` in hook context (matching `reference-transaction`) so commits in\n    // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the\n    // target repository and never rewrite an unrelated enclosing checkout.\n    let mut repo = open_repo_for_hook()?;",
+        "    let mut repo = GitRepo::open(None)?;",
+        "audit_post_commit_honors_git_dir_for_sha256_and_bare_worktree_without_touching_enclosing_repo",
+    ),
 ]
 
 
@@ -346,6 +352,8 @@ def main():
                     command += ["--test", "prereg_v3_audit_regressions"]
                 elif name.startswith("r2_"):
                     command += ["--test", "prereg_v3_r2_audit_regressions"]
+                elif name.startswith("hook_post_commit_"):
+                    command += ["--test", "audit_hardening"]
                 elif name.startswith("v3_") and witness != "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict":
                     command += ["--test", "links"]
                 else:

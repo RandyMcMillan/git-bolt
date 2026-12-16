@@ -682,40 +682,77 @@ fn audit_poisoned_git_object_directory_cannot_steer_batch_reads() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Poisoned `GIT_DIR` pointing at a SHA-256 repository must not trick `is_explicit_sha256_repo()`
-/// into silently bypassing hooks inside a SHA-1 repository.
+/// `post-commit` honors Git's `GIT_DIR` (matching `reference-transaction`), stamping the
+/// repository named by `GIT_DIR` (including native SHA-256 and detached `--git-dir`/`--work-tree`
+/// bare dotfiles repositories) without rewriting an unrelated enclosing checkout in `cwd`.
 #[test]
-fn audit_poisoned_sha256_git_dir_cannot_bypass_post_commit_hook() {
-    let root = temp_dir("audit-poison-sha256-bypass");
+fn audit_post_commit_honors_git_dir_for_sha256_and_bare_worktree_without_touching_enclosing_repo() {
+    let root = temp_dir("audit-hook-git-dir");
     let home = root.join("home");
-    let sha1_repo = root.join("sha1");
+    let enclosing_sha1 = root.join("enclosing-sha1");
     let sha256_repo = root.join("sha256");
+    let bare_dot = root.join("dot.git");
+    let dot_wt = enclosing_sha1.join("nested-dotwt");
     fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&sha1_repo).unwrap();
+    fs::create_dir_all(&enclosing_sha1).unwrap();
     fs::create_dir_all(&sha256_repo).unwrap();
+    fs::create_dir_all(&dot_wt).unwrap();
 
+    run_git(&enclosing_sha1, &home, &["init", "-b", "main"]);
+    fs::write(enclosing_sha1.join("outer.txt"), "outer\n").unwrap();
+    run_git(&enclosing_sha1, &home, &["add", "outer.txt"]);
+    run_git(&enclosing_sha1, &home, &["commit", "-m", "enclosing-plain"]);
+    let outer_before = String::from_utf8_lossy(&run_git(&enclosing_sha1, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+
+    // 1) GIT_DIR pointing at a SHA-256 repo stamps the SHA-256 repo (no bypass) and leaves enclosing SHA-1 untouched.
     run_git(&sha256_repo, &home, &["init", "--object-format=sha256", "-b", "main"]);
-    run_git(&sha1_repo, &home, &["init", "-b", "main"]);
-    fs::write(sha1_repo.join("f.txt"), "data\n").unwrap();
-    run_git(&sha1_repo, &home, &["add", "f.txt"]);
-    run_git(&sha1_repo, &home, &["commit", "-m", "plain-commit"]);
-    let before = String::from_utf8_lossy(&run_git(&sha1_repo, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    fs::write(sha256_repo.join("f.txt"), "data\n").unwrap();
+    run_git(&sha256_repo, &home, &["add", "f.txt"]);
+    run_git(&sha256_repo, &home, &["commit", "-m", "sha256-plain"]);
+    let sha256_before = String::from_utf8_lossy(&run_git(&sha256_repo, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
 
     let out = Command::new(git_bolt_bin())
         .args(["__hook-post-commit"])
-        .current_dir(&sha1_repo)
+        .current_dir(&enclosing_sha1)
         .env("HOME", &home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_DIR", sha256_repo.join(".git"))
         .output()
         .unwrap();
-    assert!(out.status.success(), "hook must succeed in sha1 repo: {}", String::from_utf8_lossy(&out.stderr));
-    let after = String::from_utf8_lossy(&run_git(&sha1_repo, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
-    assert_ne!(before, after, "poisoned GIT_DIR pointing to a sha256 repo must NOT bypass post-commit stamping");
+    assert!(out.status.success(), "hook must succeed on GIT_DIR sha256 repo: {}", String::from_utf8_lossy(&out.stderr));
+    let sha256_after = String::from_utf8_lossy(&run_git(&sha256_repo, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_ne!(sha256_before, sha256_after, "GIT_DIR sha256 repo HEAD must be stamped");
+    let raw_sha256 = run_git(&sha256_repo, &home, &["cat-file", "commit", "HEAD"]).stdout;
+    let (parsed256, records256) = git_bolt::chain::parse_commit_links_oid(raw_sha256, git_bolt::git::ObjectFormat::Sha256).unwrap();
+    assert!(matches!(records256.as_slice(), [record] if record.matches(&parsed256)));
+    let outer_after_1 = String::from_utf8_lossy(&run_git(&enclosing_sha1, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_eq!(outer_before, outer_after_1, "enclosing SHA-1 repo HEAD must NOT be rewritten");
 
-    let raw = run_git(&sha1_repo, &home, &["cat-file", "commit", "HEAD"]).stdout;
-    let (parsed, records) = git_bolt::chain::parse_commit_links_oid(raw, git_bolt::git::ObjectFormat::Sha1).unwrap();
-    assert!(matches!(records.as_slice(), [record] if record.matches(&parsed)));
+    // 2) Detached --git-dir / --work-tree (bare dotfiles repo) inside an enclosing repo stamps dot.git, not enclosing_sha1.
+    run_git(&root, &home, &["init", "--bare", "-b", "main", bare_dot.to_str().unwrap()]);
+    fs::write(dot_wt.join("rc"), "export A=1\n").unwrap();
+    let dot_args = ["--git-dir", bare_dot.to_str().unwrap(), "--work-tree", dot_wt.to_str().unwrap()];
+    run_git(&dot_wt, &home, &[dot_args[0], dot_args[1], dot_args[2], dot_args[3], "add", "rc"]);
+    run_git(&dot_wt, &home, &[dot_args[0], dot_args[1], dot_args[2], dot_args[3], "commit", "-m", "dotfile"]);
+    let dot_before = String::from_utf8_lossy(&run_git(&dot_wt, &home, &[dot_args[0], dot_args[1], "rev-parse", "HEAD"]).stdout).trim().to_owned();
+
+    let out_dot = Command::new(git_bolt_bin())
+        .args(["__hook-post-commit"])
+        .current_dir(&dot_wt)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_DIR", &bare_dot)
+        .env("GIT_WORK_TREE", &dot_wt)
+        .output()
+        .unwrap();
+    assert!(out_dot.status.success(), "post-commit on --git-dir bare repo must succeed: {}", String::from_utf8_lossy(&out_dot.stderr));
+    let dot_after = String::from_utf8_lossy(&run_git(&dot_wt, &home, &[dot_args[0], dot_args[1], "rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_ne!(dot_before, dot_after, "bare --git-dir repo HEAD must be stamped");
+    let raw_dot = run_git(&dot_wt, &home, &[dot_args[0], dot_args[1], "cat-file", "commit", "HEAD"]).stdout;
+    let (parsed_dot, records_dot) = git_bolt::chain::parse_commit_links_oid(raw_dot, git_bolt::git::ObjectFormat::Sha1).unwrap();
+    assert!(matches!(records_dot.as_slice(), [record] if record.matches(&parsed_dot)));
+    let outer_after_2 = String::from_utf8_lossy(&run_git(&enclosing_sha1, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
+    assert_eq!(outer_before, outer_after_2, "enclosing repo HEAD must remain untouched after --git-dir post-commit");
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -308,9 +308,10 @@ pub fn run_post_commit_hook_typed() -> Result<(), BoltError> {
     if hook_disabled() {
         return Ok(());
     }
-    // Intentionally scrub `GIT_DIR` via `GitRepo::open(None)` so a poisoned `GIT_DIR` env var
-    // cannot steer `post-commit`/`post-merge`/`post-rewrite` to the wrong repository.
-    let mut repo = GitRepo::open(None)?;
+    // Honor Git's `GIT_DIR` in hook context (matching `reference-transaction`) so commits in
+    // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the
+    // target repository and never rewrite an unrelated enclosing checkout.
+    let mut repo = open_repo_for_hook()?;
     let head_oid = repo.rev_parse_oid("HEAD")?;
     stamp_head(&mut repo, head_oid)
 }
@@ -323,7 +324,7 @@ pub fn run_post_merge_hook_typed() -> Result<(), BoltError> {
     if hook_disabled() || env::args().nth(2).as_deref() == Some("1") {
         return Ok(());
     }
-    let mut repo = GitRepo::open(None)?;
+    let mut repo = open_repo_for_hook()?;
     let head_oid = repo.rev_parse_oid("HEAD")?;
     let (kind, raw) = repo.read_object_oid(&head_oid).map_err(|e| BoltError::policy(e.message))?;
     if kind != ObjKind::Commit {
@@ -360,7 +361,7 @@ pub fn run_post_rewrite_hook_typed() -> Result<(), BoltError> {
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
     let text = std::str::from_utf8(&stdin_bytes).map_err(|_| BoltError::policy("post-rewrite stdin is not valid UTF-8"))?;
-    let mut repo = GitRepo::open(None)?;
+    let mut repo = open_repo_for_hook()?;
     let head_oid = repo.rev_parse_oid("HEAD")?;
     let head_hex = head_oid.to_hex();
     // Require old != new so unchanged fast-forwarded picks (`git rebase -x` / `-r`)
