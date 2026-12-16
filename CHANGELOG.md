@@ -2,12 +2,84 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## Unreleased — v3
+## 3.0.0 — 2026-12-16
 
-- Opt-in stamping writes only [named `bolt-links` observations](SPEC-v3.md), on both SHA1DC and SHA-256 Git. A header copied by a rebase still describes its original objects. Parent count and order are checked separately from agreement with those named subjects.
-- V3 reads v1/v2 artifacts without relabeling them. Old readers are not supported on new stamps: upgrade required verifiers before enabling the new writer. The read-only default is unchanged.
-- **Hooks keep closed checkpoints** (`GBFR` v3 catalog with separate H1 and H3 fields, plus Notebook continuity receipts), replaying without checkpoints whenever a detached v3 observation could name an object behind a cut. Explicit audits remain memory-only.
-- `git bolt id --v3` prints a labeled H3 commit digest; `check --expect` accepts it alongside historical pins (and `+blake3-v3-<hex>` refname pins fail closed rather than silently going unpinned). `check --strict-v3` requires a current v3 stamp; shallow v3 tips report partial coverage rather than "no BLAKE3 headers". `check --json` keeps top-level H1 fields (including H1 submodule counters) separate from the `v3` block. Retained 1.x parsers and gitlink resolvers stay on H1.
+Major upgrade introducing **copy-safe `bolt-links blake3-v3` commit headers** (`SPEC-v3.md`,
+profile `git-bolt-blake3-v3`), **link-closed `GBFR` v3 frontier checkpoints** (21%–99.4%
+faster across all 48 native `x86-9700x` benchmark cells vs `2.0.0` — including `700.8 ms →
+4.54 ms` on 60,000-commit warm branches), a whole-crate simplicity pass, and full
+pre-registered 3-family security & correctness audit remediation (including critical
+workflow YAML scanner and `scan`/`fetch` security fixes).
+
+### Upgrading from 2.x
+- **One-way backward compatibility:** `git-bolt 3.0.0` reads and verifies all historical
+  v1/v2 `bolt-tree` / `bolt-parent` / `bolt-gitlink` commits, `+blake3-` digest-bound tags,
+  `Bolt-Tree:`/`Bolt-Commit:` signed anchors, `.bolt/pins.lock`, and local Notebook rows
+  under frozen `git-bolt-blake3-v1` (H1) without relabeling them.
+- **v3-only writer:** opt-in `--stamp-commits` writes only `bolt-links blake3-v3` headers.
+  Older `1.x`/`2.x` readers are intentionally not supported on v3 stamps: upgrade verifiers
+  before enabling v3 stamping. The read-only default (`git bolt enable`) is unchanged.
+- **Git 2.54+ native hooks** (updated from 2.56+); zero-hook `scan`, `verify`, `fetch`,
+  `lock`, and `tag` continue to work on older Git.
+
+### Added
+- **Copy-safe `bolt-links blake3-v3` headers (`SPEC-v3.md`, `vectors/v3.json`, `lean/GitBolt/Links.lean`, `#165`):**
+  opt-in stamping writes self-describing `t=<oid>:<h3>`, `p=<oid>:<h3>`, and `g=<oid>:<h3>`
+  records on both SHA-1 and native SHA-256 Git repositories. Headers copied verbatim by a
+  rebase or cherry-pick remain valid observations about the objects they name; parent count
+  and order are checked separately from agreement with named subjects.
+- **Link-closed `GBFR` v3 frontier checkpoints & Notebook continuity (`#165`):** hooks reuse
+  BLAKE3-checksummed pack/loose checkpoints storing H1 and H3 digests separately, replaying
+  without checkpoints whenever a detached v3 observation could name an object behind a cut.
+  Explicit audit commands (`verify`, `check`, `fsck`, `scan`, `id`) remain memory-only.
+  Measured on native AMD Ryzen 7 9700X (`tools/bench_links.py`): **21.3%–99.4% faster than
+  `2.0.0`** on all 48 workload cells (`plain-sha1-60000` warm branch `700.8 → 4.54 ms`,
+  warm commit `710.4 → 8.82 ms`; `native-sha1-5000` warm branch `8.07 → 3.77 ms`, warm
+  stamp `17.98 → 12.47 ms`).
+- **v3 CLI inspection (`#165`):** `git bolt id --v3` prints labeled `blake3-v3:` commit
+  digests; `check --expect` accepts v3 digests alongside H1 pins (and `+blake3-v3-<hex>` /
+  versioned refname pins fail closed); `check --strict-v3` requires a current v3 stamp;
+  `check --json` isolates top-level H1 fields from the `v3` block; `coverage` distinguishes
+  `incomplete v3 tip:` from `plain tip:`.
+- **Lean 4 proofs & conformance vectors:** machine-checked proofs of canonical core,
+  anchors, pins, Notebook, policy, and copy-safe v3 link semantics (`lean/GitBolt/Links.lean`,
+  98 L3 conformance vectors) plus SHA-256 conformance vectors (`vectors/v1-sha256.json`)
+  and versioned JSON reports for `status` and `doctor`.
+
+### Changed
+- **Whole-crate simplicity & compile-time boundary pass (`#165`):** introduced typed
+  `H3Digest` (no `From<B3Digest>`), `H3GitlinkMap`, `GitlinkLookup`, `SelectedTreeMap`,
+  `TreeCoverage` + `LinkStatus`, `TagFilter`, `HookInventory`, and typed `BoltError`
+  (replacing exit-code substring scraping), eliminated upward `crate::hooks` dependencies,
+  and expanded planted-fault controls from 20 to **61** (`tools/controls.py`).
+
+### Fixed & Audited
+- **Pre-registered & published 3-family `v3.0.0` security & correctness audit (`audits/v3.0.0/REPORT.md`, `#165`):**
+  audited candidate `ba0bdf95` across 7 clean-room partitions (100% of `src/`, `SPEC.md`,
+  `SPEC-v3.md`, and `lean/GitBolt/Links.lean`) by Claude Fable 5.2, Gemini 4 Neon, and
+  GPT-6.3 Astra (21/21 `finish=stop` across 24 attempts, `$31.95` USD), fixing all 80
+  verified findings (out of 120 triaged) with Causal Testing regressions before release:
+  - **Security (also affected `2.0.0`) — workflow YAML `uses:` scanner bypasses (`src/pins/policy.rs`):**
+    removed the `run` job-ID flow exemption, switched to YAML 1.2 node-start quote lexing
+    (fixing mid-word apostrophe swallowing), failed closed on unclosed/multi-line quoted
+    scalars in block and flow contexts, and stopped entering block-scalar skip mode inside
+    flow collections; added C1 control rejection and URL `userinfo@` redaction.
+  - **Security (also affected `2.0.0`) — `git bolt scan` tag-anchor enforcement:** `scan`
+    now verifies `Bolt-Tree:` and `Bolt-Commit:` anchors via shared `peel_ref_with_anchors`
+    and exits `2` on forged anchors without writing the Notebook.
+  - **Security (also affected `2.0.0`) — `git bolt fetch` rollback:** snapshots and restores
+    fetched `refs/heads/*` (including bare/mirror/refspec fetches), `.git/shallow`, and
+    `FETCH_HEAD`, reports unrestored work refs as errors, and removes destructive
+    `git gc --prune=now --no-cruft` advice.
+  - **Security (also affected `2.0.0`) — leading-`-` pinned refs:** `resolve_full_refname`
+    no longer rejects leading-`-` revisions, enforcing `+blake3-` pins consistently.
+  - **v3 correctness & hardening:** frontier replay when re-stamping legacy `bolt-gitlink`
+    commits, unconditional sorted-unique tree checks, gitlink-free overlay `TreeMemo` reuse,
+    worktree `gitdir/modules` containment, `allow_shallow` enforcement in `verify_commit_v3_with_pin`,
+    deterministic 2-pass witness budgeting, `TagAnchors::for_update` rename enforcement on
+    annotated `+blake3-` tags, non-UTF-8 symbolic ref target parsing, `post-rewrite`
+    `old != new && !head_on_remote` guard, Git-order `gpg.program`/`gpg.openpgp.program`
+    resolution, and explicit scope labels in `git bolt tag --verify`.
 
 ## 2.0.0 — 2026-12-15
 
