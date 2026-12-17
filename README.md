@@ -403,3 +403,22 @@ The 1.x aliases `check`, `fsck`, `policy`, and `coverage` still work.
 - [Advanced use](ADVANCED.md): Git signing, per-commit headers, and strict policies
 - [Changelog](CHANGELOG.md) and [Contributing](CONTRIBUTING.md)
 - [jj-bolt for Jujutsu users](https://github.com/servil-software-factory/jj-bolt)
+
+## Thanks to our early adopters and contributors
+
+Thank you to everyone who reported a bug, sent a fix, wrote vectors or documentation, tried `git-bolt` in a project of their own and told us what happened, or cheered us on:
+
+[@AArnott](https://github.com/AArnott),
+[@aphelionz](https://github.com/aphelionz),
+[@david415](https://github.com/david415),
+[@erenyegit](https://github.com/erenyegit),
+[@hu55a1n1](https://github.com/hu55a1n1),
+[@huitseeker](https://github.com/huitseeker),
+[@Michae2xl](https://github.com/Michae2xl),
+[@patcon](https://github.com/patcon),
+[@smk762](https://github.com/smk762),
+[@vinibarbosabr](https://github.com/vinibarbosabr),
+[@Yonkoo11](https://github.com/Yonkoo11),
+[@zmanian](https://github.com/zmanian).
+
+The list was gathered from GitHub through December 17, 2026. If you belong on it and are missing, open an issue or a pull request.
