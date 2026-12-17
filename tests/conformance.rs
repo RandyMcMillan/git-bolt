@@ -624,6 +624,7 @@ fn v3_writer_vectors_stamp_candidates_byte_for_byte_in_both_object_formats() {
     let doc = read_vector_file("v3-writer.json");
     assert_eq!(doc.get("schema_version").as_i64(), 1);
     let have_ssh_keygen = Command::new("ssh-keygen").arg("-V").output().is_ok();
+    assert!(have_ssh_keygen || std::env::var_os("CI").is_none(), "ssh-keygen is required where CI is set: the signed writer cases would be skipped");
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let scratch = std::env::temp_dir().join(format!("git-bolt-conformance-writer-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&scratch);
@@ -688,7 +689,30 @@ fn v3_writer_vectors_stamp_candidates_byte_for_byte_in_both_object_formats() {
         let mut repo = GitRepo::open(Some(&dir)).unwrap();
         let sig_header: &[u8] = if fmt == "sha1" { b"gpgsig " } else { b"gpgsig-sha256 " };
         let cases = f.get("cases").as_arr();
-        assert_eq!(cases.len(), 20, "{fmt}: cases");
+        let names: Vec<&str> = cases.iter().map(|c| c.get("name").as_str()).collect();
+        let want = [
+            "root",
+            "single_parent",
+            "merge",
+            "octopus_merge",
+            "gitlink",
+            "same_gitlink_twice",
+            "two_gitlinks",
+            "gitlink_not_checked_out",
+            "child_of_plain",
+            "child_of_2_0_0",
+            "amended_2_0_0_commit",
+            "amended_v3_commit",
+            "already_stamped",
+            "repeated_parent",
+            "foreign_headers",
+            "signed",
+            "signed_merge",
+            "signed_resign_false",
+            "encoding_no_final_newline",
+            "mergetag",
+        ];
+        assert_eq!(names, want, "{fmt}: cases");
         let count = |pick: &dyn Fn(&Json) -> bool| cases.iter().filter(|c| pick(c)).count();
         let flags = (count(&|c| c.get("sign").as_bool()), count(&|c| !c.get("resign").as_bool()), count(&|c| c.get("expect").as_str() == "unchanged"));
         assert_eq!(flags, (3, 1, 2), "{fmt}: signed, bolt.resign=false and unchanged cases");
@@ -696,6 +720,13 @@ fn v3_writer_vectors_stamp_candidates_byte_for_byte_in_both_object_formats() {
             let name = c.get("name").as_str();
             let sign = c.get("sign").as_bool();
             let mut candidate = c.get("candidate").as_str().to_owned();
+            if !c.get("resign").as_bool() {
+                // This candidate is taken after the hook ran; if it were stamped, any writer would leave it alone.
+                let raw = &pool[&candidate].1;
+                let headers = &raw[..raw.windows(2).position(|w| w == b"\n\n").unwrap()];
+                let stamped = headers.split(|&b| b == b'\n').any(|l| l.starts_with(b"bolt-links blake3-v3 "));
+                assert!(!stamped, "{fmt} {name}: the candidate is already stamped");
+            }
             if sign {
                 if !have_ssh_keygen {
                     skipped += 1;

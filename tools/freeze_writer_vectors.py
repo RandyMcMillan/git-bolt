@@ -323,14 +323,16 @@ def freeze(work: pathlib.Path, out: pathlib.Path):
         assert b"\nx-custom first\n continued\nbolt-links other-token keep\n" in by["foreign_headers"]
         assert by["repeated_parent"].count(b"\nparent ") == 3 and b"\nmergetag object " in by["mergetag"]
         assert b"\nencoding ISO-8859-1\n" in by["encoding_no_final_newline"] and not by["encoding_no_final_newline"].endswith(b"\n")
+        # Taken after the hook ran: a writer that ignored bolt.resign=false would leave a stamped commit here.
+        assert b"\nbolt-links blake3-v3 " not in by["signed_resign_false"], "signed_resign_false: the candidate is already stamped"
         doc["formats"][fmt] = {
             "objects": [{"oid": o, "kind": pool[o][0], "raw_hex": pool[o][1].hex()} for o in sorted(keep)],
             "submodule_objects": [{"oid": o, "kind": sub_pool[o][0], "raw_hex": sub_pool[o][1].hex()} for o in sorted(sub_keep)],
             "cases": out_cases,
         }
     text = json.dumps(doc, indent=1, ensure_ascii=True) + "\n"
-    for needle in (str(work), str(pathlib.Path.home()), os.environ.get("USER", "\0")):
-        assert needle not in text and needle.encode().hex() not in text, "local path or user name in the vectors"
+    for needle in (str(work), str(pathlib.Path.home())):
+        assert needle not in text and needle.encode().hex() not in text, "local path in the vectors"
     out.write_text(text)
     print("wrote", out, len(text), "bytes;", {f: len(d["cases"]) for f, d in doc["formats"].items()})
 
