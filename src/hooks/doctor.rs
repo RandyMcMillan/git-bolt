@@ -71,6 +71,41 @@ impl DoctorReport {
     }
 }
 
+/// `git bolt doctor --repair`: repair each Notebook file that does not load, and report
+/// each. `ok` is false where a file was left as it was (unreadable, or holding a Git ID
+/// under two records) or the Notebook could not be looked at.
+pub fn doctor_repair() -> DoctorReport {
+    use crate::notebook::Repair;
+    let mut rep = DoctorReport { lines: Vec::new(), ok: true };
+    let path = match Notebook::default_path() {
+        Ok(p) => p,
+        Err(e) => {
+            rep.push("FAIL", format!("notebook: {e}"));
+            return rep;
+        }
+    };
+    match Notebook::repair_at(&path) {
+        Err(e) => rep.push("FAIL", format!("notebook: {e}")),
+        Ok(done) if done.is_empty() => rep.push("PASS", format!("notebook: {} (every file loads; nothing to repair)", path.display())),
+        Ok(done) => {
+            for (file, repair) in done {
+                match repair {
+                    Repair::Repaired { kept, dropped, cause, backup } => rep.push(
+                        "REPAIRED",
+                        format!(
+                            "notebook: {}: kept {kept} record(s), dropped {dropped} line(s) ({cause}); the damaged file is unchanged at {}",
+                            file.display(),
+                            backup.display()
+                        ),
+                    ),
+                    Repair::Refused(why) => rep.push("FAIL", format!("notebook: {why}; nothing in it was changed")),
+                }
+            }
+        }
+    }
+    rep
+}
+
 /// Run read-only onboarding and configuration diagnostics (`git bolt doctor`).
 pub fn doctor_report() -> DoctorReport {
     diagnose(None)

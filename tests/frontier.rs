@@ -323,6 +323,28 @@ fn changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict() {
     }
 }
 
+/// `git bolt doctor --repair` rewrites a Notebook file, which is no append: the continuity
+/// trail breaks, and the next hook does not trust its checkpoint. The record the damage
+/// took is therefore recorded again. No hook runs between the damage and the repair, so
+/// it is the repaired file that the hook finds changed (#181).
+#[test]
+fn a_repaired_notebook_is_replayed_and_gets_back_the_record_the_damage_took() {
+    let r = Repo::new("sha1");
+    let root = r.packed();
+    let tip = r.head();
+    r.visit(&tip);
+    let rows = shards(&r.book);
+    let file = r.book.join(format!("{}.tsv", &root[..2]));
+    let whole = fs::read(&file).unwrap();
+    fs::write(&file, &whole[..whole.len() - 20]).unwrap();
+    let repair = r.bolt().args(["doctor", "--repair"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&repair.stdout).contains("dropped 1 line(s) (its last line cut short)"), "{repair:?}");
+    success(repair);
+    assert_ne!(shards(&r.book), rows, "the repaired file lacks the cut record");
+    success(r.hook(&[(&tip, "refs/heads/again")], false));
+    assert_eq!(shards(&r.book), rows, "the hook after the repair did not walk the graph again");
+}
+
 #[test]
 fn sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold() {
     let mut a = Repo::new("sha1");

@@ -130,6 +130,37 @@ CONTROLS = [
         "if !task.signed_layers.is_empty() {",
         "if false && !task.signed_layers.is_empty() {",
     ),
+    # `git bolt doctor --repair` (#181).
+    (
+        "repair_drops_a_conflicting_pair",
+        "src/notebook.rs",
+        ".map_err(|_| nb.two_records(lineno, kind, oid, b3))?,",
+        ".unwrap_or_else(|_| dropped += 1),",
+    ),
+    (
+        "repair_backup_lacks_the_damaged_bytes",
+        "src/notebook.rs",
+        "let written = f.write_all(raw).and_then(|()| f.sync_all())",
+        "let written = f.sync_all()",
+    ),
+    (
+        "repair_keeps_no_record",
+        "src/notebook.rs",
+        "            Ok(found) => found,\n            Err(conflict) =>",
+        "            Ok((_, dropped, cause)) => (Self::default(), dropped, cause),\n            Err(conflict) =>",
+    ),
+    (
+        "repair_replaces_an_unreadable_file",
+        "src/notebook.rs",
+        'Err(e) => return Some(Repair::Refused(format!("{e}{}", owner_and_mode(file)))),',
+        "Err(_) => {\n                let _ = fs::remove_file(file);\n                Vec::new()\n            }",
+    ),
+    (
+        "repair_rewrites_a_file_that_loads",
+        "src/notebook.rs",
+        "if Self::parse_reader_bounded(Cursor::new(&raw), MAX_NOTEBOOK_BYTES).is_ok() {",
+        "if false {",
+    ),
 ]
 
 

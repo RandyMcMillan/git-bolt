@@ -206,6 +206,91 @@ where
     Ok(())
 }
 
+/// The Notebook's files: the one flat file, or the `<00..ff>.tsv` shards present in the
+/// directory, in name order. None where the path does not exist; a symlink is refused.
+fn notebook_files(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("inspect notebook {}: {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to read symlinked notebook {}", path.display()));
+    }
+    if meta.file_type().is_file() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(path).map_err(|e| format!("read notebook dir {}: {e}", path.display()))? {
+        let p = entry.map_err(|e| format!("read notebook dir entry: {e}"))?.path();
+        let is_shard =
+            p.file_name().and_then(|n| n.to_str()).and_then(|s| s.strip_suffix(".tsv")).is_some_and(|stem| stem.len() == 2 && crate::hex::is_lower_hex(stem));
+        if is_shard {
+            files.push(p);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// A damaged Notebook file's bytes, safe in a backup beside it. Only `backup_unchanged`
+/// makes one and the rewrite takes one, so the rewrite cannot come first.
+struct BackedUp(PathBuf);
+
+/// Make a new name in `dir` durable. Windows has no way to sync a directory.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    if cfg!(unix) { File::open(dir)?.sync_all() } else { Ok(()) }
+}
+
+/// Copy a damaged Notebook file's bytes, unchanged, to a new file beside it: the first
+/// `<name>.damaged-N` that no earlier backup has. The copy and its name are synced before
+/// the caller rewrites the original, so a crash between the two leaves the damaged file in
+/// place and still refused. A copy that could not be completed is removed.
+fn backup_unchanged(file: &Path, raw: &[u8]) -> Result<BackedUp, String> {
+    let name = file.file_name().ok_or_else(|| format!("notebook {} has no file name", file.display()))?;
+    let mut opts = private_open_options(true);
+    opts.create_new(true);
+    for n in 1..=9999u32 {
+        let mut backup_name = name.to_os_string();
+        backup_name.push(format!(".damaged-{n}"));
+        let backup = file.with_file_name(backup_name);
+        match opts.open(&backup) {
+            Ok(mut f) => {
+                let written = f.write_all(raw).and_then(|()| f.sync_all()).and_then(|()| sync_dir(parent_or_dot(file)));
+                return written.map(|()| BackedUp(backup.clone())).map_err(|e| {
+                    let _ = fs::remove_file(&backup);
+                    format!("write backup {}: {e}", backup.display())
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("create backup {}: {e}", backup.display())),
+        }
+    }
+    Err(format!("{} has 9999 backups already; remove some", file.display()))
+}
+
+/// A file's owner and mode as the OS reports them, for a file that cannot be read.
+fn owner_and_mode(file: &Path) -> String {
+    #[cfg(unix)]
+    if let Ok(m) = fs::symlink_metadata(file) {
+        use std::os::unix::fs::MetadataExt;
+        return format!(" (owner uid {}, mode {:04o})", m.uid(), m.mode() & 0o7777);
+    }
+    let _ = file;
+    String::new()
+}
+
+/// What `git bolt doctor --repair` did with one Notebook file that does not load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Repair {
+    /// Every record that parses is kept in the rewritten file; the damaged file is,
+    /// unchanged, at `backup`.
+    Repaired { kept: usize, dropped: usize, cause: String, backup: PathBuf },
+    /// Left exactly as it was, with the reason: a file that cannot be read, or one
+    /// that holds a Git ID under two records.
+    Refused(String),
+}
+
 /// Cross-platform OS advisory file lock (kernel-released automatically on process exit,
 /// SIGINT, or SIGKILL — zero stale lockfiles).
 pub(crate) struct FileLock(File);
@@ -352,30 +437,106 @@ impl Notebook {
     /// Count total entries across a single-file notebook or a 256-way sharded directory.
     /// Returns `Ok(0)` only when the path genuinely does not exist; permission, symlink, or parse errors fail closed.
     pub fn count_entries_at(path: &Path) -> Result<usize, String> {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(format!("inspect notebook {}: {e}", path.display())),
-        };
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing to read symlinked notebook {}", path.display()));
-        }
-        if meta.file_type().is_file() {
-            return Ok(Self::load(path)?.len());
-        }
         let mut total = 0usize;
-        for entry in fs::read_dir(path).map_err(|e| format!("read notebook dir {}: {e}", path.display()))? {
-            let p = entry.map_err(|e| format!("read notebook dir entry: {e}"))?.path();
-            let is_shard = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|s| s.strip_suffix(".tsv"))
-                .is_some_and(|stem| stem.len() == 2 && crate::hex::is_lower_hex(stem));
-            if is_shard {
-                total += Self::load(&p)?.len();
-            }
+        for file in notebook_files(path)? {
+            total += Self::load(&file)?.len();
         }
         Ok(total)
+    }
+
+    /// `git bolt doctor --repair`: under the writer lock, repair each Notebook file that
+    /// does not load, and say what was done with each. A file that loads is not touched.
+    ///
+    /// A damaged file is first copied, unchanged, to a backup beside it; then every record
+    /// of it that parses is written back through a temporary file and a rename. Two files
+    /// are left exactly as they were: one that cannot be read (there is nothing to keep),
+    /// and one that holds a Git ID under two records, which is no damage but the finding
+    /// the Notebook exists to report. The rewrite is no append, so the continuity trail
+    /// breaks and the next hook checks every observation again.
+    pub fn repair_at(path: &Path) -> Result<Vec<(PathBuf, Repair)>, String> {
+        if notebook_files(path)?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _lock = Self::write_lock(path, Self::is_single_file_path(path))?;
+        Ok(notebook_files(path)?.into_iter().filter_map(|file| Self::repair_file(&file).map(|repair| (file, repair))).collect())
+    }
+
+    /// `None` for a file that loads. The file is read once, and that one snapshot is
+    /// judged, backed up and salvaged: no file is rewritten on the word of an earlier read.
+    fn repair_file(file: &Path) -> Option<Repair> {
+        let read = read_bounded_regular_bytes_opt(file, MAX_NOTEBOOK_BYTES, "notebook")
+            .and_then(|raw| raw.ok_or_else(|| format!("notebook {} is gone", file.display())));
+        let raw = match read {
+            Ok(raw) => raw,
+            Err(e) => return Some(Repair::Refused(format!("{e}{}", owner_and_mode(file)))),
+        };
+        if Self::parse_reader_bounded(Cursor::new(&raw), MAX_NOTEBOOK_BYTES).is_ok() {
+            return None;
+        }
+        let (kept, dropped, cause) = match Self::salvage(&raw) {
+            Ok(found) => found,
+            Err(conflict) => return Some(Repair::Refused(format!("notebook {}: {conflict}", file.display()))),
+        };
+        Some(match backup_unchanged(file, &raw).and_then(|backup| kept.rewrite(file, backup)) {
+            Ok(backup) => Repair::Repaired { kept: kept.len(), dropped, cause, backup },
+            Err(e) => Repair::Refused(e),
+        })
+    }
+
+    /// Replace a damaged file with these records. It takes that file's backup, which only
+    /// `backup_unchanged` makes, and gives back where the backup is.
+    fn rewrite(&self, file: &Path, backup: BackedUp) -> Result<PathBuf, String> {
+        self.save(file).map(|()| backup.0)
+    }
+
+    /// The two records one Git ID has in a file: the one kept so far and the one at `lineno`.
+    fn two_records(&self, lineno: usize, kind: ObjKind, oid: GitOid, b3: B3Digest) -> String {
+        let (first_kind, first_b3) = self.entries[&oid];
+        let id = oid.to_hex();
+        format!(
+            "line {lineno}: one Git ID under two records: {} {id} blake3:{} and {} {id} blake3:{}",
+            first_kind.as_str(),
+            to_hex(&first_b3),
+            kind.as_str(),
+            to_hex(&b3)
+        )
+    }
+
+    /// Every record of a damaged file that parses, the number of lines that are no record,
+    /// and the damage as seen. `Err`, naming both records, where two share a Git ID.
+    fn salvage(raw: &[u8]) -> Result<(Self, usize, String), String> {
+        let mut nb = Self::default();
+        let (mut dropped, mut header, mut last_dropped) = (0usize, false, false);
+        for (i, bytes) in raw.split(|&b| b == b'\n').enumerate() {
+            let lineno = i + 1;
+            let line = std::str::from_utf8(bytes).map(|l| l.strip_suffix('\r').unwrap_or(l));
+            if lineno == 1 && line == Ok(HEADER) {
+                header = true;
+                continue;
+            }
+            last_dropped = false;
+            match line.map_err(|_| String::new()).and_then(|l| Self::parse_record(lineno, l)) {
+                Ok(None) => {}
+                Ok(Some((kind, oid, b3))) => nb.check_and_record(kind, oid, b3).map(drop).map_err(|_| nb.two_records(lineno, kind, oid, b3))?,
+                Err(_) => {
+                    dropped += 1;
+                    last_dropped = true;
+                }
+            }
+        }
+        let mut seen = Vec::new();
+        if raw.is_empty() {
+            seen.push("an empty file");
+        } else if !header {
+            seen.push("no header line");
+        }
+        if last_dropped {
+            seen.push("its last line cut short");
+        }
+        if dropped > usize::from(last_dropped) {
+            seen.push("lines that are no record");
+        }
+        Ok((nb, dropped, seen.join(", ")))
     }
 
     pub fn len(&self) -> usize {
@@ -434,8 +595,16 @@ impl Notebook {
     }
 
     fn parse_entry_line(nb: &mut Self, lineno: usize, line: &str) -> Result<(), String> {
-        if line.is_empty() || line.starts_with('#') {
+        let Some((kind, oid, b3)) = Self::parse_record(lineno, line)? else {
             return Ok(());
+        };
+        nb.check_and_record(kind, oid, b3).map(drop).map_err(|col| format!("line {lineno}: internal notebook conflict: {col}"))
+    }
+
+    /// The record a line holds: `Ok(None)` for an empty line or a comment.
+    fn parse_record(lineno: usize, line: &str) -> Result<Option<(ObjKind, GitOid, B3Digest)>, String> {
+        if line.is_empty() || line.starts_with('#') {
+            return Ok(None);
         }
         let mut parts = line.split('\t');
         let kind_s = parts.next().ok_or_else(|| format!("line {lineno}: missing object kind"))?;
@@ -452,10 +621,7 @@ impl Notebook {
         };
         let oid = GitOid::from_hex_auto(oid_s).map_err(|e| format!("line {lineno}: {e}"))?;
         let b3 = decode_lower_hex::<32>(b3_s).map_err(|e| format!("line {lineno}: invalid blake3 digest: {e}"))?;
-        if let Err(col) = nb.check_and_record(kind, oid, b3) {
-            return Err(format!("line {lineno}: internal notebook conflict: {col}"));
-        }
-        Ok(())
+        Ok(Some((kind, oid, b3)))
     }
 
     /// Parse strict `# git-bolt-notebook-v1` TSV text.
@@ -760,6 +926,65 @@ pub fn scan_repo_to_path(repo: &mut GitRepo, notebook_path: &Path, allow_shallow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `doctor --repair` keeps every record that parses, counts the lines that are none,
+    /// names the damage as seen, and refuses a file that holds a Git ID under two records.
+    #[test]
+    fn salvage_keeps_what_parses_and_refuses_a_conflicting_pair() {
+        let (one, two) = ("1".repeat(40), "2".repeat(40));
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let found = |raw: &[u8]| Notebook::salvage(raw).map(|(nb, dropped, cause)| (nb.len(), dropped, cause));
+        let whole = format!("{HEADER}\ncommit\t{one}\t{a}\nblob\t{two}\t{b}\n");
+        assert_eq!(found(whole.as_bytes()), Ok((2, 0, String::new())), "a sound file loses nothing");
+        assert_eq!(found(b""), Ok((0, 0, "an empty file".into())));
+        // Cut inside the last record: the record before it is kept.
+        assert_eq!(found(&whole.as_bytes()[..whole.len() - 20]), Ok((1, 1, "its last line cut short".into())));
+        // Cut at the end of a complete record that only lost its newline: still a record.
+        assert_eq!(found(&whole.as_bytes()[..whole.len() - 1]), Ok((2, 0, String::new())));
+        let headless = &whole[HEADER.len() + 1..];
+        assert_eq!(found(headless.as_bytes()), Ok((2, 0, "no header line".into())));
+        let mut garbled = format!("{HEADER}\ncommit\t{one}\t{a}\nnot a record\n").into_bytes();
+        garbled.extend_from_slice(b"\xff\xfe\n");
+        garbled.extend_from_slice(format!("blob\t{two}\t{b}\n").as_bytes());
+        assert_eq!(found(&garbled), Ok((2, 2, "lines that are no record".into())));
+        // One Git ID under two digests, or under two kinds: both records named, nothing kept.
+        for (second, named) in [
+            (format!("commit\t{one}\t{b}"), format!("commit {one} blake3:{a} and commit {one} blake3:{b}")),
+            (format!("blob\t{one}\t{a}"), format!("commit {one} blake3:{a} and blob {one} blake3:{a}")),
+        ] {
+            // A line that is no record, before the pair, does not turn the pair into damage.
+            let err = Notebook::salvage(format!("{HEADER}\ncommit\t{one}\t{a}\nnot a record\n{second}\n").as_bytes()).unwrap_err();
+            assert_eq!(err, format!("line 4: one Git ID under two records: {named}"));
+        }
+    }
+
+    /// The state a crash between the backup and the rewrite leaves: the damaged file in
+    /// place, unchanged and still refused. (`rewrite` takes the `BackedUp` that only the
+    /// backup makes, so the other order does not compile.) A later run backs the file up
+    /// again under a new name, overwrites no earlier backup, and touches no file that loads.
+    #[test]
+    fn a_backup_alone_leaves_the_damaged_file_refused_and_no_backup_is_overwritten() {
+        let dir = env::temp_dir().join(format!("git-bolt-repair-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("04.tsv");
+        let damaged = format!("{HEADER}\ncommit\t{}\t{}", "1".repeat(40), "a".repeat(45));
+        fs::write(&file, &damaged).unwrap();
+        let first = backup_unchanged(&file, damaged.as_bytes()).unwrap().0;
+        assert_eq!(first, dir.join("04.tsv.damaged-1"));
+        assert_eq!(fs::read(&first).unwrap(), damaged.as_bytes());
+        assert_eq!(fs::read(&file).unwrap(), damaged.as_bytes(), "the damaged file is as it was");
+        assert!(Notebook::load(&file).is_err(), "and still refused");
+        // The whole repair, run after that crash: a second backup, and the file loads.
+        let done = Notebook::repair_at(&dir).unwrap();
+        let second = dir.join("04.tsv.damaged-2");
+        assert_eq!(done, [(file.clone(), Repair::Repaired { kept: 0, dropped: 1, cause: "its last line cut short".into(), backup: second.clone() })]);
+        assert_eq!(fs::read(&first).unwrap(), damaged.as_bytes());
+        assert_eq!(fs::read(&second).unwrap(), damaged.as_bytes());
+        assert_eq!(Notebook::load(&file).unwrap().len(), 0);
+        assert!(Notebook::repair_at(&dir).unwrap().is_empty(), "a Notebook that loads is not touched");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_rejects_malformed_and_conflicting_lines() {

@@ -151,3 +151,133 @@ fn scan_works_on_native_sha256_repo() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// `git bolt doctor --repair` (#181), over a one-file Notebook and a sharded one. A file
+/// that does not load is refused by every command; the repair keeps each record that
+/// parses, leaves the damaged bytes in a backup beside the file, and rewrites no file that
+/// loads. A Git ID under two records and a file that cannot be read are reported and left
+/// exactly as they were.
+#[test]
+fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is_no_damage() {
+    for flat in [true, false] {
+        let root = temp_dir(if flat { "repair-flat" } else { "repair-shards" });
+        let (home, repo, dir) = (root.join("home"), root.join("repo"), root.join("notebook"));
+        for d in [&home, &repo, &dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let book = if flat { dir.join("book.tsv") } else { dir.clone() };
+        git_ok(&repo, &home, &["init", "-b", "main"]);
+        for name in ["one", "two", "three"] {
+            fs::write(repo.join(name), name).unwrap();
+            git_ok(&repo, &home, &["add", name]);
+            git_ok(&repo, &home, &["commit", "-m", name]);
+        }
+        let run = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_BOLT_NOTEBOOK", &book)
+                .env_remove("GIT_BOLT_NO_NOTEBOOK")
+                .args(args)
+                .output()
+                .unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+        };
+        // Each file's name, bytes and (on Unix) inode: a file written anew, even with the
+        // same bytes, has another inode.
+        let files = || -> Vec<(String, Vec<u8>, u64)> {
+            let mut all: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.is_file() && !p.file_name().unwrap().to_str().unwrap().starts_with('.'))
+                .map(|p| {
+                    #[cfg(unix)]
+                    let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&p).unwrap());
+                    #[cfg(not(unix))]
+                    let inode = 0;
+                    (p.file_name().unwrap().to_str().unwrap().to_owned(), fs::read(&p).unwrap(), inode)
+                })
+                .collect();
+            all.sort();
+            all
+        };
+        assert!(run(&["scan"]).0);
+        let sound = files();
+        assert_eq!(sound.len() == 1, flat, "one file, or the records in several shards");
+        let (ok, said) = run(&["doctor", "--repair"]);
+        assert!(ok && said.contains("nothing to repair"), "{said}");
+        assert_eq!(files(), sound, "a Notebook that loads is not rewritten");
+
+        // The file with the most records. The one-file Notebook holds them all (three
+        // commits, trees and blobs), so its cut last line leaves others to keep.
+        let (name, whole, _) = sound.iter().max_by_key(|(_, bytes, _)| bytes.len()).unwrap().clone();
+        let target = dir.join(&name);
+        let records = whole.iter().filter(|&&b| b == b'\n').count() - 1;
+        assert!(!flat || records == 9, "{records} records in the one file");
+        let header_end = whole.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let damages: [(&str, Vec<u8>, usize, usize, &str); 3] = [
+            ("emptied", Vec::new(), 0, 0, "an empty file"),
+            ("cut", whole[..whole.len() - 20].to_vec(), records - 1, 1, "its last line cut short"),
+            ("headless", whole[header_end..].to_vec(), records, 0, "no header line"),
+        ];
+        for (n, (label, damaged, kept, dropped, cause)) in damages.into_iter().enumerate() {
+            fs::write(&target, &damaged).unwrap();
+            let (ok, said) = run(&["scan"]);
+            assert!(!ok && said.contains(&name), "{label}: a damaged file is refused: {said}");
+            let (ok, said) = run(&["doctor", "--repair"]);
+            let backup = dir.join(format!("{name}.damaged-{}", n + 1));
+            let line = format!("kept {kept} record(s), dropped {dropped} line(s) ({cause}); the damaged file is unchanged at {}", backup.display());
+            assert!(ok && said.contains("REPAIRED notebook: ") && said.contains(&line), "{label}: {said}");
+            assert_eq!(fs::read(&backup).unwrap(), damaged, "{label}: the backup is the damaged file, unchanged");
+            // Every other file is the file it was, and the scan puts back what the damage took.
+            let now = files();
+            for other in sound.iter().filter(|(f, ..)| *f != name) {
+                assert!(now.contains(other), "{label}: {} was rewritten", other.0);
+            }
+            let (ok, said) = run(&["scan"]);
+            assert!(ok && said.contains(&format!("+{} new", records - kept)), "{label}: {said}");
+            assert_eq!(fs::read(&target).unwrap(), whole, "{label}: the file holds its records again");
+        }
+
+        // A Git ID under two digests or two kinds is no damage, with or without a line
+        // that is no record before it: both records are printed and nothing changes.
+        let before = files();
+        let record = String::from_utf8(whole[header_end..].to_vec()).unwrap().lines().next().unwrap().to_owned();
+        let [kind, id, digest] = record.split('\t').collect::<Vec<_>>()[..] else { panic!("{record}") };
+        let other_digest = if digest.starts_with('0') { "1".repeat(64) } else { "0".repeat(64) };
+        let other_kind = if kind == "blob" { "tree" } else { "blob" };
+        for (extra, second_kind, second_digest) in
+            [("", kind, other_digest.as_str()), ("", other_kind, digest), ("not a record\n", kind, other_digest.as_str())]
+        {
+            let mut conflicting = whole.clone();
+            conflicting.extend_from_slice(format!("{extra}{second_kind}\t{id}\t{second_digest}\n").as_bytes());
+            fs::write(&target, &conflicting).unwrap();
+            let (ok, said) = run(&["doctor", "--repair"]);
+            let both = format!("one Git ID under two records: {kind} {id} blake3:{digest} and {second_kind} {id} blake3:{second_digest}");
+            assert!(!ok && said.contains("FAIL notebook: ") && said.contains(&both) && said.contains("nothing in it was changed"), "{said}");
+            assert_eq!(fs::read(&target).unwrap(), conflicting);
+            let names = |all: &[(String, Vec<u8>, u64)]| all.iter().map(|(f, ..)| f.clone()).collect::<Vec<_>>();
+            assert_eq!(names(&files()), names(&before), "no backup of a file that was not repaired");
+        }
+        fs::write(&target, &whole).unwrap();
+
+        // A file that cannot be read: its owner and mode are reported and nothing changes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let before = files();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads any file; the case is then no case.
+            if fs::File::open(&target).is_err() {
+                let (ok, said) = run(&["doctor", "--repair"]);
+                assert!(!ok && said.contains("FAIL notebook: ") && said.contains("(owner uid ") && said.contains(", mode 0000)"), "{said}");
+                assert!(said.contains("nothing in it was changed"), "{said}");
+            }
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(files(), before);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+}

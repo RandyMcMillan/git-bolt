@@ -10,10 +10,10 @@ use git_bolt::error::BoltError;
 use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    MissingPolicy, coverage_report_verbose_typed, create_bolt_tag_typed, disable_bolt, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
-    format_bolt_tag_typed, format_inspection_human, format_inspection_json, format_links_human, fsck_repo_with_options_typed, inspect_revision_links_typed,
-    run_post_commit_hook_typed, run_post_merge_hook_typed, run_post_rewrite_hook_typed, run_reference_transaction_hook_typed, set_missing_policy,
-    status_report, status_report_json,
+    MissingPolicy, coverage_report_verbose_typed, create_bolt_tag_typed, disable_bolt, doctor_repair, doctor_report, doctor_report_json, enable_bolt,
+    enable_bolt_read_only, format_bolt_tag_typed, format_inspection_human, format_inspection_json, format_links_human, fsck_repo_with_options_typed,
+    inspect_revision_links_typed, run_post_commit_hook_typed, run_post_merge_hook_typed, run_post_rewrite_hook_typed, run_reference_transaction_hook_typed,
+    set_missing_policy, status_report, status_report_json,
 };
 use git_bolt::notebook::{Notebook, parse_fetch_head_oids, scan_repo_to_path_in_session, scan_repo_to_path_typed};
 use git_bolt::pins::{
@@ -40,7 +40,7 @@ Commands:
   git bolt id [<rev>] [--v3]            print the historical ID or a labeled blake3-v3 ID
   git bolt check [<rev>] [--strict-v3]  inspect named tree and parent observations
   git bolt status [--json]              show active hooks, notebook, policy, and lockfile summary
-  git bolt doctor [--json]              diagnose Git version, hooks, policy, and repo compatibility
+  git bolt doctor [--json | --repair]   diagnose Git version, hooks, policy, and repo compatibility
 
 Exit codes: 0 = verified, 1 = missing pin / policy / usage error, 2 = COLLISION / DIGEST MISMATCH.
 Run `git bolt help <command>` (or `git bolt <command> --help`) for options.
@@ -73,7 +73,9 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage: git bolt id [<rev>] [--commit | --tree] [--v3]\n\nPrint a historical 64-hex BLAKE3 commit digest (default) or tree digest (--tree). Use --v3 for a separately labeled v3 measurement.\n"
         }
         "status" => "usage: git bolt status [--json]\n\nPrint a concise summary of active hooks, local notebook, policy, lockfile, and current repository.\n",
-        "doctor" => "usage: git bolt doctor [--json]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n",
+        "doctor" => {
+            "usage: git bolt doctor [--json | --repair]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n\n--repair  Repair each Notebook file that does not load: copy it unchanged to `<file>.damaged-N` beside it, then\n          rewrite it with every record that still parses. A file that cannot be read, or that holds a Git ID\n          under two records, is reported and left as it is.\n"
+        }
         "check" => "usage: git bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n",
         "verify history" => {
             "usage:\n  git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
@@ -1037,6 +1039,13 @@ fn cmd_doctor(args: &[String]) -> CliResult {
         let (ok, json) = doctor_report_json();
         println!("{json}");
         return if ok { Ok(()) } else { Err("doctor found one or more problems".into()) };
+    }
+    if args == ["--repair"] {
+        let report = doctor_repair();
+        for line in &report.lines {
+            println!("{line}");
+        }
+        return if report.ok { Ok(()) } else { Err("doctor --repair left one or more Notebook files as they were (see above)".into()) };
     }
     no_args(args, "doctor", || {
         let report = doctor_report();

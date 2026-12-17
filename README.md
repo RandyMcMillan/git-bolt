@@ -63,6 +63,8 @@ The **Notebook** remembers, for every commit, tree, and blob you fetch or scan, 
 
 The Notebook rejects a Git ID that turns up as two different kinds of object, such as a commit in one place and a file in another. Tags are verified through the digests they carry (see [Publish a release](#publish-a-release)), so the Notebook holds commits, trees, and blobs only. For a read-only `$HOME` or a sandbox, set `GIT_BOLT_NOTEBOOK=<writable-dir>`, `GIT_BOLT_NO_NOTEBOOK=1`, or `bolt.notebook = false`.
 
+A Notebook file that is damaged (emptied, cut short, or unreadable) is refused, and updates stop until it is dealt with. `git bolt doctor --repair` copies the damaged file, unchanged, to `<file>.damaged-N` beside it, then rewrites it with every record that still parses; the next check records the rest again from what is on disk. Two files it reports and leaves as they are: one it cannot read, and one that holds a Git ID under two records, which is not damage but the very thing the Notebook is there to report.
+
 The hook that `git bolt enable` installs is Git's `reference-transaction` hook: Git runs it whenever it is about to move a branch or tag. It works alongside your `core.hooksPath` setting (where Git looks for your own hooks) and leaves every commit as it is. Each time it runs, it checks three things:
 
 - **Arriving objects.** It compares every commit, folder, and file with earlier Notebook records, then records what it verified.
@@ -389,7 +391,7 @@ An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats both `
 | `git bolt id` | Print the historical digest, computed under the original v1/v2 rules (`--commit` or `--tree`); `--v3` selects a labeled v3 digest. |
 | `git bolt check HEAD --json` | Cross-check the digests recorded for a commit and report how completely it is stamped. `--strict-v3` requires the new stamp. |
 | `git bolt status` | Show active hooks, Notebook, policy, lockfile, and repository status. |
-| `git bolt doctor` | Diagnose Git version, hooks, policy, and repository compatibility. |
+| `git bolt doctor` | Diagnose Git version, hooks, policy, and repository compatibility. `--repair` repairs a damaged Notebook file and keeps a backup of it. |
 
 The 1.x aliases `check`, `fsck`, `policy`, and `coverage` still work.
 
