@@ -7,3 +7,4 @@ import GitBolt.CommitHeader
 import GitBolt.Pin
 import GitBolt.Notebook
 import GitBolt.Policy
+import GitBolt.Frontier

@@ -357,3 +357,36 @@ LINK_CASE sha256_repeat
 OID_LEN 64
 RAW "tree 1010101010101010101010101010101010101010101010101010101010101010\nparent cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\nparent cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\nauthor Alice <alice@example.org> 1795850000 +0000\ncommitter Alice <alice@example.org> 1795850000 +0000\nbolt-links blake3-v3 sha256 t=1010101010101010101010101010101010101010101010101010101010101010:1111111111111111111111111111111111111111111111111111111111111111 p=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:2222222222222222222222222222222222222222222222222222222222222222\n\nlinks\n"
 LINK_CURRENT false
+FRONTIER_CASE no_cuts_no_pending
+FRONTIER_INPUT pending=0 prior=- cuts=0 used=false trial=false
+FRONTIER_EXPECTED false
+FRONTIER_CASE pending_without_frontier_or_trial
+FRONTIER_INPUT pending=1 prior=- cuts=0 used=false trial=false
+FRONTIER_EXPECTED false
+FRONTIER_CASE pending_used_zero_cuts
+FRONTIER_INPUT pending=1 prior=- cuts=0 used=true trial=false
+FRONTIER_EXPECTED true
+FRONTIER_CASE pending_with_frontier
+FRONTIER_INPUT pending=1 prior=- cuts=1 used=true trial=false
+FRONTIER_EXPECTED true
+FRONTIER_CASE pending_with_coverage_trial
+FRONTIER_INPUT pending=1 prior=- cuts=0 used=false trial=true
+FRONTIER_EXPECTED true
+FRONTIER_CASE single_cut_prior_present
+FRONTIER_INPUT pending=0 prior=present cuts=1 used=true trial=false
+FRONTIER_EXPECTED false
+FRONTIER_CASE multi_cut_empty_prior
+FRONTIER_INPUT pending=0 prior=- cuts=2 used=true trial=false
+FRONTIER_EXPECTED false
+FRONTIER_CASE multi_cut_present_not_used
+FRONTIER_INPUT pending=0 prior=present cuts=2 used=false trial=false
+FRONTIER_EXPECTED false
+FRONTIER_CASE multi_cut_prior_absent
+FRONTIER_INPUT pending=0 prior=absent cuts=2 used=true trial=false
+FRONTIER_EXPECTED false
+FRONTIER_CASE multi_cut_prior_present
+FRONTIER_INPUT pending=0 prior=present cuts=2 used=true trial=false
+FRONTIER_EXPECTED true
+FRONTIER_CASE multi_cut_prior_mixed
+FRONTIER_INPUT pending=0 prior=absent,present cuts=2 used=true trial=false
+FRONTIER_EXPECTED true

@@ -326,3 +326,116 @@ impl DigestCache {
         blobs.chain(trees).chain(commits)
     }
 }
+
+#[cfg(test)]
+mod frontier_lean_conformance {
+    use super::*;
+    use crate::cache::SealedClaim;
+    use crate::canonical::H3Digest;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn needs_replay_matches_lean_frontier_vectors() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("git-bolt-lean-frontier-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let st = Command::new("git")
+            .args(["init", "-q", "--object-format=sha1", dir.to_str().unwrap()])
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git init failed");
+
+        let repo = GitRepo::open(Some(&dir)).unwrap();
+        let present_oid = repo.hash_object_write_oid(ObjKind::Blob, b"lean-frontier-present\n").unwrap();
+        let absent_oid = GitOid::Sha1([0xee; 20]);
+        assert_ne!(present_oid, absent_oid);
+
+        // Publish an empty GBFR v4 frontier so `HookCache::open(..., reuse=true)` loads a real `Frontier`.
+        if let Some(hc) = HookCache::open(&repo, Scope::Storage, false) {
+            hc.publish(None, std::iter::empty(), Vec::new());
+        }
+
+        let vectors = include_str!("../../lean/test-vectors.txt");
+        let mut id = String::new();
+        let mut pending_n = 0usize;
+        let mut prior_spec = String::new();
+        let mut cuts_n = 0usize;
+        let mut used_frontier = false;
+        let mut coverage_trial = false;
+        let mut checked = 0usize;
+
+        for line in vectors.lines() {
+            if let Some(rest) = line.strip_prefix("FRONTIER_CASE ") {
+                id = rest.to_owned();
+            } else if let Some(rest) = line.strip_prefix("FRONTIER_INPUT ") {
+                for tok in rest.split_whitespace() {
+                    let (k, v) = tok.split_once('=').expect("kv");
+                    match k {
+                        "pending" => pending_n = v.parse().unwrap(),
+                        "prior" => prior_spec = v.to_owned(),
+                        "cuts" => cuts_n = v.parse().unwrap(),
+                        "used" => used_frontier = v == "true",
+                        "trial" => coverage_trial = v == "true",
+                        other => panic!("unexpected FRONTIER_INPUT key {other}"),
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("FRONTIER_EXPECTED ") {
+                let expected = rest == "true";
+                let mut cache = DigestCache::for_hook(&repo, Scope::Storage, true);
+                cache.coverage_trial = coverage_trial;
+                if let Some(HookCache::Frontier(f)) = &mut cache.backing {
+                    f.used = used_frontier;
+                } else {
+                    panic!("expected HookCache::Frontier for case {id}");
+                }
+                for i in 0..cuts_n {
+                    let mut raw = [0u8; 20];
+                    raw[0] = (i as u8) + 1;
+                    cache.cuts_hit.insert(GitOid::Sha1(raw));
+                }
+                if pending_n > 0 {
+                    let claim =
+                        SealedClaim::Commit { id: present_oid, carrier: GitOid::Sha1([0xaa; 20]), is_gitlink: false, digest: H3Digest::from_bytes([0x11; 32]) };
+                    cache.pending = Evidence::from_sealed(&[claim]).expect("sealed pending");
+                }
+                if prior_spec != "-" {
+                    let mut claims = Vec::new();
+                    for (idx, kind) in prior_spec.split(',').enumerate() {
+                        let oid = match kind {
+                            "present" => present_oid,
+                            "absent" => absent_oid,
+                            other => panic!("unexpected prior kind {other}"),
+                        };
+                        let mut d = [0x22; 32];
+                        d[0] = idx as u8;
+                        claims.push(SealedClaim::Commit { id: oid, carrier: GitOid::Sha1([0xbb; 20]), is_gitlink: false, digest: H3Digest::from_bytes(d) });
+                    }
+                    cache.prior_claims = Evidence::from_sealed(&claims).expect("sealed prior");
+                }
+                assert_eq!(
+                    cache.needs_replay(),
+                    expected,
+                    "Lean L3 FRONTIER_CASE {id}: Rust DigestCache::needs_replay disagreed with GitBolt.Frontier.needsReplay"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 11, "expected all 11 Lean L3 frontier cases");
+    }
+}

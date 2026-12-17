@@ -6,6 +6,7 @@ import GitBolt.CommitHeader
 import GitBolt.Pin
 import GitBolt.Notebook
 import GitBolt.Policy
+import GitBolt.Frontier
 
 /-!
 # L3 differential conformance vectors (#30)
@@ -474,6 +475,33 @@ def linkCases (fmt : String) (n : Nat) : String :=
   render "root" t [] [] ++ render "merge" t [a,b] [a,b] ++ render "swap" t [b,a] [a,b]
     ++ render "moved" a [b] [b] ++ render "reparent" t [a] [b] ++ render "repeat" t [b,b] [b]
 
+def frontierCases : String :=
+  -- Subject 1 is present in the store (`mayContain 1 = true`); subject 2 is absent (`mayContain 2 = false`).
+  let mayContain : Nat → Bool := fun s => s == 1
+  let render (name : String) (pending prior : List (Nat × Nat))
+      (cuts : Nat) (used trial : Bool) : String :=
+    let pSpec := if prior.isEmpty then "-"
+      else String.intercalate "," (prior.map fun p => if p.1 == 1 then "present" else "absent")
+    let exp := Frontier.needsReplay pending prior cuts used trial mayContain
+    "FRONTIER_CASE " ++ name ++ "\n"
+      ++ "FRONTIER_INPUT pending=" ++ toString pending.length
+      ++ " prior=" ++ pSpec
+      ++ " cuts=" ++ toString cuts
+      ++ " used=" ++ toString used
+      ++ " trial=" ++ toString trial ++ "\n"
+      ++ "FRONTIER_EXPECTED " ++ toString exp ++ "\n"
+  render "no_cuts_no_pending" [] [] 0 false false
+    ++ render "pending_without_frontier_or_trial" [(1, 10)] [] 0 false false
+    ++ render "pending_used_zero_cuts" [(1, 10)] [] 0 true false
+    ++ render "pending_with_frontier" [(1, 10)] [] 1 true false
+    ++ render "pending_with_coverage_trial" [(1, 10)] [] 0 false true
+    ++ render "single_cut_prior_present" [] [(1, 10)] 1 true false
+    ++ render "multi_cut_empty_prior" [] [] 2 true false
+    ++ render "multi_cut_present_not_used" [] [(1, 10)] 2 false false
+    ++ render "multi_cut_prior_absent" [] [(2, 20)] 2 true false
+    ++ render "multi_cut_prior_present" [] [(1, 10)] 2 true false
+    ++ render "multi_cut_prior_mixed" [] [(2, 20), (1, 10)] 2 true false
+
 def main : IO Unit := do
   IO.print (String.join (cases.map emit))
   IO.print (String.join (anchorCases.map emitAnchor))
@@ -484,6 +512,7 @@ def main : IO Unit := do
   IO.print (String.join (remoteSpecCases.map emitRemoteSpec))
   IO.print (String.join (treeCases.map emitTree))
   IO.print (linkCases "sha1" 20 ++ linkCases "sha256" 32)
+  IO.print frontierCases
 
 end GitBolt.L3
 
