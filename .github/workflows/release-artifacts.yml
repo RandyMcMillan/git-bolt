@@ -32,6 +32,8 @@ jobs:
             os: ubuntu-24.04
           - label: ubuntu-24.04-arm
             os: ubuntu-24.04-arm
+          - label: ubuntu-24.04-arm-b
+            os: ubuntu-24.04-arm
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -60,8 +62,16 @@ jobs:
           retention-days: 14
 
   build-macos:
-    name: macOS Arm64 release binary (macos-15)
-    runs-on: macos-15
+    name: macOS Arm64 release binary (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-15
+            os: macos-15
+          - label: macos-15-b
+            os: macos-15
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -78,7 +88,7 @@ jobs:
       - name: Upload macOS artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-dist-macos-15
+          name: release-dist-${{ matrix.label }}
           path: dist/
           retention-days: 14
 
@@ -100,18 +110,23 @@ jobs:
         with:
           name: release-dist-ubuntu-24.04-arm
           path: dist-arm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-ubuntu-24.04-arm-b
+          path: dist-arm-b
       - name: Compare .crate, Linux x86-64, and Windows x86-64 .exe byte-for-byte
         run: |
           set -eu
           for f in dist-x86-a/*.crate; do
             base=$(basename "$f")
-            echo "=== Comparing $base across ubuntu-24.04-a, ubuntu-24.04-b, ubuntu-24.04-arm ==="
-            sha256sum "dist-x86-a/$base" "dist-x86-b/$base" "dist-arm/$base"
+            echo "=== Comparing $base across ubuntu-24.04-a, ubuntu-24.04-b, ubuntu-24.04-arm, ubuntu-24.04-arm-b ==="
+            sha256sum "dist-x86-a/$base" "dist-x86-b/$base" "dist-arm/$base" "dist-arm-b/$base"
             cmp "dist-x86-a/$base" "dist-x86-b/$base"
             cmp "dist-x86-a/$base" "dist-arm/$base"
+            cmp "dist-x86-a/$base" "dist-arm-b/$base"
             cmp "dist-x86-a/$base.sha256" "dist-arm/$base.sha256"
             cmp "dist-x86-a/$base.b3" "dist-arm/$base.b3"
-            echo "MATCH: $base byte-for-byte identical across all 3 independent builders"
+            echo "MATCH: $base byte-for-byte identical across all 4 independent builders"
           done
           for base in git-bolt-x86_64-unknown-linux-gnu git-bolt-x86_64-pc-windows-gnu.exe; do
             echo "=== Comparing $base across ubuntu-24.04-a vs ubuntu-24.04-b ==="
@@ -121,3 +136,34 @@ jobs:
             cmp "dist-x86-a/$base.b3" "dist-x86-b/$base.b3"
             echo "MATCH: $base byte-for-byte identical across independent ubuntu-24.04 builders"
           done
+          echo "=== Comparing git-bolt-aarch64-unknown-linux-gnu across ubuntu-24.04-arm vs ubuntu-24.04-arm-b ==="
+          base=git-bolt-aarch64-unknown-linux-gnu
+          sha256sum "dist-arm/$base" "dist-arm-b/$base"
+          cmp "dist-arm/$base" "dist-arm-b/$base"
+          cmp "dist-arm/$base.sha256" "dist-arm-b/$base.sha256"
+          cmp "dist-arm/$base.b3" "dist-arm-b/$base.b3"
+          echo "MATCH: $base byte-for-byte identical across independent ubuntu-24.04-arm builders"
+
+  verify-macos:
+    name: verify macOS Arm64 parity
+    needs: build-macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-macos-15
+          path: dist-macos-a
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-macos-15-b
+          path: dist-macos-b
+      - name: Compare the macOS Arm64 binary and sidecars
+        run: |
+          set -eu
+          base=git-bolt-aarch64-apple-darwin
+          sha256sum "dist-macos-a/$base" "dist-macos-b/$base"
+          cmp "dist-macos-a/$base" "dist-macos-b/$base"
+          cmp "dist-macos-a/$base.sha256" "dist-macos-b/$base.sha256"
+          cmp "dist-macos-a/$base.b3" "dist-macos-b/$base.b3"
+          echo "MATCH: $base byte-for-byte identical across independent macos-15 builders"
