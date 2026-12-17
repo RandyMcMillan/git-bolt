@@ -307,8 +307,8 @@ A commit's Git ID is computed from its contents, so the header inside it vouches
 
 On a plain, unstamped commit the two recipes give the same digest, and they go on agreeing through any history that holds only v1/v2 commits. They part once a commit, or any commit in its history, carries a `bolt-links blake3-v3` line. The original rules were written before `bolt-links` existed, so they hash that line like any other header. The v3 rules set it aside before hashing, so stamping a commit leaves its v3 digest unchanged. The difference is deliberate: when v3 changed how stamps are written, it took a new recipe under its own name and left the old one intact. `git-bolt` labels the two kinds of digest and stores them apart, so each is compared only with its own kind. The [v3 links specification](SPEC-v3.md) gives the exact differences.
 
-- **3.0.0 reads everything older.** `git-bolt 3.0.0` reads and verifies all historical v1/v2 `bolt-tree` / `bolt-parent` / `bolt-gitlink` commits, `+blake3-` digest-bound tags, `Bolt-Tree:` / `Bolt-Commit:` tag anchors, `.bolt/pins.lock` files, and local Notebook entries. It applies their exact original rules (`git-bolt-blake3-v1`), even in histories that mix v1, v2, and v3.
-- **3.0.0 writes only v3 stamps.** Opt-in stamping writes only `bolt-links blake3-v3`. v3 headers are new to 1.x and 2.x readers, so upgrade every verifier that must accept stamped commits before you turn on `--stamp-commits`. The default, `git bolt enable`, remains read-only.
+- **3.x reads everything older.** `git-bolt` 3.x reads and verifies all historical v1/v2 `bolt-tree` / `bolt-parent` / `bolt-gitlink` commits, `+blake3-` digest-bound tags, `Bolt-Tree:` / `Bolt-Commit:` tag anchors, `.bolt/pins.lock` files, and local Notebook entries. It applies their exact original rules (`git-bolt-blake3-v1`), even in histories that mix v1, v2, and v3.
+- **3.x writes only v3 stamps.** Opt-in stamping writes only `bolt-links blake3-v3`. v3 headers are new to 1.x and 2.x readers, so upgrade every verifier that must accept stamped commits before you turn on `--stamp-commits`. The default, `git bolt enable`, remains read-only.
 - **The two digests have separate names.** `git bolt id --v3 HEAD` prints the labeled v3 commit digest (`blake3-v3:<64-hex>`). Plain `git bolt id HEAD` keeps printing the frozen historical v1/v2 digest.
 
 See the [v3 links specification](SPEC-v3.md) for the exact line format and [Advanced use](ADVANCED.md) for per-commit workflows and strict policies.
@@ -370,9 +370,9 @@ An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats both `
 
 - Safe Rust (`#![forbid(unsafe_code)]`).
 - Machine-checked Lean 4 proofs (`lean/`) of the core hashing rules and of the v3 guarantee that a copied stamp stays true.
-- 197 tests.
-- 67 checks that plant a deliberate fault and confirm it is caught.
-- Two pre-registered security and correctness audits by AI models from three model families, with each audit plan fixed before the audits ran. Both audits publish unedited prompts, transcripts, timings, and USD costs in [`audits/v3.0.0/REPORT.md`](audits/v3.0.0/REPORT.md) and [`audits/v3.0.0-r2/REPORT.md`](audits/v3.0.0-r2/REPORT.md), with prior v2 rounds in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) and [`audits/v2.0.0-r2/REPORT.md`](audits/v2.0.0-r2/REPORT.md). See [Quality and testing](QUALITY.md#pre-registered-and-published-ai-auditing).
+- Automated unit, integration, conformance, and seeded parser-fuzzing suite (`cargo nextest run --locked`), with red→green regression checks on pull requests via [`cargo-causal`](https://github.com/servil-software-factory/cargo-causal).
+- Planted-fault control suite ([`tools/controls.py`](tools/controls.py)) that injects deliberate faults one at a time and verifies each causes a runtime test failure.
+- Pre-registered security and correctness audits by AI models from three model families, with each audit plan fixed before the audits ran. Complete unedited prompts, transcripts, timings, and USD costs are published in [`audits/v3.0.0/REPORT.md`](audits/v3.0.0/REPORT.md) and [`audits/v3.0.0-r2/REPORT.md`](audits/v3.0.0-r2/REPORT.md), with prior v2 rounds in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) and [`audits/v2.0.0-r2/REPORT.md`](audits/v2.0.0-r2/REPORT.md). See [Quality and testing](QUALITY.md#pre-registered-and-published-ai-auditing).
 
 ## Command reference
 
@@ -382,7 +382,7 @@ An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats both `
 | `git bolt enable --stamp-commits` | Opt in to commit stamping: write a `bolt-links blake3-v3` header into each new local commit. Add `--local` for one repository. See [Put BLAKE3 hashes inside commits (opt-in)](#put-blake3-hashes-inside-commits-opt-in). |
 | `git bolt disable` | Turn off automatic checks. Run this before uninstalling `git-bolt`. |
 | `git bolt verify` | Check the Notebook, anchored tags, and workflow pins. Narrow with `verify pins`, `verify tag <name>`, or `verify history`. `verify tag` checks the Git signature unless you pass `--allow-unsigned`. |
-| `git bolt tag <name>` | Create a release tag with `Bolt-Tree` and `Bolt-Commit` anchors. Add `--digest-name` for a digest-bound tag name. Signs with `git tag -s` unless you pass `--unsigned`. |
+| `git bolt tag <name>` | Create a signed (`-s`, default) or annotated (`--unsigned`) release tag with `Bolt-Tree` and `Bolt-Commit` anchors (add `--digest-name` for `<name>+blake3-<64-hex>`), or pass `--lightweight` for a lightweight digest-bound tag. |
 | `git bolt lock` | Update `.bolt/pins.lock` at the top of the checkout from workflow pins. |
 | `git bolt scan` | Record every commit, folder, and file in a repository's history in the Notebook. |
 | `git bolt fetch` | Run `git fetch`, verify the result, and restore branches and tags if verification fails. |

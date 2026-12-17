@@ -186,9 +186,25 @@ fn cli_bolt_tag_subcommand_end_to_end() {
 
     // Conflicting flags must fail closed.
     assert!(!run_bolt(&["tag", "v2.0.0", "--lightweight", "-m", "bad"]).status.success());
+    assert!(!run_bolt(&["tag", "v2.0.0", "--lightweight", "--unsigned"]).status.success());
+    assert!(!run_bolt(&["tag", "v2.0.0", "--lightweight", "--digest-name", "-s"]).status.success());
     assert!(!run_bolt(&["tag", "v2.0.0", "--format", "--lightweight"]).status.success());
     assert!(!run_bolt(&["tag", "--verify", &expected_tag, "--verify-all"]).status.success());
     assert!(!run_bolt(&["tag", "--only-digest-bound"]).status.success());
+
+    // `--help` advertises `--lightweight`, and `--lightweight --digest-name` creates a
+    // verified lightweight digest-bound tag (`cat-file -t == commit`) with the exact same digest suffix.
+    let help = run_bolt(&["tag", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--lightweight"), "tag --help must document --lightweight");
+    let lw = run_bolt(&["tag", "v2.0.0-lw", "--lightweight", "--digest-name"]);
+    assert!(lw.status.success(), "--lightweight --digest-name failed: {}", String::from_utf8_lossy(&lw.stderr));
+    let lw_tag = String::from_utf8_lossy(&lw.stdout).trim().to_owned();
+    assert_eq!(lw_tag, expected_tag.replacen("v2.0.0+", "v2.0.0-lw+", 1));
+    let lw_type = Command::new("git").current_dir(&repo_dir).args(["cat-file", "-t", &format!("refs/tags/{lw_tag}")]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&lw_type.stdout).trim(), "commit");
+    let lw_ver = run_bolt(&["verify", "tag", &lw_tag, "--allow-unsigned"]);
+    assert!(lw_ver.status.success(), "verify lightweight digest-bound tag failed: {}", String::from_utf8_lossy(&lw_ver.stderr));
 
     let mk = run_bolt(&["tag", "v2.0.0", "--unsigned", "--digest-name", "-m", "Release v2.0.0"]);
     assert!(mk.status.success(), "stderr: {}", String::from_utf8_lossy(&mk.stderr));
@@ -200,7 +216,7 @@ fn cli_bolt_tag_subcommand_end_to_end() {
 
     let all = run_bolt(&["tag", "--verify-all"]);
     assert!(all.status.success(), "stderr: {}", String::from_utf8_lossy(&all.stderr));
-    assert!(String::from_utf8_lossy(&all.stdout).contains("verified 1 anchored tag(s)"));
+    assert!(String::from_utf8_lossy(&all.stdout).contains("verified 2 anchored tag(s)"));
 
     let _ = fs::remove_dir_all(&root);
 }

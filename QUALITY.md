@@ -6,7 +6,7 @@ Every protection below is stated beside what remains outside it.
 
 `git-bolt` consists of focused, `#![forbid(unsafe_code)]` Rust modules (`hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain/`, `hooks.rs`, `notebook.rs`, `anchor.rs`, `pins/`, and `main.rs`) with a single direct runtime dependency:
 
-- All platforms (Linux, macOS, and Windows) use `blake3-servil-core = "=0.20.0"` (with its companion `blake3-servil-version` crate).
+- All platforms (Linux, macOS, and Windows) use `blake3-servil-core` (with its companion `blake3-servil-version` crate; exact versions pinned in `Cargo.toml` and `Cargo.lock`).
 
 `git-bolt` links no SHA-1 library, no compression library, no YAML crate, and no signature library. An independent pure-Go `git-bolt-blake3-v1` verifier exists in [`terraform-provider-gitbolt`](https://github.com/servil-software-factory/terraform-provider-gitbolt) (verified against [`vectors/v1.json`](vectors/v1.json)), alongside pure-Python BLAKE3 reference vectors in [`tools/blake3_ref.py`](tools/blake3_ref.py).
 
@@ -14,7 +14,6 @@ Every protection below is stated beside what remains outside it.
 
 - `unsafe_code = "forbid"`: keeps this crate within Rust's safe subset (does not apply to the BLAKE3 assembly dependencies).
 - `unused_must_use = "deny"` and `unreachable_patterns = "deny"`: prevent silently ignored `Result` values and dead match arms.
-- `clippy::correctness = "deny"` (with `clippy::all = "allow"`): fail builds on real Clippy correctness bugs without gating on noisy style churn.
 
 Limit: compiler checks do not prevent panics from `.unwrap()` on broken invariants or out-of-memory aborts on huge inputs.
 
@@ -32,7 +31,7 @@ For Git subprocess isolation, `.bolt/` SSRF/YAML hardening, ephemeral fetches, a
 
 ## Causal testing and formal verification
 
-- **Lean 4 proofs (`lean/`):** Machine-checked Lean 4.36.0 proofs (`lean/lean-toolchain`) covering canonical commit/tree encodings (`Canonical.lean`, `Tree.lean`), chain soundness under collision resistance (`Chain.lean`), pre-canonicalization commit header validation (`CommitHeader.lean`), signed anchor tag `-----BEGIN ` truncation / duplicate-trailer rejection (`Anchor.lean`), `+blake3-<64-hex>` digest-pin parsing (`Pin.lean`), local Notebook parsing / collision detection / atomic merge (`Notebook.lean`), workflow-pin remote specifier validation & additive policy overlay monotonicity (`Policy.lean`), conditional preservation under intact copies and order-sensitive current links (`Links.lean`), and stateful `GBFR` v4 warm-cache vs. cold-replay refinement + necessity counterexamples (`Frontier.lean`), with 109 L3 differential conformance vectors (`lean/TestVectors.lean` ↔ `tests/lean_conformance.rs` + `src/chain/cache.rs`, regenerated and diffed in Linux CI; reproduce locally with `cd lean && lake build && lake env lean --run TestVectors.lean`).
+- **Lean 4 proofs (`lean/`):** Machine-checked Lean 4 proofs (toolchain pinned in [`lean/lean-toolchain`](lean/lean-toolchain)) covering canonical commit/tree encodings (`Canonical.lean`, `Tree.lean`), chain soundness under collision resistance (`Chain.lean`), pre-canonicalization commit header validation (`CommitHeader.lean`), signed anchor tag `-----BEGIN ` truncation / duplicate-trailer rejection (`Anchor.lean`), `+blake3-<64-hex>` digest-pin parsing (`Pin.lean`), local Notebook parsing / collision detection / atomic merge (`Notebook.lean`), workflow-pin remote specifier validation & additive policy overlay monotonicity (`Policy.lean`), conditional preservation under intact copies and order-sensitive current links (`Links.lean`), and stateful `GBFR` v4 warm-cache vs. cold-replay refinement + necessity counterexamples (`Frontier.lean`), with L3 differential conformance vectors (`lean/TestVectors.lean` ↔ `tests/lean_conformance.rs` + `src/chain/cache.rs`, regenerated and diffed in Linux CI; reproduce locally with `cd lean && lake build && lake env lean --run TestVectors.lean`).
 - **Red→green regression verification ([`cargo-causal`](https://github.com/servil-software-factory/cargo-causal)):** On every pull request, Linux CI applies only the PR's test diff onto the base commit and requires new regression tests for bug fixes to fail at runtime on the base commit and pass on the PR commit.
 - **Planted-fault controls ([`tools/controls.py`](tools/controls.py)):** Copies the repository to a temporary directory and changes one behavior at a time (covering `bolt-tree`/`bolt-parent` checks, `bolt.missing = error`, malformed `reference-transaction` lines, `--no-shallow`, conflicting pins, cache MAC checks, SSH/OpenPGP/X.509 signer checks, unmatched `bolt-gitlink`, duplicate tree entries, tag type checks, duplicate `bolt-tree`, `GIT_DIR` handling, Notebook collision detection, anchor tag rename rejection, lockfile pin mismatch, signed-tag verification and v3 naming, ordering, profile, context and partial-coverage rules). Every control must cause a runtime test failure, not a compilation failure.
 

@@ -58,7 +58,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage:\n  git bolt verify [--personal] [--full-history] [--notebook <path>] [--read-only] [--no-shallow] [--skip-pins] [--verify-sig]\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only|--strict] [--no-shallow]\n  git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--strict|--strict-v3] [--no-shallow] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
         }
         "tag" => {
-            "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --format [--strict]\n  git bolt tag --verify <tag> [--verify-sig] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree:` and `Bolt-Commit:`. Pass `--digest-name` to append `+blake3-<64-hex>` to the tag name.\n"
+            "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --lightweight [--digest-name]\n  git bolt tag <prefix> [<rev>] --format [--strict]\n  git bolt tag --verify <tag> [--verify-sig] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree:` and `Bolt-Commit:` (pass `--digest-name` to append `+blake3-<64-hex>`), or a lightweight digest-bound tag (`--lightweight`, which always appends `+blake3-<64-hex>`).\n"
         }
         "lock" => {
             "usage: git bolt lock [<path>...] [--policy <path>] [--lockfile <path>] [--check] [--full-history] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n\nCompute and atomically update `.bolt/pins.lock` for workflow SHA pins without modifying workflow YAML files.\n"
@@ -1147,11 +1147,14 @@ fn cmd_tag(args: &[String]) -> CliResult {
             println!("{tag}");
         }
         TagMode::Create => {
-            if create.lightweight && (create.message.is_some() || create.sign.is_some() || create.digest_name) {
-                return Err("cannot combine --lightweight with -m/--message, -s/--sign, --unsigned, or --digest-name".into());
+            if create.lightweight && (create.message.is_some() || create.sign.is_some()) {
+                return Err("cannot combine --lightweight with -m/--message, -s/--sign, or --unsigned".into());
             }
             if positionals.is_empty() || positionals.len() > 2 {
-                return Err("usage: git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]".into());
+                return Err(
+                    "usage: git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --lightweight [--digest-name]"
+                        .into(),
+                );
             }
             let name = &positionals[0];
             let rev = positionals.get(1).map_or("HEAD", String::as_str);
