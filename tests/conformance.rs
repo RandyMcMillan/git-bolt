@@ -238,6 +238,42 @@ fn write_object_literally_hex(repo: &GitRepo, kind: ObjKind, raw: &[u8]) -> Stri
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// Write raw objects with one `git hash-object --literally --stdin-paths` per object kind, and require Git's own IDs.
+fn write_objects_batch(dir: &Path, objects: &[(&str, ObjKind, &[u8])]) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let repo = GitRepo::open(Some(dir)).unwrap();
+    let staging = dir.join("objects-staging");
+    fs::create_dir_all(&staging).unwrap();
+    for kind in [ObjKind::Blob, ObjKind::Tree, ObjKind::Commit, ObjKind::Tag] {
+        let batch: Vec<_> = objects.iter().filter(|o| o.1 == kind).collect();
+        if batch.is_empty() {
+            continue;
+        }
+        let mut paths = String::new();
+        for (oid, _, raw) in &batch {
+            let path = staging.join(oid);
+            fs::write(&path, raw).unwrap();
+            paths.push_str(path.to_str().unwrap());
+            paths.push('\n');
+        }
+        let mut child = repo
+            .cmd()
+            .args(["hash-object", "--literally", "-w", "-t", kind.as_str(), "--stdin-paths"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(paths.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "hash-object: {}", String::from_utf8_lossy(&out.stderr));
+        let want: Vec<&str> = batch.iter().map(|o| o.0).collect();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), want, "Git's own object IDs");
+    }
+    fs::remove_dir_all(&staging).unwrap();
+}
+
 fn read_vector_file(name: &str) -> Json {
     let raw = fs::read_to_string(format!("{}/vectors/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     Parser { b: raw.as_bytes(), i: 0 }.parse_val()
@@ -419,35 +455,15 @@ fn history_vectors_from_releases_1_0_0_to_2_0_0_verify_unchanged() {
     let write_pool = |dir: &Path, fmt: &str, oids: &[Json], refs: &BTreeMap<String, Json>| {
         use std::io::Write;
         use std::process::Stdio;
+        let objects: Vec<_> = oids
+            .iter()
+            .map(|o| {
+                let (kind, raw) = &pools[fmt][o.as_str()];
+                (o.as_str(), *kind, raw.as_slice())
+            })
+            .collect();
+        write_objects_batch(dir, &objects);
         let repo = GitRepo::open(Some(dir)).unwrap();
-        let staging = dir.join("history-staging");
-        fs::create_dir_all(&staging).unwrap();
-        for kind in [ObjKind::Blob, ObjKind::Tree, ObjKind::Commit, ObjKind::Tag] {
-            let batch: Vec<&str> = oids.iter().map(Json::as_str).filter(|o| pools[fmt][*o].0 == kind).collect();
-            if batch.is_empty() {
-                continue;
-            }
-            let mut paths = String::new();
-            for oid in &batch {
-                let path = staging.join(oid);
-                fs::write(&path, &pools[fmt][*oid].1).unwrap();
-                paths.push_str(path.to_str().unwrap());
-                paths.push('\n');
-            }
-            let mut child = repo
-                .cmd()
-                .args(["hash-object", "--literally", "-w", "-t", kind.as_str(), "--stdin-paths"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(paths.as_bytes()).unwrap();
-            let out = child.wait_with_output().unwrap();
-            assert!(out.status.success(), "hash-object: {}", String::from_utf8_lossy(&out.stderr));
-            assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), batch, "{fmt}: Git's own object IDs");
-        }
-        fs::remove_dir_all(&staging).unwrap();
         let script: String = refs.iter().map(|(name, oid)| format!("update {name} {}\n", oid.as_str())).collect();
         let mut child = repo.cmd().args(["update-ref", "--stdin"]).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
@@ -596,6 +612,156 @@ fn history_vectors_from_releases_1_0_0_to_2_0_0_verify_unchanged() {
         fs::remove_dir_all(dir).unwrap();
     }
     fs::remove_dir_all(&action).unwrap();
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+/// `vectors/v3-writer.json` (`SPEC-v3.md` sections 3, 6 and 8, frozen by `tools/freeze_writer_vectors.py`): candidate
+/// commits that Git made, stamped here through the post-commit hook entry point. The expected bytes come from
+/// `tools/gen_v3_conformance_vectors.py`, not from this crate. Signed candidates are stored unsigned and signed here
+/// with a throwaway key, so only the unsigned part of a re-signed output is compared.
+#[test]
+fn v3_writer_vectors_stamp_candidates_byte_for_byte_in_both_object_formats() {
+    let doc = read_vector_file("v3-writer.json");
+    assert_eq!(doc.get("schema_version").as_i64(), 1);
+    let have_ssh_keygen = Command::new("ssh-keygen").arg("-V").output().is_ok();
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let scratch = std::env::temp_dir().join(format!("git-bolt-conformance-writer-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let home = scratch.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let real_git = resolve_real_git().unwrap();
+    let command = |program: &Path, dir: &Path| {
+        let mut cmd = Command::new(program);
+        cmd.current_dir(dir)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd
+    };
+    let git = |dir: &Path, args: &[&str]| {
+        let out = command(&real_git, dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    };
+    let key = home.join("key");
+    let allowed = home.join("allowed_signers");
+    if have_ssh_keygen {
+        let out = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "writer", "-f"]).arg(&key).output().unwrap();
+        assert!(out.status.success(), "ssh-keygen: {}", String::from_utf8_lossy(&out.stderr));
+        let public = fs::read_to_string(home.join("key.pub")).unwrap();
+        fs::write(&allowed, format!("writer@example.org {}\n", public.trim())).unwrap();
+    }
+    let decode = |o: &Json| {
+        let kind = match o.get("kind").as_str() {
+            "blob" => ObjKind::Blob,
+            "tree" => ObjKind::Tree,
+            "commit" => ObjKind::Commit,
+            other => panic!("unexpected kind {other:?}"),
+        };
+        (o.get("oid").as_str().to_owned(), (kind, decode_hex_bytes(o.get("raw_hex").as_str())))
+    };
+    fn as_batch(pool: &BTreeMap<String, (ObjKind, Vec<u8>)>) -> Vec<(&str, ObjKind, &[u8])> {
+        pool.iter().map(|(o, (k, raw))| (o.as_str(), *k, raw.as_slice())).collect()
+    }
+    let (mut stamped, mut unchanged, mut skipped) = (0, 0, 0);
+    for (fmt, f) in doc.get("formats").as_obj() {
+        let dir = scratch.join(fmt);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", &format!("--object-format={fmt}")]);
+        git(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let pool: BTreeMap<String, (ObjKind, Vec<u8>)> = f.get("objects").as_arr().iter().map(decode).collect();
+        write_objects_batch(&dir, &as_batch(&pool));
+        // The writer asserts `g=` only for submodules checked out at their path.
+        let subs: BTreeMap<String, (ObjKind, Vec<u8>)> = f.get("submodule_objects").as_arr().iter().map(decode).collect();
+        for path in doc.get("submodule_paths").as_arr() {
+            let sub = dir.join(path.as_str());
+            fs::create_dir_all(&sub).unwrap();
+            git(&sub, &["init", "-q", &format!("--object-format={fmt}")]);
+            write_objects_batch(&sub, &as_batch(&subs));
+        }
+        if have_ssh_keygen {
+            git(&dir, &["config", "gpg.format", "ssh"]);
+            git(&dir, &["config", "user.signingkey", key.to_str().unwrap()]);
+            git(&dir, &["config", "gpg.ssh.allowedSignersFile", allowed.to_str().unwrap()]);
+        }
+        let mut repo = GitRepo::open(Some(&dir)).unwrap();
+        let sig_header: &[u8] = if fmt == "sha1" { b"gpgsig " } else { b"gpgsig-sha256 " };
+        let cases = f.get("cases").as_arr();
+        assert_eq!(cases.len(), 20, "{fmt}: cases");
+        let count = |pick: &dyn Fn(&Json) -> bool| cases.iter().filter(|c| pick(c)).count();
+        let flags = (count(&|c| c.get("sign").as_bool()), count(&|c| !c.get("resign").as_bool()), count(&|c| c.get("expect").as_str() == "unchanged"));
+        assert_eq!(flags, (3, 1, 2), "{fmt}: signed, bolt.resign=false and unchanged cases");
+        for c in cases {
+            let name = c.get("name").as_str();
+            let sign = c.get("sign").as_bool();
+            let mut candidate = c.get("candidate").as_str().to_owned();
+            if sign {
+                if !have_ssh_keygen {
+                    skipped += 1;
+                    continue;
+                }
+                let payload = scratch.join(format!("{fmt}-{name}"));
+                fs::write(&payload, &pool[&candidate].1).unwrap();
+                let out = Command::new("ssh-keygen").args(["-q", "-Y", "sign", "-n", "git", "-f"]).arg(&key).arg(&payload).output().unwrap();
+                assert!(out.status.success(), "{name}: ssh-keygen -Y sign: {}", String::from_utf8_lossy(&out.stderr));
+                let armor = fs::read_to_string(scratch.join(format!("{fmt}-{name}.sig"))).unwrap().replace("\r\n", "\n");
+                let raw = &pool[&candidate].1;
+                let at = raw.windows(2).position(|w| w == b"\n\n").unwrap() + 1;
+                let mut signed = raw[..at].to_vec();
+                signed.extend_from_slice(sig_header);
+                signed.extend_from_slice(armor.trim_end().replace('\n', "\n ").as_bytes());
+                signed.push(b'\n');
+                signed.extend_from_slice(&raw[at..]);
+                candidate = write_object_literally_hex(&repo, ObjKind::Commit, &signed);
+            }
+            git(&dir, &["update-ref", "refs/heads/main", &candidate]);
+            let mut hook = command(Path::new(env!("CARGO_BIN_EXE_git-bolt")), &dir);
+            hook.arg("__hook-post-commit");
+            if !c.get("resign").as_bool() {
+                hook.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "bolt.resign").env("GIT_CONFIG_VALUE_0", "false");
+            }
+            let out = hook.output().unwrap();
+            assert!(out.status.success(), "{fmt} {name}: hook: {}", String::from_utf8_lossy(&out.stderr));
+            let head = git(&dir, &["rev-parse", "refs/heads/main"]);
+            match c.get("expect").as_str() {
+                "unchanged" => {
+                    assert_eq!(c.get("expected").as_str(), c.get("candidate").as_str(), "{fmt} {name}: frozen expectation");
+                    assert_eq!(head, candidate, "{fmt} {name}: the writer must leave the candidate alone");
+                    unchanged += 1;
+                }
+                "stamped" => {
+                    // Stock Git reads the same tree and ordered parents, repeated ones included.
+                    let links = |rev: &str| git(&dir, &["show", "-s", "--format=%T %P", rev]);
+                    assert_eq!(links(&head), links(&candidate), "{fmt} {name}: native links");
+                    let mut out = repo.read_object_oid(&GitOid::from_hex(&head, repo.object_format).unwrap()).unwrap().1;
+                    if sign {
+                        let (headers, rest) = out.split_at(out.windows(2).position(|w| w == b"\n\n").unwrap() + 1);
+                        let mut kept = Vec::new();
+                        let mut in_sig = false;
+                        for line in headers.split_inclusive(|&b| b == b'\n') {
+                            in_sig = line.starts_with(sig_header) || (in_sig && line.starts_with(b" "));
+                            if !in_sig {
+                                kept.extend_from_slice(line);
+                            }
+                        }
+                        assert!(kept.len() < headers.len(), "{fmt} {name}: the output must stay signed");
+                        kept.extend_from_slice(rest);
+                        out = kept;
+                    }
+                    assert_eq!(write_object_literally_hex(&repo, ObjKind::Commit, &out), c.get("expected").as_str(), "{fmt} {name}: output bytes");
+                    stamped += 1;
+                }
+                other => panic!("unexpected expectation {other:?}"),
+            }
+            if sign {
+                git(&dir, &["verify-commit", &head]);
+            }
+        }
+        git(&dir, &["fsck", "--strict", "--no-progress"]);
+    }
+    // Without ssh-keygen the three signed cases of each format are skipped.
+    assert_eq!((stamped, unchanged, skipped), if have_ssh_keygen { (36, 4, 0) } else { (32, 2, 6) }, "case counts");
     fs::remove_dir_all(&scratch).unwrap();
 }
 
