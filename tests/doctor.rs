@@ -154,7 +154,12 @@ fn enable_and_doctor_report_git_254_requirement() {
             .unwrap();
         let doc_253_out = String::from_utf8_lossy(&doc_253.stdout);
         assert!(!doc_253.status.success(), "doctor must fail on Git 2.53: {doc_253_out}");
-        assert!(doc_253_out.contains("FAIL git:") && doc_253_out.contains("requires Git 2.54+ native config hooks"), "doctor 2.53 output: {doc_253_out}");
+        assert!(
+            doc_253_out.contains("FAIL git:")
+                && doc_253_out.contains("requires Git 2.54+ native config hooks")
+                && doc_253_out.contains("zero-hook `git bolt scan`"),
+            "doctor 2.53 output: {doc_253_out}"
+        );
         assert!(!doc_253_out.contains("2.56"), "doctor 2.53 output must not mention 2.56: {doc_253_out}");
 
         // Git 2.54+: supports `git hook list`, so doctor passes the git capability check and any ide-git warning cites 2.54+.

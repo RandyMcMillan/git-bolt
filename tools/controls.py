@@ -24,13 +24,13 @@ CONTROLS = [
     ),
     (
         "ignore_missing_error_policy",
-        "src/hooks.rs",
+        "src/hooks/mod.rs",
         'MissingPolicy::Error => Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),',
         "MissingPolicy::Error => Ok(None),",
     ),
     (
         "ignore_malformed_ref_tx_line",
-        "src/hooks.rs",
+        "src/hooks/events.rs",
         'return Err("malformed reference-transaction record: missing second ASCII space".into());',
         "continue;",
     ),
@@ -42,7 +42,7 @@ CONTROLS = [
     ),
     (
         "allow_conflicting_expect_pin",
-        "src/hooks.rs",
+        "src/hooks/inspect.rs",
         '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: ref/anchor pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })?;',
         "    let want_dig = expected_digest.copied().or(pin_dig);",
     ),
@@ -102,7 +102,7 @@ CONTROLS = [
     ),
     (
         "ignore_git_dir_in_ref_tx",
-        "src/hooks.rs",
+        "src/hooks/mod.rs",
         "Some(gd) => GitRepo::open_with_git_dir(std::path::Path::new(&gd)),",
         "Some(_) => GitRepo::open(None),",
     ),
@@ -258,10 +258,10 @@ FRONTIER_CONTROLS = [
     ("v3_context", "src/chain/links.rs", "if maps.all(|map| map == first) { SelectedTreeMap::Named(first) } else { SelectedTreeMap::Ambiguous }", "SelectedTreeMap::Named(first)", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_tree_scope", "src/chain/links.rs", "records.iter().filter(|r| r.tree.0 == tree)", "records.iter()", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_type_labels", "src/canonical.rs", "(v3 && is_links_header(line))", "is_links_header(line)", "emits_only_new_links_and_preserves_labels"),
-    ("v3_expected_digest", "src/hooks.rs", "if &actual != expected {", "if false && &actual != expected {", "emits_only_new_links_and_preserves_labels"),
+    ("v3_expected_digest", "src/hooks/inspect.rs", "if &actual != expected {", "if false && &actual != expected {", "emits_only_new_links_and_preserves_labels"),
     ("v3_legacy_downgrade", "src/chain/hash.rs", "if legacy_pins.keys().any(|id| !out.contains_key(id)) {", "if false {", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
     ("v3_partial_parent", "src/chain/verify/walk.rs", "if i.links.parents[idx] == ParentCoverage::Unchecked {", "if true {", "copied_observations_follow_names_not_slots"),
-    ("v3_detached_replay", "src/hooks.rs", "if memo.needs_replay() {\n            continue;\n        }", "let _ = memo.needs_replay();", "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict"),
+    ("v3_detached_replay", "src/hooks/events.rs", "if memo.needs_replay() {\n            continue;\n        }", "let _ = memo.needs_replay();", "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict"),
     ("v3_unpinned_ref_label", "src/hex.rs", "if let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "if false && let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "emits_only_new_links_and_preserves_labels"),
     (
         "storage_only_as_covered", "src/cache/frontier.rs",
@@ -269,7 +269,7 @@ FRONTIER_CONTROLS = [
         "storage_only_checkpoints_do_not_imply_notebook_coverage",
     ),
     (
-        "v3_shallow_stale_mislabeled_partial", "src/hooks.rs",
+        "v3_shallow_stale_mislabeled_partial", "src/hooks/inspect.rs",
         "if report.status == CommitmentStatus::Stale && links.is_some_and(|l| l.status() == LinkStatus::Partial) {",
         "if report.status == CommitmentStatus::Stale && report.shallow_boundary_hit {",
         "shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes",
@@ -305,13 +305,13 @@ FRONTIER_CONTROLS = [
         "r2_standalone_tree_ref_reconciles_against_prior_claims",
     ),
     (
-        "r2_inspect_revision_tag_anchors", "src/hooks.rs",
+        "r2_inspect_revision_tag_anchors", "src/hooks/inspect.rs",
         "let (kind, commit_oid, tree_pin, pin_dig) = crate::anchor::peel_ref_with_anchors(repo, &full_ref, &oid, true)?;",
-        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, extract_blake3_pin_from_refname(&full_ref)?);",
+        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, crate::hex::extract_blake3_pin_from_refname(&full_ref)?);",
         "r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors",
     ),
     (
-        "hook_post_commit_honor_git_dir", "src/hooks.rs",
+        "hook_post_commit_honor_git_dir", "src/hooks/events.rs",
         "    // Honor Git's `GIT_DIR` in hook context (matching `reference-transaction`) so commits in\n    // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the\n    // target repository and never rewrite an unrelated enclosing checkout.\n    let mut repo = open_repo_for_hook()?;",
         "    let mut repo = GitRepo::open(None)?;",
         "audit_post_commit_honors_git_dir_for_sha256_and_bare_worktree_without_touching_enclosing_repo",
