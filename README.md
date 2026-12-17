@@ -370,7 +370,7 @@ An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats both `
 
 - Safe Rust (`#![forbid(unsafe_code)]`).
 - Machine-checked Lean 4 proofs (`lean/`) of the core hashing rules and of the v3 guarantee that a copied stamp stays true.
-- 196 tests.
+- 197 tests.
 - 67 checks that plant a deliberate fault and confirm it is caught.
 - Two pre-registered security and correctness audits by AI models from three model families, with each audit plan fixed before the audits ran. Both audits publish unedited prompts, transcripts, timings, and USD costs in [`audits/v3.0.0/REPORT.md`](audits/v3.0.0/REPORT.md) and [`audits/v3.0.0-r2/REPORT.md`](audits/v3.0.0-r2/REPORT.md), with prior v2 rounds in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) and [`audits/v2.0.0-r2/REPORT.md`](audits/v2.0.0-r2/REPORT.md). See [Quality and testing](QUALITY.md#pre-registered-and-published-ai-auditing).
 

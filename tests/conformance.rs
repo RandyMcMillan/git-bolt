@@ -10,14 +10,15 @@ use git_bolt::canonical::{
 };
 use git_bolt::canonical::{CanonicalTreeEntryOid, CanonicalTreeTargetOid, GitlinkTargetOid, encode_canonical_tree_oid};
 use git_bolt::chain::{
-    CommitClass, CommitClassOid, DigestCache, GitlinkMap, GitlinkOidMap, compute_commit_digest, compute_commit_digest_oid, compute_tree_digest,
-    compute_tree_digest_oid, hash_blob_streaming, hash_blob_streaming_oid, parse_commit, parse_commit_oid, verify_commit_chain, verify_commit_chain_oid,
+    CommitClass, CommitClassOid, CommitmentStatus, DigestCache, GitlinkMap, GitlinkOidMap, compute_commit_digest, compute_commit_digest_oid,
+    compute_tree_digest, compute_tree_digest_oid, hash_blob_streaming, hash_blob_streaming_oid, parse_commit, parse_commit_oid, verify_commit_chain,
+    verify_commit_chain_oid,
 };
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, parse_git_tree, parse_git_tree_oid, resolve_real_git};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -373,6 +374,229 @@ fn v3_conformance_vectors_match_check_and_id_in_both_object_formats() {
         drop(repo);
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// `vectors/history.json` (`SPEC-v3.md` section 8, frozen by `tools/freeze_history_vectors.py`): commits, tags, a
+/// workflow pin lock and a Notebook that git-bolt 1.0.0 through 2.0.0 made with their own hooks. This release must
+/// report the same commit IDs and statuses, accept the same tag, pin and Notebook commands, and exit 2 on every
+/// altered copy. The expected values were reported by the old releases themselves, not by this crate.
+#[test]
+fn history_vectors_from_releases_1_0_0_to_2_0_0_verify_unchanged() {
+    let doc = read_vector_file("history.json");
+    assert_eq!(doc.get("schema_version").as_i64(), 1);
+    let kind_of = |s: &str| match s {
+        "blob" => ObjKind::Blob,
+        "tree" => ObjKind::Tree,
+        "commit" => ObjKind::Commit,
+        "tag" => ObjKind::Tag,
+        other => panic!("unexpected kind {other:?}"),
+    };
+    let mut pools: BTreeMap<String, BTreeMap<String, (ObjKind, Vec<u8>)>> = BTreeMap::new();
+    for (fmt, f) in doc.get("formats").as_obj() {
+        let pool = f
+            .get("objects")
+            .as_arr()
+            .iter()
+            .map(|o| (o.get("oid").as_str().to_owned(), (kind_of(o.get("kind").as_str()), decode_hex_bytes(o.get("raw_hex").as_str()))));
+        pools.insert(fmt.clone(), pool.collect());
+    }
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let scratch = std::env::temp_dir().join(format!("git-bolt-conformance-history-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let have_ssh_keygen = Command::new("ssh-keygen").arg("-V").output().is_ok();
+    let run = |cwd: &Path, home: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap()
+    };
+    // One `hash-object --stdin-paths` per object kind and one `update-ref --stdin` per repository.
+    let write_pool = |dir: &Path, fmt: &str, oids: &[Json], refs: &BTreeMap<String, Json>| {
+        use std::io::Write;
+        use std::process::Stdio;
+        let repo = GitRepo::open(Some(dir)).unwrap();
+        let staging = dir.join("history-staging");
+        fs::create_dir_all(&staging).unwrap();
+        for kind in [ObjKind::Blob, ObjKind::Tree, ObjKind::Commit, ObjKind::Tag] {
+            let batch: Vec<&str> = oids.iter().map(Json::as_str).filter(|o| pools[fmt][*o].0 == kind).collect();
+            if batch.is_empty() {
+                continue;
+            }
+            let mut paths = String::new();
+            for oid in &batch {
+                let path = staging.join(oid);
+                fs::write(&path, &pools[fmt][*oid].1).unwrap();
+                paths.push_str(path.to_str().unwrap());
+                paths.push('\n');
+            }
+            let mut child = repo
+                .cmd()
+                .args(["hash-object", "--literally", "-w", "-t", kind.as_str(), "--stdin-paths"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(paths.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "hash-object: {}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), batch, "{fmt}: Git's own object IDs");
+        }
+        fs::remove_dir_all(&staging).unwrap();
+        let script: String = refs.iter().map(|(name, oid)| format!("update {name} {}\n", oid.as_str())).collect();
+        let mut child = repo.cmd().args(["update-ref", "--stdin"]).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "update-ref --stdin: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let mut repos: BTreeMap<(String, String), (PathBuf, PathBuf)> = BTreeMap::new();
+    let (mut commits, mut tag_commands) = (0, 0);
+    let releases = doc.get("releases").as_arr();
+    assert_eq!(releases.iter().map(|r| r.get("version").as_str()).collect::<Vec<_>>(), ["1.0.0", "1.1.0", "1.2.0", "1.2.1", "1.3.0", "2.0.0"]);
+    for rel in releases {
+        let version = rel.get("version").as_str();
+        let home = scratch.join(format!("home-{version}"));
+        fs::create_dir_all(&home).unwrap();
+        let signers = home.join("allowed_signers");
+        fs::write(&signers, rel.get("allowed_signers").as_str()).unwrap();
+        let signers_path = signers.to_str().unwrap().replace('\\', "/");
+        fs::write(home.join(".gitconfig"), format!("[gpg \"ssh\"]\n\tallowedSignersFile = {signers_path}\n[protocol \"file\"]\n\tallow = always\n")).unwrap();
+        for (fmt, f) in rel.get("formats").as_obj() {
+            let dir = temp_bare_repo_format("history", fmt);
+            write_pool(&dir, fmt, f.get("objects").as_arr(), f.get("refs").as_obj());
+            // Every commit in-process (one spawn per commit would dominate the run time), each branch tip through the CLI.
+            let mut repo = GitRepo::open(Some(&dir)).unwrap();
+            let ctx = ContextKeys::new();
+            let mut by_oid = BTreeMap::new();
+            for c in f.get("commits").as_arr() {
+                let (oid, want) = (c.get("oid").as_str(), c.get("blake3").as_str());
+                assert_eq!(c.get("status").as_str(), "verified", "{version} {fmt} {oid}: recorded status");
+                let digest = decode_lower_hex::<32>(want).unwrap();
+                let rep = verify_commit_chain_oid(&mut repo, &ctx, &GitOid::from_hex_auto(oid).unwrap(), Some(&digest), false, true).unwrap();
+                assert!(matches!(rep.status, CommitmentStatus::Verified), "{version} {fmt} {oid}: {:?}", rep.status);
+                assert_eq!(rep.digest, Some(digest), "{version} {fmt} {oid}: blake3");
+                by_oid.insert(oid, want);
+                commits += 1;
+            }
+            for (name, oid) in f.get("refs").as_obj().iter().filter(|(name, _)| name.starts_with("refs/heads/")) {
+                let want = by_oid[oid.as_str()];
+                let out = run(&dir, &home, &["check", name, "--strict", "--json"]);
+                assert_eq!(out.status.code(), Some(0), "{version} {fmt} {name}: check --strict; {}", String::from_utf8_lossy(&out.stderr));
+                let report = Parser { b: &out.stdout, i: 0 }.parse_val();
+                assert_eq!((report.get("status").as_str(), report.get("blake3").as_str()), ("verified", want), "{version} {fmt} {name}");
+                let id = run(&dir, &home, &["id", name]);
+                assert!(id.status.success() && String::from_utf8_lossy(&id.stdout).contains(want), "{version} {fmt} {name}: id");
+            }
+            for t in f.get("tags").as_arr() {
+                for cmd in t.get("commands").as_arr() {
+                    let args: Vec<&str> = cmd.as_arr().iter().map(Json::as_str).collect();
+                    if args.contains(&"anchor-signed") && !have_ssh_keygen {
+                        continue;
+                    }
+                    let out = run(&dir, &home, &args);
+                    assert_eq!(out.status.code(), Some(0), "{version} {fmt} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+                    tag_commands += 1;
+                }
+            }
+            let out = run(&dir, &home, &["fsck"]);
+            assert_eq!(out.status.code(), Some(0), "{version} {fmt}: fsck; {}", String::from_utf8_lossy(&out.stderr));
+            repos.insert((version.to_owned(), fmt.clone()), (dir, home.clone()));
+        }
+    }
+    assert_eq!(commits, 152, "expected 152 historical commits");
+
+    // Workflow pins locked by 2.0.0, checked against a local copy of the action repository.
+    let pins = doc.get("pins");
+    let (pins_dir, pins_home) = &repos[&(pins.get("release").as_str().to_owned(), pins.get("format").as_str().to_owned())];
+    let action = temp_bare_repo_format("history-action", "sha1");
+    write_pool(&action, "sha1", pins.get("action_objects").as_arr(), pins.get("action_refs").as_obj());
+    let action_url = {
+        let s = action.to_str().unwrap().replace('\\', "/");
+        if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+    };
+    let map = format!("{}={action_url}", pins.get("slug").as_str());
+    for (path, text) in pins.get("files").as_obj() {
+        let p = pins_dir.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text.as_str()).unwrap();
+    }
+    let pin_args = |cmd: &Json| {
+        let mut args: Vec<String> = cmd.as_arr().iter().map(|a| a.as_str().to_owned()).collect();
+        args.extend(["--map".to_owned(), map.clone(), "--allow-custom-remotes".to_owned()]);
+        args
+    };
+    fn as_refs(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+    let out = run(pins_dir, pins_home, &as_refs(&pin_args(pins.get("command"))));
+    assert_eq!(out.status.code(), Some(0), "verify pins: {}", String::from_utf8_lossy(&out.stderr));
+
+    // The Notebook written by 2.0.0 covers both of its repositories.
+    let notebook = doc.get("notebook");
+    let write_shards = |dir: &Path, shards: &BTreeMap<String, Json>| {
+        fs::create_dir_all(dir).unwrap();
+        for (name, text) in shards {
+            fs::write(dir.join(name), text.as_str()).unwrap();
+        }
+    };
+    let nb = scratch.join("notebook");
+    write_shards(&nb, notebook.get("shards").as_obj());
+    let nb_release = notebook.get("release").as_str();
+    for ((version, fmt), (dir, home)) in &repos {
+        if version == nb_release {
+            let out = run(dir, home, &["scan", "--read-only", "--notebook", nb.to_str().unwrap()]);
+            assert_eq!(out.status.code(), Some(0), "{version} {fmt}: scan with the old Notebook; {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+
+    // Altered copies: every one must exit 2 here, whatever exit code the release itself used.
+    let negatives = doc.get("negative").as_arr();
+    assert_eq!(negatives.len(), 23, "expected 23 altered cases");
+    for (i, neg) in negatives.iter().enumerate() {
+        let (id, version, fmt) = (neg.get("id").as_str(), neg.get("release").as_str(), neg.get("format").as_str());
+        let (dir, home) = &repos[&(version.to_owned(), fmt.to_owned())];
+        assert_eq!(neg.get("exit").as_i64(), 2);
+        let out = match id {
+            "notebook_row_altered" => {
+                let bad = scratch.join(format!("notebook-{i}"));
+                write_shards(&bad, notebook.get("shards").as_obj());
+                write_shards(&bad, neg.get("shards").as_obj());
+                run(dir, home, &["scan", "--read-only", "--notebook", bad.to_str().unwrap()])
+            }
+            "pins_lock_digest_altered" => {
+                fs::write(dir.join(".bolt/pins.lock"), neg.get("lockfile").as_str()).unwrap();
+                run(dir, home, &as_refs(&pin_args(neg.get("command"))))
+            }
+            _ => {
+                let obj = neg.get("object");
+                let repo = GitRepo::open(Some(dir)).unwrap();
+                let oid = write_object_literally_hex(&repo, kind_of(obj.get("kind").as_str()), &decode_hex_bytes(obj.get("raw_hex").as_str()));
+                assert_eq!(oid, obj.get("oid").as_str());
+                if let Some(name) = neg.get_opt("ref") {
+                    assert!(repo.cmd().args(["update-ref", name.as_str(), &oid]).output().unwrap().status.success());
+                }
+                let args: Vec<&str> = neg.get("command").as_arr().iter().map(Json::as_str).collect();
+                let out = run(dir, home, &args);
+                if let Some(status) = neg.get_opt("status") {
+                    assert_eq!(Parser { b: &out.stdout, i: 0 }.parse_val().get("status").as_str(), status.as_str(), "{version} {fmt} {id}: status");
+                }
+                out
+            }
+        };
+        assert_eq!(out.status.code(), Some(2), "{version} {fmt} {id}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // Without ssh-keygen the four signed-anchor commands are skipped, as in tests/anchor_tag.rs.
+    assert_eq!(tag_commands, if have_ssh_keygen { 26 } else { 22 }, "tag commands checked");
+    for (dir, _) in repos.values() {
+        fs::remove_dir_all(dir).unwrap();
+    }
+    fs::remove_dir_all(&action).unwrap();
+    fs::remove_dir_all(&scratch).unwrap();
 }
 
 /// `vectors/v1-sha256.json` (`SPEC.md §0.1`, generated by `tools/gen_sha256_vectors.py`): the same
