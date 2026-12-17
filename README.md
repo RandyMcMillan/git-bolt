@@ -408,7 +408,7 @@ The 1.x aliases `check`, `fsck`, `policy`, and `coverage` still work.
 
 ## Thanks to our early adopters and contributors
 
-Thank you to everyone who reported a bug, sent a fix, wrote vectors or documentation, tried `git-bolt` in a project of their own and told us what happened, or cheered us on:
+Thank you to everyone who reported a bug, sent a fix, wrote vectors or documentation, tried `git-bolt` in a project of their own and told us what happened, told us where they think we are wrong, or cheered us on:
 
 [@AArnott](https://github.com/AArnott),
 [@aphelionz](https://github.com/aphelionz),
@@ -423,4 +423,27 @@ Thank you to everyone who reported a bug, sent a fix, wrote vectors or documenta
 [@Yonkoo11](https://github.com/Yonkoo11),
 [@zmanian](https://github.com/zmanian).
 
-The list was gathered from GitHub through December 17, 2026. If you belong on it and are missing, open an issue or a pull request.
+And on X, each name linked to a post of theirs:
+
+[@abecedarius](https://x.com/abecedarius/status/2132289754138042471),
+[@BTCTurtle](https://x.com/BTCTurtle/status/2131852823121875196),
+[@dragonhound3](https://x.com/dragonhound3/status/2132712134903759073),
+[@EAEarly_Adaptor](https://x.com/EAEarly_Adaptor/status/2132052015736115421),
+[@holosko_eth](https://x.com/holosko_eth/status/2132706976035402068),
+[@lamb356_](https://x.com/lamb356_/status/2132199273944998389),
+[@Leon_Defi](https://x.com/Leon_Defi/status/2132669191245455510),
+[@LeoVasanko](https://x.com/LeoVasanko/status/2132115048533246210),
+[@lin_xiao_xia](https://x.com/lin_xiao_xia/status/2131918525321167311),
+[@mamudiins](https://x.com/mamudiins/status/2132036817289425123),
+[@michael2xl](https://x.com/michael2xl/status/2132836948477895066),
+[@rickmanelius](https://x.com/rickmanelius/status/2132186947741417664),
+[@rustaceans_rs](https://x.com/rustaceans_rs/status/2132578419456053690),
+[@sebuzdugan](https://x.com/sebuzdugan/status/2132090167091401024),
+[@shieldedmark](https://x.com/shieldedmark/status/2131391839726948593),
+[@Simon_doozie](https://x.com/Simon_doozie/status/2132668159329185814),
+[@soligxbt](https://x.com/soligxbt/status/2132236079751409867),
+[@sug0x0](https://x.com/sug0x0/status/2132868859015123194),
+[@TechySchulz](https://x.com/TechySchulz/status/2132099436620685612),
+[@ZEALZdotfun](https://x.com/ZEALZdotfun/status/2131920772348407934).
+
+The lists were gathered from GitHub and from X through December 17, 2026. Someone may be on both, under two names. If you belong here and are missing, or would rather be named differently, open an issue or a pull request, or tell us on X.
