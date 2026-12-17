@@ -168,19 +168,44 @@ This includes reordering, duplication and deletion, not edits to the records.
 The proof assumes correct initial observations and subject keys. It does not
 prove the Rust parser, implementation of the walk, or authenticity of a record.
 
+## Frontier warm-cache vs. cold-replay refinement (`GitBolt/Frontier.lean`)
+
+Models the stateful `GBFR` v4 hook-cache / cold-replay boundary
+(`src/chain/cache.rs::DigestCache::needs_replay`,
+`src/cache/frontier.rs::Frontier::may_contain_oid`,
+`src/chain/verify.rs::VerifySession::standalone`). Proved (`lake build`;
+standard axioms only):
+
+- `warm_refines_cold` — given valid hit cuts (`ValidCut`), sound store
+  membership over-approximation (`MayContainSound`), `cuts.length > 0 → usedFrontier = true`
+  (maintained in Rust because `DigestCache::load_cut` sets `Frontier.used = true`),
+  complete `pending`, warm consistency/soundness on the uncached `above`
+  subgraph, and `needsReplay = false`, proves full `ColdValid` over the entire
+  reachable subgraph and all claims.
+- `absent_external_claim_needs_no_replay` — proves the `GBFR` v4 fast path
+  when multi-cut open claims only name external OIDs absent from the store.
+- `multi_cut_replay_necessary`, `pending_replay_necessary`, and
+  `standalone_prior_claims_necessary` — concrete counterexamples proving that
+  each replay/reconciliation trigger is necessary (including cross-cut
+  contradictions and standalone tree refs).
+
 ## L3 — Rust↔Lean differential conformance (`TestVectors.lean`)
 
-`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 98 differential
+`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 109 differential
 conformance cases (11 canonical commit shapes, 9 signed anchor tag shapes,
 8 pre-canonicalization commit header shapes, 18 digest-pin refname shapes
 including multi-byte UTF-8 byte-length boundary cases, 10 Notebook TSV parse
 shapes, 5 atomic Notebook batch-merge shapes, 18 remote specifier shapes,
-7 canonical tree byte-encoding shapes and 12 v3 structural link checks via
-`parse_commit_oid` across SHA-1 and SHA-256). The Rust test `tests/lean_conformance.rs`
-runs shipped `build_canonical_commit`, `parse_anchor_tag_object`,
+7 canonical tree byte-encoding shapes, 12 v3 structural link checks via
+`parse_commit_oid` across SHA-1 and SHA-256, and 11 stateful `GBFR` v4
+`needsReplay` boundary cases across `pending`, `priorClaims`, `cutsHit`,
+`usedFrontier`, and `coverageTrial`). The Rust tests `tests/lean_conformance.rs`
+and `src/chain/cache.rs::frontier_lean_conformance` run shipped
+`build_canonical_commit`, `parse_anchor_tag_object`,
 `parse_commit_tree_and_parents_oid`, `extract_blake3_pin_from_refname`,
-`Notebook::parse`, `Notebook::merge_observations`, `validate_remote_spec`, and
-`encode_canonical_tree_oid` on each case and requires exact parity with the Lean
+`Notebook::parse`, `Notebook::merge_observations`, `validate_remote_spec`,
+`encode_canonical_tree_oid`, and `DigestCache::needs_replay` +
+`Frontier::may_contain_oid` on each case and require exact parity with the Lean
 models (plus full sorted mapping parity and zero mutation on failed merges); CI
 regenerates the golden file and diffs it.
 This already caught one real model error: the body-absent rule for
