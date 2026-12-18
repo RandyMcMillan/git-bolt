@@ -6,6 +6,8 @@ name: release artifacts
 # independent Linux builders produce byte-for-byte identical:
 #   - git-bolt-*.crate
 #   - git-bolt-x86_64-pc-windows-gnu.exe
+# The stage-release-assets job then checks each sidecar, writes the release tag
+# and the binary digests into install.sh, and uploads the files as one artifact.
 on:
   release:
     types: [published]
@@ -54,6 +56,8 @@ jobs:
         run: |
           IMAGE=$(sed -n 's/^image //p' tools/git-bolt-release.toolchain)
           docker run --rm -v "$PWD":/src -w /src "$IMAGE" sh tools/git-bolt-release-container.sh
+      - name: Record the commit this build checked out
+        run: git rev-parse HEAD > dist/SOURCE_SHA
       - name: Upload artifacts (${{ matrix.label }})
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -85,6 +89,8 @@ jobs:
           rustup default "$TOOLCHAIN"
       - name: Build macOS Arm64 binary
         run: sh tools/git-bolt-release.sh
+      - name: Record the commit this build checked out
+        run: git rev-parse HEAD > dist/SOURCE_SHA
       - name: Upload macOS artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -167,3 +173,107 @@ jobs:
           cmp "dist-macos-a/$base.sha256" "dist-macos-b/$base.sha256"
           cmp "dist-macos-a/$base.b3" "dist-macos-b/$base.b3"
           echo "MATCH: $base byte-for-byte identical across independent macos-15 builders"
+
+  stage-release-assets:
+    name: stage release assets
+    needs: [verify-reproducibility, verify-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-ubuntu-24.04-a
+          path: dist-x86
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-ubuntu-24.04-arm
+          path: dist-arm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-macos-15
+          path: dist-macos
+      - id: built
+        name: Check that each builder compiled the same commit
+        env:
+          EVENT_SHA: ${{ github.event_name == 'release' && github.sha || '' }}
+        run: |
+          set -eu
+          cmp dist-x86/SOURCE_SHA dist-arm/SOURCE_SHA
+          cmp dist-x86/SOURCE_SHA dist-macos/SOURCE_SHA
+          sha=$(cat dist-x86/SOURCE_SHA)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          # On a release event, each builder must have the commit of the release tag.
+          [ -z "$EVENT_SHA" ] || [ "$sha" = "$EVENT_SHA" ]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ steps.built.outputs.sha }}
+          path: tag-src
+          persist-credentials: false
+      - name: Check sidecars and stamp install.sh
+        env:
+          TAG: ${{ github.event.release.tag_name || 'v0.0.0' }}
+        run: |
+          set -eu
+          if [ ! -f tag-src/install.sh ] || [ -L tag-src/install.sh ]; then
+            echo "tag install.sh must be a regular file" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import hashlib, pathlib, sys
+          sys.path.insert(0, "tag-src/tools")
+          import blake3_ref
+          crates = [str(p) for p in pathlib.Path("dist-x86").glob("git-bolt-*.crate")]
+          if len(crates) != 1:
+              sys.exit(f"expected one .crate in dist-x86, found {len(crates)}")
+          names = crates + [
+              "dist-x86/git-bolt-x86_64-unknown-linux-gnu",
+              "dist-x86/git-bolt-x86_64-pc-windows-gnu.exe",
+              "dist-arm/git-bolt-aarch64-unknown-linux-gnu",
+              "dist-macos/git-bolt-aarch64-apple-darwin",
+          ]
+          for name in names:
+              data = pathlib.Path(name).read_bytes()
+              base = pathlib.Path(name).name
+              digest = hashlib.sha256(data).hexdigest()
+              sha = pathlib.Path(name + ".sha256").read_bytes().decode()
+              if sha != f"{digest}  {base}\n":
+                  sys.exit(f"sha256 sidecar mismatch for {name}")
+              got = blake3_ref.hash(data).hex()
+              line = pathlib.Path(name + ".b3").read_bytes().decode()
+              if line != f"{got}  {base}\n":
+                  sys.exit(f"BLAKE3 sidecar mismatch for {name}")
+          PY
+          mkdir stamped
+          python3 tag-src/tools/stamp_install.py "$TAG" tag-src/install.sh stamped/install.sh dist-x86 dist-arm dist-macos
+          sh -n stamped/install.sh
+      - name: Stage files for upload
+        run: |
+          set -eu
+          mkdir -p to-upload
+          cp -p \
+            dist-x86/git-bolt-*.crate \
+            dist-x86/git-bolt-*.crate.sha256 \
+            dist-x86/git-bolt-*.crate.b3 \
+            dist-x86/git-bolt-x86_64-unknown-linux-gnu \
+            dist-x86/git-bolt-x86_64-unknown-linux-gnu.sha256 \
+            dist-x86/git-bolt-x86_64-unknown-linux-gnu.b3 \
+            dist-x86/git-bolt-x86_64-pc-windows-gnu.exe \
+            dist-x86/git-bolt-x86_64-pc-windows-gnu.exe.sha256 \
+            dist-x86/git-bolt-x86_64-pc-windows-gnu.exe.b3 \
+            dist-arm/git-bolt-aarch64-unknown-linux-gnu \
+            dist-arm/git-bolt-aarch64-unknown-linux-gnu.sha256 \
+            dist-arm/git-bolt-aarch64-unknown-linux-gnu.b3 \
+            dist-macos/git-bolt-aarch64-apple-darwin \
+            dist-macos/git-bolt-aarch64-apple-darwin.sha256 \
+            dist-macos/git-bolt-aarch64-apple-darwin.b3 \
+            stamped/install.sh \
+            to-upload/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ github.event_name == 'release' && 'release-upload' || 'release-upload-dispatch-test' }}
+          path: to-upload/*
+          if-no-files-found: error
+          retention-days: 14
