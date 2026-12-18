@@ -1,11 +1,15 @@
 name: release artifacts
 
-# Builds reproducible git-bolt release artifacts on two independent Linux
-# architectures (ubuntu-24.04 x86-64 and ubuntu-24.04-arm AArch64) inside the
-# hash-pinned Ubuntu 26.04 container, plus macOS Arm64, and verifies that BOTH
-# independent Linux builders produce byte-for-byte identical:
-#   - git-bolt-*.crate
-#   - git-bolt-x86_64-pc-windows-gnu.exe
+# Builds reproducible git-bolt release artifacts across independent builders:
+#   - git-bolt-*.crate: verified byte-for-byte identical across 4 independent
+#     Linux builders (2 x86-64 ubuntu-24.04 + 2 AArch64 ubuntu-24.04-arm)
+#     inside the hash-pinned Ubuntu 26.04 container
+#   - git-bolt-x86_64-unknown-linux-gnu & git-bolt-x86_64-pc-windows-gnu.exe:
+#     verified byte-for-byte identical across 2 independent ubuntu-24.04 builders
+#   - git-bolt-aarch64-unknown-linux-gnu: verified byte-for-byte identical
+#     across 2 independent ubuntu-24.04-arm builders
+#   - git-bolt-aarch64-apple-darwin: verified byte-for-byte identical across
+#     2 independent macos-15 builders
 # The stage-release-assets job then checks each sidecar, writes the release tag
 # and the binary digests into install.sh, and uploads the files as one artifact.
 on:

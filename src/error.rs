@@ -107,7 +107,7 @@ pub struct BoltError {
 }
 
 impl BoltError {
-    pub fn of(kind: FailureKind, msg: impl Into<String>) -> Self {
+    pub(crate) fn of(kind: FailureKind, msg: impl Into<String>) -> Self {
         Self { kind, message: msg.into() }
     }
 
@@ -141,8 +141,11 @@ impl BoltError {
 
     /// Several findings of one run as one: the gravest kind, its details first, then each
     /// other finding on a line that names its own kind, so that no detail stands under a
-    /// first line that is not its own. `found` holds at least one.
+    /// first line that is not its own.
     pub fn join(mut found: Vec<Self>) -> Self {
+        if found.is_empty() {
+            return Self::policy("no failure details recorded");
+        }
         found.sort_by(|a, b| b.kind.rank().cmp(&a.kind.rank()).then_with(|| a.message.cmp(&b.message)));
         found.dedup();
         let kind = found[0].kind;

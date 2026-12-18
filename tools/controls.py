@@ -121,8 +121,8 @@ CONTROLS = [
     (
         "skip_pin_mismatch_reject",
         "src/pins/mod.rs",
-        "if lock_fetch.digest != lock_ent.digest {",
-        "if false && lock_fetch.digest != lock_ent.digest {",
+        "if observed_dig != lock_ent.digest {",
+        "if false && observed_dig != lock_ent.digest {",
     ),
     (
         "skip_signed_tag_pin_verify",
@@ -189,7 +189,7 @@ CONTROLS = [
     (
         "detector_refusal_not_recognized",
         "src/evidence.rs",
-        'lower.contains("sha1 collision found") || lower.contains("collision attack")',
+        'lower.contains("sha1 collision found with ") || lower.contains("appears to be part of a collision attack")',
         "false && !lower.is_empty()",
     ),
     (
@@ -294,8 +294,8 @@ CONTROLS = [
     (
         "scan_loses_untouched_shard_error_kind",
         "src/notebook.rs",
-        "let total_entries = if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path)? };",
-        "let total_entries = if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path).map_err(|e| BoltError::policy(e.message()))? };",
+        "if !shard_errors.is_empty() {\n                return Err(MergeFailure::from_err(BoltError::join(shard_errors)));\n            }",
+        "if !shard_errors.is_empty() {\n                return Err(MergeFailure::from_err(BoltError::policy(BoltError::join(shard_errors).message())));\n            }",
     ),
     (
         "catalog_max_encoded_bytes_too_small",
@@ -501,6 +501,31 @@ FRONTIER_CONTROLS = [
         "    let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;",
         "audit_post_commit_honors_git_dir_for_sha256_and_bare_worktree_without_touching_enclosing_repo",
     ),
+    # v4.0.0 pre-registered 3-family audit remediation controls.
+    (
+        "v4_tree_cut_replays_prior_claims", "src/chain/cache.rs",
+        "self.cuts_hit.insert(*oid);\n        self.trees.insert(*oid, TreeMemo::Cut(memo));",
+        "self.trees.insert(*oid, TreeMemo::Cut(memo));",
+        "v4_p8_tree_cut_replays_detached_prior_claims",
+    ),
+    (
+        "v4_hex_pin_double_hyphen_rejected", "src/hex.rs",
+        "payload.split(['~', '^', '@', ':', '-']).any(|seg| seg.len() >= 40 && seg.bytes().all(|b| b.is_ascii_hexdigit()))",
+        "false",
+        "v4_pin_tokens_cli_flags_future_notebook_empty_join_and_refresh_state",
+    ),
+    (
+        "v4_full_history_rejects_tree_lock_under_unlisted_ignore", "src/pins/mod.rs",
+        "if req_scope == PinScope::Commit && le.scope == PinScope::Tree && !policy.is_signed_only() {",
+        "if req_scope == PinScope::Commit && le.scope == PinScope::Tree && policy.needs_lock() {",
+        "v4_p5_full_history_enforces_commit_scope_under_unlisted_ignore",
+    ),
+    (
+        "v4_strict_compare_keeps_proof_past_later_error", "src/evidence.rs",
+        'if strict_errors {\n                    findings.push(BoltError::own_files(format!("compare saved evidence for {}: {e}", oid.to_hex())));\n                }',
+        'if strict_errors {\n                    return Some(BoltError::own_files(format!("compare saved evidence for {}: {e}", oid.to_hex())));\n                }',
+        "evidence::tests::strict_comparison_preserves_exit_4_proof_when_later_pair_errors",
+    ),
 ]
 
 
@@ -531,12 +556,14 @@ def main():
                 return 1
             command = ["cargo", "nextest", "run", "--locked"]
             if witness:
-                if witness.startswith("cache::"):
+                if witness.startswith(("cache::", "evidence::")):
                     command += ["--lib"]
                 elif name.startswith(("p7_", "ghsa_")):
                     command += ["--test", "prereg_v3_audit_regressions"]
                 elif name.startswith("r2_"):
                     command += ["--test", "prereg_v3_r2_audit_regressions"]
+                elif name.startswith("v4_"):
+                    command += ["--test", "prereg_v4_audit_regressions"]
                 elif name.startswith("hook_post_commit_"):
                     command += ["--test", "audit_hardening"]
                 elif name.startswith("v3_") and witness != "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict":

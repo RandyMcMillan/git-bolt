@@ -380,6 +380,17 @@ impl Notebook {
         if Self::parse_reader_bounded(Cursor::new(&raw), MAX_NOTEBOOK_BYTES).is_ok() {
             return None;
         }
+        // Refuse to downgrade a future `# git-bolt-notebook-v<N>` format header into v1.
+        if let Some(first_line) = raw.split(|&b| b == b'\n').next().and_then(|b| std::str::from_utf8(b).ok()).map(|l| l.strip_suffix('\r').unwrap_or(l))
+            && first_line.starts_with("# git-bolt-notebook-v")
+            && first_line != HEADER
+        {
+            return Some(Repair::Refused(format!(
+                "notebook {}: unsupported future format header {:?}; upgrade git-bolt before repairing",
+                file.display(),
+                sanitize_for_tty(first_line)
+            )));
+        }
         let salvaged = Self::salvage(&raw);
         if salvaged.conflicts.is_empty() {
             return Some(match backup_unchanged(file, &raw).and_then(|backup| salvaged.kept.rewrite(file, backup)) {
@@ -697,10 +708,45 @@ impl Notebook {
         observed: &[(ObjKind, GitOid, B3Digest)],
         read_only: bool,
     ) -> Result<(usize, usize, usize), MergeFailure> {
+        Self::merge_and_save_locked_inner(path, observed, read_only, false)
+    }
+
+    fn merge_and_save_locked_inner(
+        path: &Path,
+        observed: &[(ObjKind, GitOid, B3Digest)],
+        read_only: bool,
+        count_all_shards: bool,
+    ) -> Result<(usize, usize, usize), MergeFailure> {
         let single_file = Self::is_single_file_path(path);
         let _lock = if read_only { None } else { Some(Self::write_lock(path, single_file).map_err(|e| MergeFailure::from_err(e.into_bolt_error()))?) };
         let prepared = Self::prepare_merge_with_oids(path, single_file, observed, read_only)?;
-        if read_only { Ok(prepared.counts) } else { continuity::append(path, single_file, prepared).map_err(|e| MergeFailure::from_err(BoltError::policy(e))) }
+        let untouched_total = if !single_file && count_all_shards {
+            let touched: BTreeSet<PathBuf> =
+                observed.iter().filter(|(k, _, _)| *k != ObjKind::Tag).map(|(_, oid, _)| path.join(format!("{:02x}.tsv", oid.as_bytes()[0]))).collect();
+            let mut extra = 0usize;
+            let mut shard_errors = Vec::new();
+            for file in notebook_files(path).map_err(|e| MergeFailure::from_err(BoltError::own_files(e)))? {
+                if touched.contains(&file) {
+                    continue;
+                }
+                match Self::load(&file) {
+                    Ok(nb) => extra += nb.len(),
+                    Err(e) => shard_errors.push(e),
+                }
+            }
+            if !shard_errors.is_empty() {
+                return Err(MergeFailure::from_err(BoltError::join(shard_errors)));
+            }
+            extra
+        } else {
+            0
+        };
+        let (added, matched, merged_total) = if read_only {
+            prepared.counts
+        } else {
+            continuity::append(path, single_file, prepared).map_err(|e| MergeFailure::from_err(BoltError::own_files(e)))?
+        };
+        Ok((added, matched, merged_total + untouched_total))
     }
 
     fn write_lock(path: &Path, single_file: bool) -> Result<FileLock, LockError> {
@@ -915,11 +961,10 @@ pub fn scan_repo_to_path_in_session(
             return Err(capture(repo, f));
         }
     };
-    let (added, matched, merged_total) = match Notebook::merge_and_save_locked_with_oids(notebook_path, &observed, read_only) {
+    let (added, matched, total_entries) = match Notebook::merge_and_save_locked_inner(notebook_path, &observed, read_only, true) {
         Ok(ok) => ok,
         Err(f) => return Err(capture(repo, f)),
     };
-    let total_entries = if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path)? };
     Ok(ScanReport { added, matched, total_entries, ..report })
 }
 

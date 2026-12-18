@@ -62,7 +62,14 @@ fn looks_like_hex_pin(payload: &str) -> bool {
         }
     }
     let first_seg = payload.split(['~', '^', '@', ':', '-']).next().unwrap_or("");
-    first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit())
+    if first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    payload.split(['~', '^', '@', ':', '-']).any(|seg| seg.len() >= 40 && seg.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn is_pin_shaped(payload: &str) -> bool {
+    payload.len() == BLAKE3_HEX_LEN || looks_like_hex_pin(payload) || (payload.len() >= 40 && !payload.contains('-'))
 }
 
 /// Optional advanced feature: extract an immutable `+blake3-<64-hex>` commit digest pin from a ref name.
@@ -87,9 +94,12 @@ pub fn extract_blake3_pin_from_refname(refname: &str) -> Result<Option<[u8; 32]>
                 continue;
             }
             if !candidate.starts_with(BLAKE3_PREFIX) {
-                // Fail closed on mixed/uppercase variants (`+BLAKE3-...`) which can alias
-                // lowercase refs on case-insensitive filesystems (macOS APFS / Windows NTFS).
-                return Err(format!("non-lowercase blake3 digest pin prefix in token {token:?}"));
+                // Fail closed on mixed/uppercase pin-shaped variants (`+BLAKE3-<hex>`) which can alias
+                // lowercase refs on case-insensitive filesystems, while allowing descriptive names like `docs/Blake3-notes`.
+                if is_pin_shaped(payload) {
+                    return Err(format!("non-lowercase blake3 digest pin prefix in token {token:?}"));
+                }
+                continue;
             }
             if payload.len() == BLAKE3_HEX_LEN {
                 let dig = decode_lower_hex::<32>(payload)?;

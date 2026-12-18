@@ -279,6 +279,7 @@ impl DigestCache {
         }
         let Fact::Tree(d, height, legacy_gitlinks) = self.lookup(oid)? else { return None };
         let memo = PlainTreeMemo { height, legacy_gitlinks, digest: Some(d) };
+        self.cuts_hit.insert(*oid);
         self.trees.insert(*oid, TreeMemo::Cut(memo));
         Some(memo)
     }

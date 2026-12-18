@@ -151,7 +151,7 @@ impl Notebook {
             return Ok(HookMerge::Recheck);
         }
         let added = match merge {
-            Some(m) => m.save().map_err(|e| super::MergeFailure::from_err(BoltError::policy(e)))?.0,
+            Some(m) => m.save().map_err(|e| super::MergeFailure::from_err(BoltError::own_files(e)))?.0,
             None => 0,
         };
         Ok(HookMerge::Accepted(advance(path, single, trail, added)))

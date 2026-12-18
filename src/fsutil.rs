@@ -90,34 +90,46 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
 }
 
 /// Open a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` only on `NotFound`.
+/// Retries up to 4 times on benign `dev/ino` swap from a concurrent atomic rename while failing
+/// immediately on symlinks or non-regular files.
 pub(crate) fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<File>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("stat {label} {}: {e}", path.display())),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!("refusing to read symlinked {label} {}", path.display()));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!("refusing to read non-regular {label} {}", path.display()));
-    }
-    if meta.len() > max_bytes {
-        return Err(format!("{label} {} exceeds {max_bytes}-byte safety limit", path.display()));
-    }
-    let file = File::open(path).map_err(|e| format!("open {label} {}: {e}", path.display()))?;
-    let fmeta = file.metadata().map_err(|e| format!("fstat {label} {}: {e}", path.display()))?;
-    if !fmeta.file_type().is_file() {
-        return Err(format!("refusing to read non-regular {label} {}", path.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
-            return Err(format!("refusing to read swapped {label} {}", path.display()));
+    for attempt in 0..4 {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("stat {label} {}: {e}", path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to read symlinked {label} {}", path.display()));
         }
+        if !meta.file_type().is_file() {
+            return Err(format!("refusing to read non-regular {label} {}", path.display()));
+        }
+        if meta.len() > max_bytes {
+            return Err(format!("{label} {} exceeds {max_bytes}-byte safety limit", path.display()));
+        }
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempt < 3 => continue,
+            Err(e) => return Err(format!("open {label} {}: {e}", path.display())),
+        };
+        let fmeta = file.metadata().map_err(|e| format!("fstat {label} {}: {e}", path.display()))?;
+        if !fmeta.file_type().is_file() {
+            return Err(format!("refusing to read non-regular {label} {}", path.display()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+                if attempt < 3 {
+                    continue;
+                }
+                return Err(format!("refusing to read swapped {label} {}", path.display()));
+            }
+        }
+        return Ok(Some(file));
     }
-    Ok(Some(file))
+    Err(format!("refusing to read swapped {label} {}", path.display()))
 }
 
 /// Read raw bytes of a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` on `NotFound`.
@@ -162,6 +174,7 @@ where
     drop(file);
     fs::rename(&tmp_path, path).map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
     guard.disarm();
+    let _ = sync_dir(parent);
     Ok(())
 }
 

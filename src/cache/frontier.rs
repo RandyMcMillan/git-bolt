@@ -68,12 +68,10 @@ impl Cutoff {
         {
             fp.dev == self.device && fp.stable_before((self.nanos / Self::BILLION, self.nanos % Self::BILLION))
         }
-        #[cfg(windows)]
+        #[cfg(not(unix))]
         {
-            (fp.dev & (1u64 << 63)) != 0 && fp.stable_before((self.nanos / Self::BILLION, self.nanos % Self::BILLION))
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
+            // Windows lacks kernel-enforced ChangeTime + stable inode identity in std::fs::Metadata,
+            // so always require a byte-witness check on non-Unix platforms (matching BlobCache).
             let _ = fp;
             false
         }
@@ -102,9 +100,7 @@ fn only_prior_ticks_on_the_same_device_can_skip_file_bytes() {
     #[cfg(windows)]
     {
         let win_old = FileFingerprint { dev: 1u64 << 63, ino: 0, size: 6, mtime_sec: 7, mtime_nsec: 0, ctime_sec: 7, ctime_nsec: 0 };
-        assert!(cutoff.stable(win_old), "windows file > 2s older than cutoff is stable");
-        let win_recent = FileFingerprint { mtime_sec: 9, ctime_sec: 9, ..win_old };
-        assert!(!cutoff.stable(win_recent), "windows file within 2s safety window must check bytes");
+        assert!(!cutoff.stable(win_old), "windows lacks ChangeTime/inode identity and must always check bytes");
     }
 }
 

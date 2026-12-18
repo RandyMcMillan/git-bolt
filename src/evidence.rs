@@ -491,7 +491,7 @@ impl GitHasher {
 /// True when English (`LC_ALL=C`) `stderr` from `git hash-object` reports Git's SHA1DC detector.
 pub fn is_detector_refusal(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("sha1 collision found") || lower.contains("collision attack")
+    lower.contains("sha1 collision found with ") || lower.contains("appears to be part of a collision attack")
 }
 
 fn sanitize_single_line(s: &str) -> String {
@@ -522,13 +522,17 @@ fn init_bare_temp(real_git: &Path, dir: &Path, fmt: ObjectFormat) -> Result<(), 
 fn drain_bounded<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut buf = [0u8; 4096];
-    while let Ok(n) = reader.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        let room = limit.saturating_sub(kept.len());
-        if room > 0 {
-            kept.extend_from_slice(&buf[..n.min(room)]);
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = limit.saturating_sub(kept.len());
+                if room > 0 {
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
     kept
@@ -551,6 +555,9 @@ impl ObjectHasher for GitHasher {
 
         let mut child = scrubbed_git_cmd(&self.real_git, Some(git_dir))
             .env("LC_ALL", "C")
+            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .args(["hash-object", "--stdin", "--no-filters", "--literally", "-t", kind.as_str()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -714,7 +721,7 @@ impl CollisionProof {
         ];
         if self.first.kind == self.second.kind {
             if let (ObjectLocation::SavedFile(p1), ObjectLocation::SavedFile(p2)) = (&self.first.location, &self.second.location) {
-                lines.push(format!("  cmp {} {}", shell_quote(p1), shell_quote(p2)));
+                lines.push(format!("  cmp -- {} {}", shell_quote(p1), shell_quote(p2)));
                 lines.push("If the first two commands print one ID and cmp reports a difference, you hold proof.".to_owned());
             } else {
                 lines.push(
@@ -786,7 +793,7 @@ impl DetectorRefusal {
         if self.first.kind == self.second.kind
             && let (ObjectLocation::SavedFile(p1), ObjectLocation::SavedFile(p2)) = (&self.first.location, &self.second.location)
         {
-            lines.push(format!("  cmp {} {}", shell_quote(p1), shell_quote(p2)));
+            lines.push(format!("  cmp -- {} {}", shell_quote(p1), shell_quote(p2)));
         }
         lines.join("\n")
     }
@@ -832,7 +839,7 @@ fn standalone_hash_cmd(format: ObjectFormat, side: &ProvedSide) -> String {
         ObjectFormat::Sha256 => "sha256sum",
     };
     match &side.location {
-        ObjectLocation::SavedFile(p) => format!("  (printf '{} {}\\0'; cat {}) | {tool}", side.kind.as_str(), side.len, shell_quote(p)),
+        ObjectLocation::SavedFile(p) => format!("  (printf '{} {}\\0'; cat -- {}) | {tool}", side.kind.as_str(), side.len, shell_quote(p)),
         ObjectLocation::UnsavedInRepo { git_dir, oid, .. } => {
             format!(
                 "  (printf '{} {}\\0'; git --git-dir {} cat-file {} {}) | {tool}",
@@ -1117,15 +1124,16 @@ impl SavedObject {
     }
 }
 
-/// Compare `current` against every distinct entry in `existing`, collecting the highest-ranked
-/// collision proof or detector refusal (never stopping at a detector refusal if a proof exists).
+/// Compare `current` against every distinct entry in `existing`, collecting ALL findings
+/// (including comparison errors when `strict_errors` is true) so an already-established
+/// exit-4 proof or exit-2 detector refusal is NEVER discarded by a later error.
 fn compare_against_saved_inner(
     hasher: &dyn ObjectHasher,
     existing: &[SavedObject],
     current: Candidate<'_>,
     oid: GitOid,
     strict_errors: bool,
-) -> Result<Option<BoltError>, BoltError> {
+) -> Option<BoltError> {
     let format = oid.format();
     let mut findings: Vec<BoltError> = Vec::new();
     for prev in existing {
@@ -1143,26 +1151,22 @@ fn compare_against_saved_inner(
             Ok(ProveOutcome::Identical | ProveOutcome::DifferentIds { .. }) => {}
             Err(e) => {
                 if strict_errors {
-                    return Err(BoltError::policy(format!("compare saved evidence for {}: {e}", oid.to_hex())));
+                    findings.push(BoltError::own_files(format!("compare saved evidence for {}: {e}", oid.to_hex())));
+                } else {
+                    eprintln!("git-bolt: warning: could not compare saved evidence for {}: {e}", oid.to_hex());
                 }
-                eprintln!("git-bolt: warning: could not compare saved evidence for {}: {e}", oid.to_hex());
             }
         }
     }
-    Ok(if findings.is_empty() { None } else { Some(BoltError::join(findings)) })
+    if findings.is_empty() { None } else { Some(BoltError::join(findings)) }
 }
 
-fn compare_against_saved_strict(
-    hasher: &dyn ObjectHasher,
-    existing: &[SavedObject],
-    current: Candidate<'_>,
-    oid: GitOid,
-) -> Result<Option<BoltError>, BoltError> {
+fn compare_against_saved_strict(hasher: &dyn ObjectHasher, existing: &[SavedObject], current: Candidate<'_>, oid: GitOid) -> Option<BoltError> {
     compare_against_saved_inner(hasher, existing, current, oid, true)
 }
 
 fn compare_against_saved_best_effort(hasher: &dyn ObjectHasher, existing: &[SavedObject], current: Candidate<'_>, oid: GitOid) -> Option<BoltError> {
-    compare_against_saved_inner(hasher, existing, current, oid, false).ok().flatten()
+    compare_against_saved_inner(hasher, existing, current, oid, false)
 }
 
 /// Fallback when saving to `evidence_dir` failed (e.g. a read-only mount on `--read-only` runs
@@ -1398,6 +1402,8 @@ pub fn capture_raw_object_bytes(evidence_dir: &Path, real_git: &Path, oid: GitOi
             if let Some(f) = prove_raw_bytes_via_scratch(real_git, initial_index.objects_for(&oid), oid, kind, raw, &e.to_string()) {
                 return Err(f);
             }
+            let note_body = format!("git id: {} ({})\nreason: could not save raw bytes ({e})\n", oid.to_hex(), oid.format().as_str());
+            let _ = save_watch_note(evidence_dir, oid, &note_body);
             Ok(format!("evidence NOT saved for {}: {e}", oid.to_hex()))
         }
     }
@@ -1415,24 +1421,24 @@ pub struct EvidenceFindReport {
 /// Compare every pre-existing distinct pair already stored in `index` (e.g. files copied from
 /// another machine or retained across a Git SHA-1 backend change) even when no searched repo
 /// holds that Git ID.
-fn compare_preexisting_pairs(hasher: &dyn ObjectHasher, index: &EvidenceIndex) -> Result<Option<BoltError>, BoltError> {
+fn compare_preexisting_pairs(hasher: &dyn ObjectHasher, index: &EvidenceIndex) -> Option<BoltError> {
     let mut findings: Vec<BoltError> = Vec::new();
     for &oid in index.watched_oids() {
         let objs = index.objects_for(&oid);
         for i in 0..objs.len() {
-            if let Some(f) = compare_against_saved_strict(hasher, &objs[i + 1..], objs[i].as_saved_candidate(), oid)? {
+            if let Some(f) = compare_against_saved_strict(hasher, &objs[i + 1..], objs[i].as_saved_candidate(), oid) {
                 findings.push(f);
             }
         }
     }
-    Ok(if findings.is_empty() { None } else { Some(BoltError::join(findings)) })
+    if findings.is_empty() { None } else { Some(BoltError::join(findings)) }
 }
 
 /// Search `repo_paths` for every watched Git ID in `<notebook>/evidence/`, and also compare any
 /// pre-existing distinct pairs already saved in `evidence/`.
 /// Any matching object found is saved immutably into `evidence/` and proved against every other
 /// distinct copy already saved (including one just found in an earlier repository argument).
-/// Comparison errors fail closed rather than silently reporting no collision.
+/// Comparison errors fail closed while never discarding an established exit-4 proof.
 pub fn find_in_repos(notebook_path: &Path, repo_paths: &[PathBuf]) -> Result<EvidenceFindReport, BoltError> {
     let ev_dir = evidence_dir_for_notebook(notebook_path);
     let index = EvidenceIndex::load(&ev_dir).map_err(BoltError::own_files)?;
@@ -1445,9 +1451,13 @@ pub fn find_in_repos(notebook_path: &Path, repo_paths: &[PathBuf]) -> Result<Evi
     let mut repos_searched = 0usize;
     let mut findings: Vec<BoltError> = Vec::new();
     if index.watched_oids().any(|oid| index.objects_for(oid).len() >= 2) {
-        let sys_hasher = GitHasher::from_system().map_err(BoltError::policy)?;
-        if let Some(f) = compare_preexisting_pairs(&sys_hasher, &index)? {
-            findings.push(f);
+        match GitHasher::from_system() {
+            Ok(sys_hasher) => {
+                if let Some(f) = compare_preexisting_pairs(&sys_hasher, &index) {
+                    findings.push(f);
+                }
+            }
+            Err(e) => findings.push(BoltError::policy(e)),
         }
     }
     for repo_path in repo_paths {
@@ -1475,7 +1485,12 @@ pub fn find_in_repos(notebook_path: &Path, repo_paths: &[PathBuf]) -> Result<Evi
             let outcome = match save_repo_object(&mut repo, &ev_dir, oid) {
                 Ok(o) => o,
                 Err(e) => {
-                    findings.push(BoltError::own_files(format!("save evidence for {}: {e}", oid.to_hex())));
+                    let reason = e.to_string();
+                    findings.push(BoltError::own_files(format!("save evidence for {}: {reason}", oid.to_hex())));
+                    let current_index = EvidenceIndex::load(&ev_dir).unwrap_or_else(|_| index.clone());
+                    if let Some(f) = prove_repo_object_via_scratch(&mut repo, current_index.objects_for(&oid), oid, &reason) {
+                        findings.push(f);
+                    }
                     continue;
                 }
             };
@@ -1490,10 +1505,8 @@ pub fn find_in_repos(notebook_path: &Path, repo_paths: &[PathBuf]) -> Result<Evi
                     continue;
                 }
             };
-            match compare_against_saved_strict(&hasher, fresh.objects_for(&oid), saved.as_saved_candidate(), oid) {
-                Ok(Some(f)) => findings.push(f),
-                Ok(None) => {}
-                Err(e) => findings.push(e),
+            if let Some(f) = compare_against_saved_strict(&hasher, fresh.objects_for(&oid), saved.as_saved_candidate(), oid) {
+                findings.push(f);
             }
         }
     }
@@ -1882,9 +1895,9 @@ mod tests {
         let report = proof_err.report();
         assert!(report.starts_with("PROOF OF A HASH COLLISION\n"), "{report}");
         assert!(report.contains("git version 2.56.0; SHA-1: SHA1_DC"), "{report}");
-        assert!(report.contains(r"(printf 'blob 5\0'; cat '"), "{report}");
+        assert!(report.contains(r"(printf 'blob 5\0'; cat -- '"), "{report}");
         assert!(report.contains("| sha1sum"), "{report}");
-        assert!(report.contains("  cmp '"), "{report}");
+        assert!(report.contains("  cmp -- '"), "{report}");
         assert!(report.contains("you hold proof"), "{report}");
 
         // Cross-kind with identical payload bytes in SHA-256.
@@ -1966,7 +1979,7 @@ mod tests {
                 Ok(HashOutcome::Id { oid: shared_sha1, len, raw_blake3 })
             }
         });
-        let best = compare_against_saved_strict(&mixed, &[s_det, s_prf], s_cur.as_saved_candidate(), shared_sha1).unwrap().unwrap();
+        let best = compare_against_saved_strict(&mixed, &[s_det, s_prf], s_cur.as_saved_candidate(), shared_sha1).unwrap();
         assert_eq!(best.exit_code(), 4, "CollisionProof must outrank earlier DetectorRefused: {best:?}");
         assert!(best.is_proof());
 
@@ -1976,8 +1989,30 @@ mod tests {
         let _ = save_object_bytes(&pre_ev, shared_sha1, ObjKind::Blob, b"side_one").unwrap();
         let _ = save_object_bytes(&pre_ev, shared_sha1, ObjKind::Blob, b"side_two").unwrap();
         let pre_idx = EvidenceIndex::load(&pre_ev).unwrap();
-        let pre_found = compare_preexisting_pairs(&always_same, &pre_idx).unwrap().unwrap();
+        let pre_found = compare_preexisting_pairs(&always_same, &pre_idx).unwrap();
         assert_eq!(pre_found.exit_code(), 4, "pre-existing pair in evidence/ must produce exit 4: {pre_found:?}");
         assert!(pre_found.is_proof());
+    }
+
+    #[test]
+    fn strict_comparison_preserves_exit_4_proof_when_later_pair_errors() {
+        let tmp = TempDirGuard::create("ev-strict-keep-proof").unwrap();
+        let ev = tmp.path().join("ev");
+        let shared = GitOid::Sha1([0x77; 20]);
+        let s_good = save_object_bytes(&ev, shared, ObjKind::Blob, b"good_side").unwrap().into_inner();
+        let s_bad = save_object_bytes(&ev, shared, ObjKind::Blob, b"bad_side").unwrap().into_inner();
+        let s_cur = save_object_bytes(&ev, shared, ObjKind::Blob, b"cur_side").unwrap().into_inner();
+        let bad_path = s_bad.path.clone();
+        let hasher = StubHasher::new(move |_, _, p, len, raw_blake3| {
+            if p == bad_path.as_path() { Err("simulated I/O failure on second file".into()) } else { Ok(HashOutcome::Id { oid: shared, len, raw_blake3 }) }
+        });
+        let found = compare_against_saved_strict(&hasher, &[s_good, s_bad], s_cur.as_saved_candidate(), shared).unwrap();
+        assert_eq!(found.exit_code(), 4, "later comparison error must never discard exit-4 proof: {found:?}");
+        assert!(found.is_proof());
+
+        // Tightened SHA1DC refusal matcher rejects unrelated path strings containing "collision attack".
+        assert!(is_detector_refusal("fatal: SHA1 COLLISION FOUND WITH 1111 !"));
+        assert!(is_detector_refusal("error: sha-1 appears to be part of a collision attack"));
+        assert!(!is_detector_refusal("fatal: unable to read '/tmp/collision attack/.git/config': Permission denied"));
     }
 }

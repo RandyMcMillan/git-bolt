@@ -419,10 +419,10 @@ fn inspect_head_state(repo: &mut GitRepo) -> HeadState {
 fn format_optional_file<T>(path: &Path, parse: impl FnOnce(&Path) -> Result<T, String>, fmt_ok: impl FnOnce(T) -> String) -> String {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => "none".to_owned(),
-        Err(e) => format!("{} (invalid: {e})", path.display()),
+        Err(e) => format!("{} (invalid: {})", path.display(), sanitize_for_tty(&e.to_string())),
         Ok(_) => match parse(path) {
             Ok(v) => format!("{} ({})", path.display(), fmt_ok(v)),
-            Err(e) => format!("{} (invalid: {e})", path.display()),
+            Err(e) => format!("{} (invalid: {})", path.display(), sanitize_for_tty(&e)),
         },
     }
 }
@@ -625,7 +625,7 @@ pub fn status_report() -> Result<String, String> {
         let nb_path = Notebook::default_path()?;
         match Notebook::count_entries_at(&nb_path) {
             Ok(n) => format!("{} ({n} entries)", nb_path.display()),
-            Err(e) => format!("{} (invalid: {e})", nb_path.display()),
+            Err(e) => format!("{} (invalid: {})", nb_path.display(), sanitize_for_tty(&e.to_string())),
         }
     };
 
@@ -655,7 +655,7 @@ pub fn status_report() -> Result<String, String> {
             HeadState::Commit { oid, carrying } => {
                 format!("HEAD {} ({})", &oid.to_hex()[..7], if carrying { "carrying" } else { "plain" })
             }
-            HeadState::Invalid(e) => format!("HEAD invalid ({e})"),
+            HeadState::Invalid(e) => format!("HEAD invalid ({})", sanitize_for_tty(&e)),
         };
         format!("{fmt}, {head_desc}")
     } else {

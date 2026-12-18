@@ -80,6 +80,9 @@ pub struct PinVerifyReport {
 struct FetchedPin {
     commit_oid: GitOid,
     digest: B3Digest,
+    /// When fetched at `PinScope::Commit`, the tip's `b3_tree` computed inside the **same**
+    /// temp repository so `Tree -> Commit` scope upgrades never rely on a second fetch.
+    tip_tree_digest: Option<B3Digest>,
     commit_raw: Option<Vec<u8>>,
     tree_raw: Option<(GitOid, Vec<u8>)>,
     /// `Some(Ok(tag_label))` / `Some(Err(err))` when signed-tag verification ran.
@@ -317,13 +320,13 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
             None => err,
         }
     };
-    let (digest, anchor_mode) = match scope {
+    let (digest, tip_tree_digest, anchor_mode) = match scope {
         PinScope::Tree => {
             let td = match compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid) {
                 Ok(td) => td,
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
-            (td, AnchorDigestMode::Tree(td))
+            (td, Some(td), AnchorDigestMode::Tree(td))
         }
         PinScope::Commit => {
             let rep = match verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, false, true) {
@@ -331,7 +334,11 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                 Err(e) => return Err(capture_chain(&mut repo, e)),
             };
             let cd = rep.digest.ok_or_else(|| BoltError::policy(format!("remote {safe_url}@{oid_hex}: missing computed BLAKE3 commit digest")))?;
-            (cd, AnchorDigestMode::Commit(cd))
+            let td = match compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid) {
+                Ok(td) => td,
+                Err(e) => return Err(capture_chain(&mut repo, e)),
+            };
+            (cd, Some(td), AnchorDigestMode::Commit(cd))
         }
     };
 
@@ -346,7 +353,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
         None
     };
     let tag_status = need_signed_tag.then(|| verify_signed_anchor_tag_for_commit(&mut repo, &commit_oid, anchor_mode));
-    Ok(FetchedPin { commit_oid, digest, commit_raw, tree_raw, tag_status })
+    Ok(FetchedPin { commit_oid, digest, tip_tree_digest, commit_raw, tree_raw, tag_status })
 }
 
 fn capture_pin_evidence(sink: Option<&EvidenceSink>, hit: &FetchedPin, upgraded: &mut Vec<BoltError>) -> Option<String> {
@@ -423,7 +430,7 @@ impl RepoPolicy {
 #[derive(Default)]
 struct ErrorCollector {
     stated: BTreeMap<(String, GitOid), (Vec<String>, String)>,
-    other: BTreeMap<(String, GitOid), (Vec<String>, String)>,
+    other: BTreeMap<(String, GitOid), (Vec<String>, BoltError)>,
     pre: BTreeMap<(String, String), (Vec<String>, String)>,
     upgraded: Vec<BoltError>,
 }
@@ -439,40 +446,43 @@ impl ErrorCollector {
         } else if err.kind() == FailureKind::StatedDigest {
             self.stated.entry((repo.to_owned(), oid)).or_insert_with(|| (Vec::new(), err.message().to_owned())).0.push(loc);
         } else {
-            self.other.entry((repo.to_owned(), oid)).or_insert_with(|| (Vec::new(), err.message().to_owned())).0.push(loc);
+            self.other.entry((repo.to_owned(), oid)).or_insert_with(|| (Vec::new(), err)).0.push(loc);
         }
     }
 
-    /// One error for the run. Where a stated digest disagrees with the bytes, those lines
-    /// come first and every policy or missing-pin line is marked `also: `, as
-    /// `BoltError::join` does: no line stands under a first line that is not its own.
+    /// One error for the run. Preserves typed failure kinds (never flattening `OwnFiles` or
+    /// disagreement kinds to exit 1) while placing stated-digest lines ahead of policy lines.
     fn finish(self) -> Result<(), BoltError> {
-        let line = |(locs, msg): (Vec<String>, String)| format!("{}: {msg}", locs.join(", "));
-        let mut stated: Vec<String> = self.stated.into_values().map(line).collect();
-        let other: Vec<String> = self.other.into_values().chain(self.pre.into_values()).map(line).collect();
-        if stated.is_empty() {
-            return if other.is_empty() { Ok(()) } else { Err(BoltError::policy(other.join("\n"))) };
+        let mut all: Vec<BoltError> = self.upgraded;
+        let has_non_policy_other = self.other.values().any(|(_, e)| e.kind() != FailureKind::PolicyOrInvalid);
+        if all.is_empty() && !has_non_policy_other {
+            let line = |(locs, msg): (Vec<String>, String)| format!("{}: {msg}", locs.join(", "));
+            let mut stated: Vec<String> = self.stated.into_values().map(line).collect();
+            let other: Vec<String> =
+                self.other.into_values().map(|(locs, e)| format!("{}: {}", locs.join(", "), e.message())).chain(self.pre.into_values().map(line)).collect();
+            if stated.is_empty() {
+                return if other.is_empty() { Ok(()) } else { Err(BoltError::policy(other.join("\n"))) };
+            }
+            stated.extend(other.into_iter().map(|l| format!("also: {l}")));
+            return Err(BoltError::stated_digest(stated.join("\n")));
         }
-        stated.extend(other.into_iter().map(|l| format!("also: {l}")));
-        Err(BoltError::stated_digest(stated.join("\n")))
+        for (locs, msg) in self.stated.into_values() {
+            all.push(BoltError::stated_digest(format!("{}: {msg}", locs.join(", "))));
+        }
+        for (locs, err) in self.other.into_values() {
+            all.push(err.prefix(locs.join(", ")));
+        }
+        for (locs, msg) in self.pre.into_values() {
+            all.push(BoltError::policy(format!("{}: {msg}", locs.join(", "))));
+        }
+        if all.is_empty() { Ok(()) } else { Err(BoltError::join(all)) }
     }
 
     /// Finish the run, joining any witness-backed evidence upgrades (exit 4 / detector refusal)
     /// cleanly without nesting an already-formatted `also:` block under a stated-digest banner.
     fn finish_with_upgrades(mut self, extra_upgraded: Vec<BoltError>) -> Result<(), BoltError> {
         self.upgraded.extend(extra_upgraded);
-        if self.upgraded.is_empty() {
-            return self.finish();
-        }
-        let mut upgraded = self.upgraded;
-        let line = |(locs, msg): (Vec<String>, String)| format!("{}: {msg}", locs.join(", "));
-        for entry in self.stated.into_values() {
-            upgraded.push(BoltError::stated_digest(line(entry)));
-        }
-        for entry in self.other.into_values().chain(self.pre.into_values()) {
-            upgraded.push(BoltError::policy(line(entry)));
-        }
-        Err(BoltError::join(upgraded))
+        self.finish()
     }
 }
 
@@ -552,9 +562,9 @@ pub fn verify_pins(
             continue;
         }
         if let Some(le) = lock_hit {
-            if req_scope == PinScope::Commit && le.scope == PinScope::Tree && policy.needs_lock() {
+            if req_scope == PinScope::Commit && le.scope == PinScope::Tree && !policy.is_signed_only() {
                 let msg = format!(
-                    "MISSING PIN: policy requires full-history `commit` pin for `{}@{}` but `.bolt/pins.lock` only holds a `tree` pin (run `git bolt lock`)",
+                    "MISSING PIN: policy/`--full-history` requires full-history `commit` pin for `{}@{}` but `.bolt/pins.lock` only holds a `tree` pin (run `git bolt lock`)",
                     pin.repo,
                     oid.to_hex()
                 );
@@ -574,7 +584,7 @@ pub fn verify_pins(
         }
         let policy = RepoPolicy::resolve(repo, layers, opts.full_history);
         let req_scope = policy.scope.max(entry.scope);
-        if req_scope == PinScope::Commit && entry.scope == PinScope::Tree && policy.needs_lock() {
+        if req_scope == PinScope::Commit && entry.scope == PinScope::Tree && !policy.is_signed_only() {
             let msg = format!(
                 "MISSING PIN: policy/`--full-history` requires full-history `commit` pin for standalone `{repo}@{}` but `.bolt/pins.lock` only holds a `tree` pin",
                 oid.to_hex()
@@ -616,22 +626,30 @@ pub fn verify_pins(
     let mut upgraded: Vec<BoltError> = Vec::new();
 
     for task in tasks {
-        let res: Result<(Option<B3Digest>, Vec<String>), BoltError> = (|| {
-            let mut last_observed: Option<B3Digest> = None;
+        let res: Result<(Option<(PinScope, B3Digest)>, Vec<String>), BoltError> = (|| {
+            let mut last_observed: Option<(PinScope, B3Digest)> = None;
             let mut verified_via: Vec<String> = Vec::new();
             let need_signed = !task.signed_layers.is_empty();
 
             if let Some(lock_ent) = task.expected_lock {
-                let lock_fetch = computed.get_or_fetch(&task.url, task.oid, lock_ent.scope, need_signed && lock_ent.scope == task.scope)?;
-                last_observed = Some(lock_fetch.digest);
-                if lock_fetch.digest != lock_ent.digest {
+                // When signed-tag verification needs full Commit scope for a Tree lock entry,
+                // verify both from the SAME Commit-scope fetch so a remote cannot serve two objects.
+                let (observed_dig, lock_fetch) = if need_signed && task.scope == PinScope::Commit && lock_ent.scope == PinScope::Tree {
+                    let hit = computed.get_or_fetch(&task.url, task.oid, PinScope::Commit, true)?;
+                    (hit.tip_tree_digest.expect("Commit fetch always computes tip_tree_digest"), hit)
+                } else {
+                    let hit = computed.get_or_fetch(&task.url, task.oid, lock_ent.scope, need_signed && lock_ent.scope == task.scope)?;
+                    (hit.digest, hit)
+                };
+                last_observed = Some((lock_ent.scope, observed_dig));
+                if observed_dig != lock_ent.digest {
                     let mut msg = format!(
                         "`{}@{}` ({}): locked blake3:{}, fetched blake3:{}",
                         task.repo,
                         task.oid.to_hex(),
                         lock_ent.scope.as_str(),
                         to_hex(&lock_ent.digest),
-                        to_hex(&lock_fetch.digest),
+                        to_hex(&observed_dig),
                     );
                     if let Some(note) = capture_pin_evidence(sink, lock_fetch, &mut upgraded) {
                         msg = format!("{msg}\n{note}");
@@ -643,23 +661,22 @@ pub fn verify_pins(
 
             if !task.signed_layers.is_empty() {
                 let fetched = computed.get_or_fetch(&task.url, task.oid, task.scope, true)?;
-                last_observed = Some(fetched.digest);
+                last_observed = Some((task.scope, fetched.digest));
                 match fetched.tag_status.as_ref() {
                     Some(Ok(lbl)) => verified_via.push(format!("tag {lbl} [{}]", task.signed_layers.join("+"))),
                     Some(Err(e)) => {
-                        let mut msg = format!(
-                            "[{}] SIGNED TAG VERIFICATION FAILED on `{}@{}`: {}",
+                        let mut err = e.clone().prefix(format_args!(
+                            "[{}] SIGNED TAG VERIFICATION FAILED on `{}@{}`",
                             task.signed_layers.join("+"),
                             task.repo,
                             task.oid.to_hex(),
-                            e.message()
-                        );
-                        if e.kind() == FailureKind::StatedDigest
+                        ));
+                        if err.kind() == FailureKind::StatedDigest
                             && let Some(note) = capture_pin_evidence(sink, fetched, &mut upgraded)
                         {
-                            msg = format!("{msg}\n{note}");
+                            err = err.with_note(note);
                         }
-                        return Err(BoltError::of(e.kind(), msg));
+                        return Err(err);
                     }
                     None => {
                         return Err(BoltError::policy(format!(
@@ -679,7 +696,7 @@ pub fn verify_pins(
             Ok((last_observed, verified_via)) => {
                 verified += 1;
                 if verified_logged.insert((task.repo.clone(), task.oid)) {
-                    if let Some(obs) = last_observed {
+                    if let Some((obs_scope, obs)) = last_observed {
                         let oid_hex = task.oid.to_hex();
                         let b3_hex = to_hex(&obs);
                         verified_lines.push(format!(
@@ -687,7 +704,7 @@ pub fn verify_pins(
                             task.repo,
                             &oid_hex[..12],
                             verified_via.join(" + "),
-                            task.scope.as_str(),
+                            obs_scope.as_str(),
                             &b3_hex[..12]
                         ));
                     }
@@ -783,7 +800,8 @@ pub fn lock_pins(
         .flat_map(|(repo, oid, scope, url)| {
             let mut v = vec![(url.clone(), *oid, *scope, false)];
             if let Some(&prev) = existing.get(&(repo.clone(), *oid))
-                && prev.scope != *scope
+                && prev.scope == PinScope::Commit
+                && *scope == PinScope::Tree
             {
                 v.push((url.clone(), *oid, prev.scope, false));
             }
@@ -797,8 +815,8 @@ pub fn lock_pins(
     let lock_loc = lockfile_path.display().to_string();
     for (repo, oid, scope, url) in lock_plan {
         let key = (repo.clone(), oid);
-        let fetched_digest = match computed.get_or_fetch(&url, oid, scope, false) {
-            Ok(hit) => hit.digest,
+        let (fetched_digest, fetched_tip_tree) = match computed.get_or_fetch(&url, oid, scope, false) {
+            Ok(hit) => (hit.digest, hit.tip_tree_digest),
             Err(err) => {
                 lock_errors.push_verify(&repo, oid, lock_loc.clone(), err);
                 continue;
@@ -809,8 +827,12 @@ pub fn lock_pins(
         let entry = LockEntry { scope, digest: fetched_digest };
         if let Some(&prev) = existing.get(&key) {
             // Always verify against the previously recorded scope even when upgrading scope!
+            // For `Tree -> Commit` upgrades, use `tip_tree_digest` computed inside the SAME
+            // Commit-scope fetch so an untrusted remote cannot serve two colliding objects.
             let (observed_prev, hit_for_ev) = if prev.scope == entry.scope {
                 (entry.digest, computed.get_or_fetch(&url, oid, scope, false).ok())
+            } else if prev.scope == PinScope::Tree && entry.scope == PinScope::Commit {
+                (fetched_tip_tree.expect("Commit fetch always computes tip_tree_digest"), computed.get_or_fetch(&url, oid, scope, false).ok())
             } else {
                 match computed.get_or_fetch(&url, oid, prev.scope, false) {
                     Ok(hit) => (hit.digest, Some(hit)),

@@ -276,7 +276,7 @@ Normative verification rules:
 5. In default full-history verification, recompute `b3_tree` (when `Bolt-Tree:` is present) and `b3_commit` (when `Bolt-Commit:` or a §4 name pin is present) of the peeled target commit (§2) and verify exact equality. In shallow `--tree-only` mode, `Bolt-Tree:` MUST be present and match the freshly computed `b3_tree`.
 6. Signature verification delegates directly to Git's native `git verify-tag` (supporting SSH, OpenPGP, and X.509 via the user's or CI runner's Git configuration; `git-bolt` owns no key files). Signatures are checked on exact immutable tag OIDs before parsing trailers so unsigned or unauthorized decoy tags cannot DoS a valid signed tag.
 
-### 6.2 Local append-only collision notebook (`# git-bolt-notebook-v1`)
+### 6.2 Local append-only observation Notebook (`# git-bolt-notebook-v1`)
 
 A 256-way sharded directory of UTF-8 TSV files (default `~/.local/share/git-bolt/notebook/<00..ff>.tsv`, shard selected by the first byte of `<git-oid>`, mode `0700` dir / `0600` files on Unix; explicit single `.tsv` files are also supported):
 
@@ -285,7 +285,7 @@ A 256-way sharded directory of UTF-8 TSV files (default `~/.local/share/git-bolt
 <kind>\t<git-oid>\t<64-lowercase-hex-blake3>
 ```
 
-where `<kind>` is one of `blob`, `tree`, or `commit`, and `<git-oid>` is 40 lowercase hex (SHA-1) or 64 lowercase hex (SHA-256). Blank lines and `#`-prefixed comments after line 1 are ignored; truncated 0-byte existing files MUST be rejected. Duplicate `<git-oid>` rows with either a different BLAKE3 digest or a different `<kind>` (cross-type OID reuse) MUST be rejected as a collision. Concurrent writers MUST acquire an exclusive OS directory advisory lock, reload and verify all touched shards BEFORE writing any shard (failing atomically with zero partial writes on collision), and refuse symlink targets.
+where `<kind>` is one of `blob`, `tree`, or `commit`, and `<git-oid>` is 40 lowercase hex (SHA-1) or 64 lowercase hex (SHA-256). Blank lines and `#`-prefixed comments after line 1 are ignored; truncated 0-byte existing files MUST be rejected. Duplicate `<git-oid>` rows with either a different BLAKE3 digest or a different `<kind>` (cross-type OID reuse) MUST be rejected as a disagreement (exit `2`; only two distinct objects hashed by Git to one Git ID constitute proof of a hash collision, exit `4`). Concurrent writers MUST acquire an exclusive OS directory advisory lock, reload and verify all touched shards BEFORE writing any shard (failing atomically with zero partial writes on collision), and refuse symlink targets.
 
 ### 6.3 External pin policy (`.bolt/policy`) and lockfile (`.bolt/pins.lock`)
 

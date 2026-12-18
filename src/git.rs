@@ -299,6 +299,29 @@ fn chomp_git_path_eol(b: &[u8]) -> &[u8] {
     }
 }
 
+fn read_shallow_file(common_dir: &Path, object_format: ObjectFormat) -> Result<HashSet<GitOid>, String> {
+    let mut shallow = HashSet::new();
+    let shallow_file = common_dir.join("shallow");
+    match fs::symlink_metadata(&shallow_file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("stat {}: {e}", shallow_file.display())),
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(format!("{} is not a regular file", shallow_file.display()));
+            }
+            let raw = fs::read_to_string(&shallow_file).map_err(|e| format!("read {}: {e}", shallow_file.display()))?;
+            for line in raw.lines() {
+                let s = line.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                shallow.insert(GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?);
+            }
+        }
+    }
+    Ok(shallow)
+}
+
 fn git_failure(what: impl std::fmt::Display, out: &Output) -> String {
     format!("{what}: {}", String::from_utf8_lossy(&out.stderr).trim())
 }
@@ -430,25 +453,7 @@ impl GitRepo {
         let object_format =
             ObjectFormat::from_name(fmt_str).ok_or_else(|| format!("unsupported git object format {fmt_str:?}; git-bolt supports sha1 and sha256"))?;
 
-        let mut shallow = HashSet::new();
-        let shallow_file = common_dir.join("shallow");
-        match fs::symlink_metadata(&shallow_file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("stat {}: {e}", shallow_file.display())),
-            Ok(meta) => {
-                if !meta.file_type().is_file() {
-                    return Err(format!("{} is not a regular file", shallow_file.display()));
-                }
-                let raw = fs::read_to_string(&shallow_file).map_err(|e| format!("read {}: {e}", shallow_file.display()))?;
-                for line in raw.lines() {
-                    let s = line.trim();
-                    if s.is_empty() {
-                        continue;
-                    }
-                    shallow.insert(GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?);
-                }
-            }
-        }
+        let shallow = read_shallow_file(&common_dir, object_format)?;
 
         let fallback_wt = || if git_dir.file_name() == Some(OsStr::new(".git")) { git_dir.parent().map(Path::to_path_buf) } else { None };
         let work_tree_path = if is_bare || explicit_git_dir.is_some() {
@@ -475,6 +480,16 @@ impl GitRepo {
     /// even if the caller kept a GitRepo open across a repack.
     pub(crate) fn reset_batch(&mut self) {
         self.batch = None;
+    }
+
+    /// Refresh mutable repository metadata (batch reader, `.git/shallow` graft set,
+    /// and partial-clone flag) after an external Git command such as `git fetch`
+    /// mutates repository state on disk.
+    pub fn refresh_state(&mut self) -> Result<(), String> {
+        self.batch = None;
+        self.shallow = read_shallow_file(&self.common_dir, self.object_format)?;
+        self.partial_clone.set(None);
+        Ok(())
     }
 
     /// Whether `oid` is an active shallow graft in this repository.

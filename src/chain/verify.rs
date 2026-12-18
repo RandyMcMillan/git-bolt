@@ -497,9 +497,15 @@ pub(super) fn verify_commit_v3_with_pin(
     allow_shallow: bool,
 ) -> Result<H3Digest, ChainError> {
     let mut session = VerifySession::new(allow_shallow);
-    let report = verify_commit_chain_in_session_oid(repo, ctx, oid, historical_pin, true, &mut session)?;
+    let report = verify_commit_chain_in_session_oid(repo, ctx, oid, None, true, &mut session)?;
     if report.shallow_boundary_hit() {
         return Err(ChainError::shallow_boundary(format!("shallow boundary hit while computing H3 for {}", oid.to_hex())));
+    }
+    if let Some(expected) = historical_pin {
+        let actual = report.digest.ok_or_else(|| ChainError::incomplete(format!("H1 unavailable for {}", oid.to_hex())))?;
+        if actual != *expected {
+            return Err(header_mismatch("bolt-gitlink", oid, expected, &actual));
+        }
     }
     session
         .links(oid)
@@ -565,7 +571,12 @@ fn verify_submodules_for_commit(
                     Err(e) => return Err(e),
                 }
             } else {
-                let sub_rep = verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, Some(&expected_bytes), allow_shallow, true)?;
+                let sub_rep = verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, None, allow_shallow, true)?;
+                if let Some(actual) = sub_rep.digest
+                    && actual != expected_bytes
+                {
+                    return Err(header_mismatch("bolt-gitlink", &gitlink_oid, &expected_bytes, &actual));
+                }
                 if !sub_rep.shallow_boundary_hit() {
                     verified_now = checked_add_cov(verified_now, 1)?;
                 }

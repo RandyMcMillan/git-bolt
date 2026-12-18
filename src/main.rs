@@ -235,15 +235,19 @@ fn format_scan_tag_summary(scan: &git_bolt::notebook::ScanReport, tags: usize) -
     )
 }
 
-/// Consume the path value following a `--<flag>` option, refusing option-looking values
-/// such as `--notebook --read-only` so missing paths fail closed instead of silently flipping
-/// flags like `--read-only` into literal paths.
-fn next_path_arg<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<PathBuf, BoltError> {
-    let val = it.next().ok_or_else(|| BoltError::policy(format!("{flag} requires a path")))?;
+/// Consume the value following a `--<flag>` option, refusing option-looking values
+/// starting with `-` so missing values fail closed instead of silently consuming flags
+/// like `--read-only`, `--check`, or `--verify-sig`.
+fn next_value_arg<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str, what: &str) -> Result<&'a str, String> {
+    let val = it.next().ok_or_else(|| format!("{flag} requires {what}"))?;
     if val.starts_with('-') {
-        return Err(BoltError::policy(format!("{flag} requires a path, got option `{val}` (pass `./{val}` for a literal filename)")));
+        return Err(format!("{flag} requires {what}, got option `{val}` (pass `./{val}` for a literal path)"));
     }
-    Ok(PathBuf::from(val))
+    Ok(val.as_str())
+}
+
+fn next_path_arg<'a>(it: &mut std::slice::Iter<'a, String>, flag: &str) -> Result<PathBuf, BoltError> {
+    next_value_arg(it, flag, "a path").map(PathBuf::from).map_err(BoltError::policy)
 }
 
 fn resolve_notebook_path(explicit: Option<PathBuf>) -> Result<PathBuf, BoltError> {
@@ -296,18 +300,18 @@ struct PinCliArgs {
 impl PinCliArgs {
     fn take(&mut self, arg: &str, it: &mut std::slice::Iter<'_, String>, allow_personal: bool) -> Result<bool, String> {
         match arg {
-            "--policy" => self.policy = Some(PathBuf::from(it.next().ok_or("--policy requires a path")?)),
-            "--lockfile" => self.lockfile = Some(PathBuf::from(it.next().ok_or("--lockfile requires a path")?)),
+            "--policy" => self.policy = Some(PathBuf::from(next_value_arg(it, "--policy", "a path")?)),
+            "--lockfile" => self.lockfile = Some(PathBuf::from(next_value_arg(it, "--lockfile", "a path")?)),
             "--personal" if allow_personal => self.personal = true,
             "--full-history" => self.opts.full_history = true,
             "--allow-custom-remotes" => self.opts.allow_custom_remotes = true,
-            "--github-base" => self.opts.github_base = it.next().ok_or("--github-base requires a URL")?.clone(),
+            "--github-base" => self.opts.github_base = next_value_arg(it, "--github-base", "a URL")?.to_owned(),
             "--map" => {
-                let (k, v) = parse_remote_map_arg(it.next().ok_or("--map requires `<slug>=<url>`")?)?;
+                let (k, v) = parse_remote_map_arg(next_value_arg(it, "--map", "`<slug>=<url>`")?)?;
                 self.opts.remote_map.insert(k, v);
             }
             "--unlisted" => {
-                let raw = it.next().ok_or("--unlisted requires `error` or `ignore`")?;
+                let raw = next_value_arg(it, "--unlisted", "`error` or `ignore`")?;
                 self.opts.unlisted_override = Some(UnlistedPolicy::parse(raw)?);
             }
             _ => return Ok(false),
@@ -597,14 +601,19 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
     let path = resolve_notebook_path(nb_path)?;
     let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
     let root = repo.work_tree().unwrap_or_else(|| PathBuf::from("."));
-    let (scan, tags) = verify_tags_then_scan(&mut repo, &path, verify_sig, !no_shallow, read_only)?;
-
-    let pin_summary = if skip_pins {
-        "pins skipped".to_owned()
+    // Validate policy/lockfile/workflow arguments BEFORE running the Notebook scan so bad
+    // CLI inputs fail closed before any Notebook writes occur.
+    let preloaded_pins = if skip_pins {
+        None
     } else {
         let wf_files = discover_workflows(&root, &[]).map_err(BoltError::policy)?;
         let layers = pin_args.load_policy(&root).map_err(BoltError::policy)?;
         let locks = pin_args.load_lockfile(&root).map_err(BoltError::policy)?;
+        Some((wf_files, layers, locks))
+    };
+    let (scan, tags) = verify_tags_then_scan(&mut repo, &path, verify_sig, !no_shallow, read_only)?;
+
+    let pin_summary = if let Some((wf_files, layers, locks)) = preloaded_pins {
         let configured = !layers.is_empty()
             || locks.is_some()
             || pin_args.opts.unlisted_override.is_some()
@@ -620,6 +629,8 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
             let pr = pin_args.verify_and_print(&wf_files, &layers, &locks.unwrap_or_default(), Some(&sink))?;
             format!("{} pin(s) verified", pr.pins_verified)
         }
+    } else {
+        "pins skipped".to_owned()
     };
 
     println!("git-bolt verify: OK ({}; {pin_summary})", format_scan_tag_summary(&scan, tags));
@@ -1080,6 +1091,9 @@ fn cmd_fetch(args: &[String]) -> CliResult {
         .status()
         .map_err(|e| BoltError::policy(format!("run git fetch: {e}")))?;
 
+    // Refresh `.git/shallow`, batch reader, and partial-clone state after `git fetch`
+    // (e.g. `--unshallow` / `--depth`) before verifying fetched objects/refs.
+    repo.refresh_state().map_err(BoltError::policy)?;
     // Always verify fetched objects/refs even when `git fetch` exited non-zero (partial update).
     match verify_tags_then_scan(&mut repo, &path, verify_sig, true, read_only) {
         Err(err) => {
@@ -1230,7 +1244,10 @@ fn cmd_tag(args: &[String]) -> CliResult {
             "--digest-name" => create.digest_name = true,
             "--format" => set_mode(&mut mode, TagMode::Format)?,
             "--lightweight" => create.lightweight = true,
-            "--verify" => set_mode(&mut mode, TagMode::VerifyOne(it.next().ok_or_else(|| BoltError::policy("--verify requires a tag name"))?.clone()))?,
+            "--verify" => {
+                let tag_name = next_value_arg(&mut it, "--verify", "a tag name").map_err(BoltError::policy)?.to_owned();
+                set_mode(&mut mode, TagMode::VerifyOne(tag_name))?;
+            }
             "--verify-all" => set_mode(&mut mode, TagMode::VerifyAll)?,
             "--only-digest-bound" => only_digest_bound = true,
             "--verify-sig" => verify_sig = true,

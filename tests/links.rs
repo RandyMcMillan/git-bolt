@@ -108,6 +108,7 @@ fn emits_only_new_links_and_preserves_labels() {
         r.run(&["check", &stamped.to_hex(), "--expect", &format!("blake3-v3:{h1}")], 2);
         // A v3 refname pin is not specified; fail closed instead of leaving it unpinned.
         assert!(git_bolt::hex::extract_blake3_pin_from_refname(&format!("refs/tags/v3+blake3-v3-{root_d}")).is_err());
+        assert!(git_bolt::hex::extract_blake3_pin_from_refname("refs/tags/v3+blake3-v3-deadbeef").is_err());
         assert_eq!(git_bolt::hex::extract_blake3_pin_from_refname("refs/heads/blake3-v3-design").unwrap(), None);
         // Historical H1 tag/Notebook/anchor labels remain strictly H1 even on a stamped chain.
         let good_tag = format!("refs/tags/ok+blake3-{h1}");
