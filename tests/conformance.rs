@@ -622,7 +622,7 @@ fn history_vectors_from_releases_1_0_0_to_2_0_0_verify_unchanged() {
 #[test]
 fn v3_writer_vectors_stamp_candidates_byte_for_byte_in_both_object_formats() {
     let doc = read_vector_file("v3-writer.json");
-    assert_eq!(doc.get("schema_version").as_i64(), 1);
+    assert_eq!(doc.get("schema_version").as_i64(), 2);
     let have_ssh_keygen = Command::new("ssh-keygen").arg("-V").output().is_ok();
     assert!(have_ssh_keygen || std::env::var_os("CI").is_none(), "ssh-keygen is required where CI is set: the signed writer cases would be skipped");
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -673,13 +673,21 @@ fn v3_writer_vectors_stamp_candidates_byte_for_byte_in_both_object_formats() {
         git(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
         let pool: BTreeMap<String, (ObjKind, Vec<u8>)> = f.get("objects").as_arr().iter().map(decode).collect();
         write_objects_batch(&dir, &as_batch(&pool));
-        // The writer asserts `g=` only for submodules checked out at their path.
-        let subs: BTreeMap<String, (ObjKind, Vec<u8>)> = f.get("submodule_objects").as_arr().iter().map(decode).collect();
-        for path in doc.get("submodule_paths").as_arr() {
-            let sub = dir.join(path.as_str());
+        // The writer asserts `g=` only for submodules checked out at their path, each with its own store: a gitlink
+        // read from another submodule's store would not be found.
+        let subs = f.get("submodule_objects").as_obj();
+        let paths: Vec<&str> = doc.get("submodule_paths").as_arr().iter().map(Json::as_str).collect();
+        assert_eq!(subs.keys().map(String::as_str).collect::<Vec<_>>(), {
+            let mut sorted = paths.clone();
+            sorted.sort_unstable();
+            sorted
+        });
+        for path in paths {
+            let sub = dir.join(path);
             fs::create_dir_all(&sub).unwrap();
             git(&sub, &["init", "-q", &format!("--object-format={fmt}")]);
-            write_objects_batch(&sub, &as_batch(&subs));
+            let own: BTreeMap<String, (ObjKind, Vec<u8>)> = subs[path].as_arr().iter().map(decode).collect();
+            write_objects_batch(&sub, &as_batch(&own));
         }
         if have_ssh_keygen {
             git(&dir, &["config", "gpg.format", "ssh"]);

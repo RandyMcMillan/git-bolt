@@ -11,7 +11,7 @@ headers, SSH-signed commits and merges (one with bolt.resign=false), an encoding
 mergetag. Each candidate is what Git wrote before the hook ran (the reflog entry before `git-bolt: add BLAKE3 v3 commit
 links`); in the two cases where the writer must change nothing, it is the commit the hook left alone.
 
-`freeze` records the candidates, their objects and the submodule objects, and computes each expected output here:
+`freeze` records the candidates, their objects and each submodule's objects, and computes each expected output here:
 drop the writer's own headers (`bolt-links blake3-v3`, `bolt-tree`/`bolt-parent`/`bolt-gitlink blake3`), then insert one
 record after `committer`, built by tools/gen_v3_conformance_vectors.py (hashlib object IDs, pure-Python BLAKE3), not by
 the Rust code; where nothing must change, the expected output is the candidate itself. It asserts that the output git-bolt wrote during `generate` matches. Signed candidates are stored
@@ -133,8 +133,11 @@ def generate(bolt: pathlib.Path, old: pathlib.Path, work: pathlib.Path):
         env.git(sup, "submodule", "add", "-q", "../sub", "deps/sub2")
         commit(sup, "same commit at a second path")
         case("same_gitlink_twice")
+        # Each submodule now points at a commit that only its own store holds.
+        commit(sup / "sub", "only in sub", [("own.txt", "sub\n")])
         env.git(sup / "deps/sub2", "checkout", "-q", s1)
-        env.git(sup, "add", "deps/sub2")
+        commit(sup / "deps/sub2", "only in deps/sub2", [("own.txt", "sub2\n")])
+        env.git(sup, "add", "sub", "deps/sub2")
         commit(sup, "two distinct gitlinks")
         case("two_gitlinks")
         env.git(sup, "update-index", "--add", "--cacheinfo", f"160000,{'1' * len(s1)},ghost")
@@ -263,9 +266,12 @@ def gitlink_paths(store, tree: str, prefix=b""):
 
 
 def expected(fmt: str, store, subs, candidate: bytes) -> bytes:
-    """SPEC-v3 sections 3 and 6: drop the writer's own headers, then one record right after `committer`."""
+    """SPEC-v3 sections 3 and 6: drop the writer's own headers, then one record right after `committer`.
+
+    `subs` maps each submodule path to the store checked out there: a gitlink's digest comes from its own path."""
     tree, parents = store.fields(oid_of(fmt, "commit", candidate))
-    gmap = {oid: subs.h3(oid) for path, oid in gitlink_paths(store, tree) if path in SUBMODULE_PATHS and subs.kind(oid) == "commit"}
+    gmap = {oid: subs[path].h3(oid) for path, oid in gitlink_paths(store, tree)
+            if path in subs and subs[path].kind(oid) == "commit"}
     blocks, rest = header_blocks(candidate)
     blocks = [b for b in blocks if not OWNED.match(b[0])]
     at = next(i for i, b in enumerate(blocks) if b[0].startswith(b"committer ")) + 1
@@ -273,7 +279,7 @@ def expected(fmt: str, store, subs, candidate: bytes) -> bytes:
 
 
 def freeze(work: pathlib.Path, out: pathlib.Path):
-    doc = {"schema_version": 1,
+    doc = {"schema_version": 2,
            "description": "Candidate commits and the exact v3 writer output for each (SPEC-v3.md sections 3, 6 and 8). "
                           "Frozen by tools/freeze_writer_vectors.py; expected outputs come from tools/gen_v3_conformance_vectors.py.",
            "git_version": (work / "git_version").read_text().strip(),
@@ -282,9 +288,7 @@ def freeze(work: pathlib.Path, out: pathlib.Path):
     for fmt in FORMATS:
         sup = work / fmt / "super"
         pool = objects(sup, fmt)
-        sub_pool = objects(sup / ".git/modules/sub", fmt)
-        for oid, obj in objects(sup / ".git/modules/deps/sub2", fmt).items():
-            sub_pool.setdefault(oid, obj)
+        sub_pools = {path: objects(sup / ".git/modules" / path, fmt) for path in SUBMODULE_PATHS}
         cases = json.loads((work / fmt / "cases.json").read_text())
         frozen, extra = [], {}
         for c in cases:
@@ -296,13 +300,19 @@ def freeze(work: pathlib.Path, out: pathlib.Path):
             frozen.append((c, cand_oid, cand))
         pool.update(extra)
         keep = closure(pool, [oid for _, oid, _ in frozen])
-        store, subs = gen.Store(fmt), gen.Store(fmt)
+        store = gen.Store(fmt)
         for oid in keep:
             assert store.put(*pool[oid]) == oid
-        tops = {oid for _, oid, _ in frozen for _, oid in gitlink_paths(store, store.fields(oid)[0])}
-        sub_keep = closure(sub_pool, tops)
-        for oid in sub_keep:
-            assert subs.put(*sub_pool[oid]) == oid
+        tops = {path: set() for path in SUBMODULE_PATHS}
+        for _, cand_oid, _ in frozen:
+            for path, oid in gitlink_paths(store, store.fields(cand_oid)[0]):
+                if path in tops and oid in sub_pools[path]:
+                    tops[path].add(oid)
+        subs, sub_keep = {}, {}
+        for path in SUBMODULE_PATHS:
+            subs[path], sub_keep[path] = gen.Store(fmt), closure(sub_pools[path], tops[path])
+            for oid in sub_keep[path]:
+                assert subs[path].put(*sub_pools[path][oid]) == oid
         out_cases = []
         for c, cand_oid, cand in frozen:
             written = pool[c["written"]][1]
@@ -323,11 +333,17 @@ def freeze(work: pathlib.Path, out: pathlib.Path):
         assert b"\nx-custom first\n continued\nbolt-links other-token keep\n" in by["foreign_headers"]
         assert by["repeated_parent"].count(b"\nparent ") == 3 and b"\nmergetag object " in by["mergetag"]
         assert b"\nencoding ISO-8859-1\n" in by["encoding_no_final_newline"] and not by["encoding_no_final_newline"].endswith(b"\n")
+        # A writer that read every gitlink from one submodule's store must fail: each link here is in its own store only.
+        own = dict(gitlink_paths(store, store.fields(oid_of(fmt, "commit", by["two_gitlinks"]))[0]))
+        assert set(own) == set(SUBMODULE_PATHS) and own["sub"] != own["deps/sub2"], own
+        for path, other in (SUBMODULE_PATHS, SUBMODULE_PATHS[::-1]):
+            assert own[path] in sub_keep[path] and own[path] not in sub_pools[other], (path, own[path])
         # Taken after the hook ran: a writer that ignored bolt.resign=false would leave a stamped commit here.
         assert b"\nbolt-links blake3-v3 " not in by["signed_resign_false"], "signed_resign_false: the candidate is already stamped"
         doc["formats"][fmt] = {
             "objects": [{"oid": o, "kind": pool[o][0], "raw_hex": pool[o][1].hex()} for o in sorted(keep)],
-            "submodule_objects": [{"oid": o, "kind": sub_pool[o][0], "raw_hex": sub_pool[o][1].hex()} for o in sorted(sub_keep)],
+            "submodule_objects": {path: [{"oid": o, "kind": sub_pools[path][o][0], "raw_hex": sub_pools[path][o][1].hex()}
+                                         for o in sorted(sub_keep[path])] for path in SUBMODULE_PATHS},
             "cases": out_cases,
         }
     text = json.dumps(doc, indent=1, ensure_ascii=True) + "\n"
