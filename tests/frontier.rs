@@ -317,7 +317,8 @@ fn changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict() {
         let before = fs::read(r.manifest()).unwrap();
         let p = r.hook(&[(&tip, "refs/heads/test")], false);
         assert!(!p.status.success());
-        assert!(String::from_utf8_lossy(&p.stderr).contains("COLLISION DETECTED"));
+        assert!(String::from_utf8_lossy(&p.stderr).starts_with("git-bolt: error: YOUR NOTEBOOK AND THESE BYTES DISAGREE\n"));
+        assert_eq!(p.status.code(), Some(2));
         assert_eq!(fs::read(file).unwrap(), edited);
         assert_eq!(before, fs::read(r.manifest()).unwrap());
     }
@@ -1119,7 +1120,10 @@ fn direct_objects_and_anchors_keep_their_current_ref_semantics() {
             assert!(!renamed.status.success());
             assert!(String::from_utf8_lossy(&renamed.stderr).contains("tag rename mismatch"));
         } else {
-            assert!(String::from_utf8_lossy(&out.stderr).contains("MISMATCH on Bolt-Tree"));
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("A STATED DIGEST AND THESE BYTES DISAGREE\nref ")
+                    && String::from_utf8_lossy(&out.stderr).contains(": Bolt-Tree expected ")
+            );
             assert!(!r.hook(&refs, true).status.success());
         }
     }

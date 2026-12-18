@@ -139,7 +139,7 @@ fn v2_verify_lock_fetch_and_status_protect_plain_repos_end_to_end() {
 
     let v_bad = bolt(&local, &home, &["verify", "--skip-pins", "--notebook", nb_dir.to_str().unwrap()]);
     assert_eq!(v_bad.status.code(), Some(2), "collision must return exit code 2: stderr={}", String::from_utf8_lossy(&v_bad.stderr));
-    assert!(String::from_utf8_lossy(&v_bad.stderr).contains("COLLISION DETECTED"));
+    assert!(String::from_utf8_lossy(&v_bad.stderr).contains("YOUR NOTEBOOK AND THESE BYTES DISAGREE"));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -221,7 +221,11 @@ fn v2_default_enable_is_read_only_records_sharded_notebook_and_aborts_collision_
 
     let bad_fetch = git(&repo, &home, &["fetch", "origin"]);
     assert!(!bad_fetch.status.success(), "plain `git fetch` must abort on notebook collision!");
-    assert!(String::from_utf8_lossy(&bad_fetch.stderr).contains("COLLISION DETECTED"), "stderr={}", String::from_utf8_lossy(&bad_fetch.stderr));
+    assert!(
+        String::from_utf8_lossy(&bad_fetch.stderr).contains("YOUR NOTEBOOK AND THESE BYTES DISAGREE"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_fetch.stderr)
+    );
 
     let doc = bolt(&repo, &home, &["doctor"]);
     assert!(doc.status.success(), "doctor failed: {}", String::from_utf8_lossy(&doc.stdout));

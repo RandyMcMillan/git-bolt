@@ -15,7 +15,7 @@ git bolt enable
 
 Every ordinary `git fetch`, `git pull`, and `git clone` now checks what arrives. If a commit, a folder, or a file shows up with different contents under a Git ID you've seen before, `git-bolt` raises an alarm you cannot miss:
 
-- **It prints a `COLLISION` error** that names the exact Git ID and both conflicting 256-bit BLAKE3 digests. One Git ID with two digests is incontrovertible evidence of a collision or a substitution.
+- **It prints `YOUR NOTEBOOK AND THESE BYTES DISAGREE`** and names the exact Git ID and both 256-bit BLAKE3 digests: the one your Notebook recorded and the one these bytes have. Something changed, the record or the bytes. That is evidence to keep and look into. It is not yet proof of a collision, which is two different files in hand under one Git ID, and `git-bolt` does not use that word for anything less.
 - **It aborts the Git command** with a non-zero exit code. (`git-bolt`'s own commands exit `2`; see [Exit codes](#exit-codes).)
 - **It leaves your branches and tags untouched**, exactly where they were.
 
@@ -272,7 +272,7 @@ Keeping `t=`, every `p=`, and every `g=` on one line secures two more properties
 
 | Check | Question | On failure |
 | --- | --- | --- |
-| **Truth** | Take every object named in any `bolt-links` line, identified by its format, its kind, and its Git ID. Does its recomputed BLAKE3 digest match the one recorded, and do all lines naming the same ID agree? | Exit `2`: collision. |
+| **Truth** | Take every object named in any `bolt-links` line, identified by its format, its kind, and its Git ID. Does its recomputed BLAKE3 digest match the one recorded, and do all lines naming the same ID agree? | Exit `2`: a stated digest and the bytes disagree. |
 | **Coverage** | Does this commit carry one `bolt-links` line, in exactly the form `git-bolt` itself writes, matching its actual `tree` and its actual ordered `parent` list? | Exit `1` under `--strict-v3`: incomplete coverage. |
 
 A rebase shows the difference. Commit `C` has tree `T`, parent `A`, and the header `t=T:hT p=A:hA`. A rebase moves `C` onto parent `B`, keeps tree `T`, and copies the header unchanged.
@@ -286,7 +286,7 @@ To enforce both checks:
 git bolt check HEAD --strict-v3 --no-shallow
 ```
 
-This requires complete, current `bolt-links blake3-v3` coverage. It rejects incomplete histories, and histories cut short by a shallow clone, with exit `1`. It rejects collisions with exit `2`.
+This requires complete, current `bolt-links blake3-v3` coverage. It rejects incomplete histories, and histories cut short by a shallow clone, with exit `1`. It rejects a digest that disagrees with the bytes with exit `2`.
 
 ### How the stamp is written
 
@@ -345,15 +345,16 @@ Sometimes a copied `bolt-links` line arrives naming an object the hook cannot ye
 
 ## Exit codes
 
-Every `git-bolt` command uses the same three exit codes:
+Every `git-bolt` command uses the same exit codes:
 
 | Exit | Meaning | What to do |
 | --- | --- | --- |
 | `0` | Verified | Proceed. |
 | `1` | Policy, missing-pin, or usage error | Read the message. For a routine Dependabot SHA bump, run `git bolt lock`. |
-| `2` | **Collision or digest mismatch** | Stop the build. Investigate before accepting the object. |
+| `2` | **A record or a stated digest disagrees with the bytes.** The first line says which: `YOUR NOTEBOOK AND THESE BYTES DISAGREE`, `A STATED DIGEST AND THESE BYTES DISAGREE` (a commit header, a tag, or a pin), `YOUR NOTEBOOK HOLDS TWO RECORDS FOR ONE GIT ID`, or `ONE GIT ID WAS READ AS TWO DIFFERENT OBJECTS IN THIS RUN`. | Stop the build. Keep the bytes and investigate before accepting the object. Damage, a mistaken or forged record, a tool bug, or an attack could each explain it; this alone does not show which. |
+| `3` | **One of `git-bolt`'s own files is damaged or cannot be read** (a Notebook file, for instance) | Run `git bolt doctor`; `git bolt doctor --repair` repairs a damaged Notebook file. This says nothing about your repository. |
 
-An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats both `1` and `2` as failure. Exit `2` exists so that CI can alert on a collision separately from a routine Dependabot bump.
+An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats every non-zero code as failure. Exit `2` exists so that CI can alert on a disagreement separately from a routine Dependabot bump. No exit code here means proof of a hash collision: that takes two different byte strings in hand that hash to one Git ID, and `git-bolt` holds one byte string and one record.
 
 ## Scope and limits
 

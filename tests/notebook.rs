@@ -120,7 +120,9 @@ fn scan_records_plain_repo_without_mutating_git_and_catches_simulated_collision(
     let alarm = bolt(&repo, &home, &["scan", "--notebook", nb_path.to_str().unwrap()]);
     let alarm_err = String::from_utf8_lossy(&alarm.stderr);
     assert!(!alarm.status.success(), "scan MUST fail closed on collision");
-    assert!(alarm_err.contains("COLLISION DETECTED on blob"), "stderr={alarm_err}");
+    assert!(alarm_err.contains("YOUR NOTEBOOK AND THESE BYTES DISAGREE\nblob ") && alarm_err.contains("the Notebook recorded blake3:"), "stderr={alarm_err}");
+    assert_eq!(alarm.status.code(), Some(2), "a Notebook record against the bytes exits 2");
+    assert!(!alarm_err.to_lowercase().contains("collision"), "one byte string and one record are no proof of a collision: {alarm_err}");
     assert!(alarm_err.contains(&"0".repeat(64)), "stderr must include recorded blake3: {alarm_err}");
     // Notebook on disk must remain untouched (still holding the original recorded line, no partial new commits).
     let after_nb = fs::read_to_string(&nb_path).unwrap();
@@ -280,4 +282,49 @@ fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is
         }
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+/// Each finding about a Notebook file has its own first line and exit code (#185). A record
+/// against the bytes exits 2 under its line (the scan test above); one Git ID under two
+/// records exits 2 under another; a file that does not parse exits 3. None is proof of a
+/// hash collision, and none says the word.
+#[test]
+fn notebook_findings_have_their_own_first_lines_and_exit_codes() {
+    let root = temp_dir("findings");
+    let (home, repo, book) = (root.join("home"), root.join("repo"), root.join("book.tsv"));
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &home, &["init", "-b", "main"]);
+    fs::write(repo.join("file"), "contents").unwrap();
+    git_ok(&repo, &home, &["add", "file"]);
+    git_ok(&repo, &home, &["commit", "-m", "one"]);
+    let scan = || {
+        let out = bolt(&repo, &home, &["scan", "--notebook", book.to_str().unwrap()]);
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    assert_eq!(scan().0, Some(0));
+    let whole = fs::read_to_string(&book).unwrap();
+    let record = whole.lines().nth(1).unwrap();
+    let (rest, digest) = record.rsplit_once('\t').unwrap();
+    let other = if digest.starts_with('0') { "1".repeat(64) } else { "0".repeat(64) };
+
+    fs::write(&book, format!("{whole}{rest}\t{other}\n")).unwrap();
+    let (code, said) = scan();
+    assert_eq!(code, Some(2), "{said}");
+    assert!(said.starts_with("git-bolt: error: YOUR NOTEBOOK HOLDS TWO RECORDS FOR ONE GIT ID\n"), "{said}");
+    assert!(said.contains(": one Git ID under two records: ") && said.contains(digest) && said.contains(&other), "{said}");
+    assert!(said.trim_end().ends_with("This alone does not show which, and no bytes are in hand."), "{said}");
+
+    fs::write(&book, &whole[..whole.len() - 20]).unwrap();
+    let (code, damaged) = scan();
+    assert_eq!(code, Some(3), "{damaged}");
+    assert!(damaged.starts_with("git-bolt: error: ONE OF GIT-BOLT'S OWN FILES IS DAMAGED OR CANNOT BE READ\n"), "{damaged}");
+    assert!(damaged.contains("invalid blake3 digest") && damaged.contains("`git bolt doctor --repair` repairs a damaged Notebook file."), "{damaged}");
+
+    let help = String::from_utf8(bolt(&repo, &home, &["help"]).stdout).unwrap();
+    assert!(help.contains("2 = a record or a stated digest disagrees with the bytes") && help.contains("3 = one of git-bolt's own files"), "{help}");
+    for text in [said, damaged, help] {
+        assert!(!text.to_lowercase().contains("collision"), "{text}");
+    }
+    let _ = fs::remove_dir_all(&root);
 }

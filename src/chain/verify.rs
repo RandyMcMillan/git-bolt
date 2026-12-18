@@ -576,12 +576,7 @@ pub fn inspect_commit_chain_in_session(
 }
 
 fn header_mismatch(what: impl std::fmt::Display, oid: &GitOid, expected: &B3Digest, computed: &B3Digest) -> ChainError {
-    ChainError::mismatch(format!(
-        "{what} mismatch at commit {}: header {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
-        oid.to_hex(),
-        to_hex(expected),
-        to_hex(computed)
-    ))
+    ChainError::mismatch(format!("{what} mismatch at commit {}: header {}, computed {}", oid.to_hex(), to_hex(expected), to_hex(computed)))
 }
 
 /// Historical raw-ID API, not verification. Shares the graph engine but never
@@ -781,7 +776,7 @@ pub fn verify_commit_chain_in_session_oid(
 }
 
 /// Verify a ref's commit target in `session`, classifying cryptographic mismatches
-/// explicitly as [`BoltError::collision`] without string scraping.
+/// explicitly as [`BoltError::stated_digest`] without string scraping.
 pub(crate) fn verify_ref_commit_in_session(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
@@ -793,7 +788,7 @@ pub(crate) fn verify_ref_commit_in_session(
 ) -> Result<VerifyReportOid, BoltError> {
     let report = verify_commit_chain_in_session_oid(repo, ctx, commit_oid, pin, compute_plain_digest, session).map_err(|e| {
         if e.kind == ChainErrorKind::Mismatch {
-            BoltError::collision(format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH: {}", e.message))
+            BoltError::stated_digest(format!("ref {safe_ref}: {}", e.message))
         } else {
             BoltError::policy(format!("ref {safe_ref}: {}", e.message))
         }
@@ -801,7 +796,7 @@ pub(crate) fn verify_ref_commit_in_session(
     if let Some(expected) = pin
         && report.digest != Some(*expected)
     {
-        return Err(BoltError::collision(format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH (pinned {} could not be verified)", to_hex(expected))));
+        return Err(BoltError::stated_digest(format!("ref {safe_ref}: pinned {} could not be verified", to_hex(expected))));
     }
     Ok(report)
 }

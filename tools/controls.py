@@ -109,8 +109,8 @@ CONTROLS = [
     (
         "skip_notebook_collision_reject",
         "src/notebook.rs",
-        "if !collisions.is_empty() {",
-        "if false && !collisions.is_empty() {",
+        "if !found.is_empty() {",
+        "if false && !found.is_empty() {",
     ),
     (
         "skip_anchor_tag_rename_reject",
@@ -129,6 +129,37 @@ CONTROLS = [
         "src/pins/mod.rs",
         "if !task.signed_layers.is_empty() {",
         "if false && !task.signed_layers.is_empty() {",
+    ),
+    # Kinds of finding, their first lines and exit codes (#185).
+    (
+        "damaged_own_file_exits_as_policy",
+        "src/error.rs",
+        "            Self::OwnFiles => 3,",
+        "            Self::OwnFiles => 1,",
+    ),
+    (
+        "two_records_reported_as_damage",
+        "src/notebook.rs",
+        ".map_err(|_| BoltError::two_records(nb.two_records(lineno, kind, oid, b3)))?;",
+        ".map_err(|_| BoltError::own_files(nb.two_records(lineno, kind, oid, b3)))?;",
+    ),
+    (
+        "notebook_record_reported_as_a_second_read",
+        "src/notebook.rs",
+        "found.push(if recorded.is_none() {",
+        "found.push(if true {",
+    ),
+    (
+        "first_line_of_a_finding_not_printed",
+        "src/main.rs",
+        'eprintln!("git-bolt: error: {}", err.report());',
+        'eprintln!("git-bolt: error: {}", err.message);',
+    ),
+    (
+        "pin_policy_lines_stand_under_the_stated_digest_line",
+        "src/pins/mod.rs",
+        'stated.extend(other.into_iter().map(|l| format!("also: {l}")));',
+        "stated.extend(other);",
     ),
     # `git bolt doctor --repair` (#181).
     (

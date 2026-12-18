@@ -40,7 +40,7 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
     if let Some(pin) = extract_blake3_pin_from_refname(&target_ref)?
         && pin != b3_commit
     {
-        return Err(BoltError::collision(format!(
+        return Err(BoltError::stated_digest(format!(
             "ref {} pins BLAKE3 digest {} but stamped commit has {} (refusing to overwrite pinned ref)",
             sanitize_for_tty(&target_ref),
             to_hex(&pin),
@@ -215,11 +215,7 @@ pub(super) fn verify_single_ref_inner(
     if let Some(exp_tree) = tree_pin {
         let actual_tree = session.anchored_tree(repo, ctx, &commit_oid).map_err(|e| BoltError::from(e).prefix(format_args!("ref {safe_ref}")))?;
         if actual_tree != exp_tree {
-            return Err(BoltError::collision(format!(
-                "ref {safe_ref}: COLLISION / DIGEST MISMATCH on Bolt-Tree (expected {}, got {})",
-                to_hex(&exp_tree),
-                to_hex(&actual_tree)
-            )));
+            return Err(BoltError::stated_digest(format!("ref {safe_ref}: Bolt-Tree expected {}, got {}", to_hex(&exp_tree), to_hex(&actual_tree))));
         }
     }
 

@@ -485,8 +485,9 @@ fn shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes() {
         .unwrap();
     assert_eq!(scan_out.status.code(), Some(2), "standalone tree contradiction must exit 2: {}", String::from_utf8_lossy(&scan_out.stderr));
 
-    // A non-collision policy/IO error whose path literally contains "DIGEST MISMATCH" and
-    // "COLLISION DETECTED" must exit 1, NOT 2 (proving CliErr uses typed BoltError, not string matching).
+    // A Notebook file that does not parse is one of git-bolt's own files damaged: exit 3. Its path
+    // literally contains the words of other findings and of none of ours, and the exit code is 3
+    // all the same, NOT 2 (the kind is typed, never read from message text).
     let bogus_nb = r.dir.join("COLLISION DETECTED DIGEST MISMATCH.tsv");
     std::fs::write(&bogus_nb, "not a valid header\n").unwrap();
     let clean = r.stamp(root);
@@ -503,8 +504,9 @@ fn shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes() {
         .unwrap();
     assert_eq!(
         bad_nb_out.status.code(),
-        Some(1),
-        "malformed notebook path containing collision text must exit 1: {}",
+        Some(3),
+        "a Notebook file that does not parse must exit 3, whatever its path says: {}",
         String::from_utf8_lossy(&bad_nb_out.stderr)
     );
+    assert!(String::from_utf8_lossy(&bad_nb_out.stderr).starts_with("git-bolt: error: ONE OF GIT-BOLT'S OWN FILES IS DAMAGED OR CANNOT BE READ\n"));
 }

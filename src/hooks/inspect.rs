@@ -52,12 +52,7 @@ pub fn inspect_revision_links_typed(
         let actual_tree = session.anchored_tree(repo, &ctx, &commit_oid)?;
         if actual_tree != exp_tree {
             report.status = CommitmentStatus::DigestMismatch {
-                message: format!(
-                    "COLLISION / DIGEST MISMATCH on Bolt-Tree at {} (expected {}, got {})",
-                    commit_oid.to_hex(),
-                    to_hex(&exp_tree),
-                    to_hex(&actual_tree)
-                ),
+                message: format!("Bolt-Tree at {} (expected {}, got {})", commit_oid.to_hex(), to_hex(&exp_tree), to_hex(&actual_tree)),
             };
             report.tip_carries_lines = false;
         }
@@ -396,7 +391,7 @@ pub fn parse_digest_bound_tag_name(tag: &str) -> Result<(&str, B3Digest), String
 
 fn require_verified_typed(report: &VerifyReportOid) -> Result<B3Digest, BoltError> {
     if let CommitmentStatus::DigestMismatch { message } = &report.status {
-        return Err(BoltError::collision(message.clone()));
+        return Err(BoltError::stated_digest(message.clone()));
     }
     report.require_verified().map_err(BoltError::policy)
 }

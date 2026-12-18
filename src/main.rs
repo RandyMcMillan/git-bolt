@@ -42,7 +42,8 @@ Commands:
   git bolt status [--json]              show active hooks, notebook, policy, and lockfile summary
   git bolt doctor [--json | --repair]   diagnose Git version, hooks, policy, and repo compatibility
 
-Exit codes: 0 = verified, 1 = missing pin / policy / usage error, 2 = COLLISION / DIGEST MISMATCH.
+Exit codes: 0 = verified, 1 = missing pin / policy / usage error, 2 = a record or a stated digest disagrees with the bytes,
+            3 = one of git-bolt's own files is damaged or cannot be read.
 Run `git bolt help <command>` (or `git bolt <command> --help`) for options.
 ";
 
@@ -150,7 +151,7 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("git-bolt: error: {}", err.message);
+            eprintln!("git-bolt: error: {}", err.report());
             ExitCode::from(err.exit_code())
         }
     }
@@ -245,7 +246,7 @@ fn no_args(args: &[String], cmd: &str, run: impl FnOnce() -> CliResult) -> CliRe
 
 fn check_commitment_status(status: &CommitmentStatus) -> CliResult {
     match status {
-        CommitmentStatus::DigestMismatch { message } => Err(BoltError::collision(message.clone())),
+        CommitmentStatus::DigestMismatch { message } => Err(BoltError::stated_digest(message.clone())),
         other => match other.failure_message() {
             Some(msg) => Err(BoltError::policy(msg.to_owned())),
             None => Ok(()),

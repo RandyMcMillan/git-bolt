@@ -37,7 +37,7 @@ pub const DEFAULT_GITHUB_BASE: &str = "https://github.com";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinFailureKind {
     PolicyOrMissing,
-    Collision,
+    StatedDigest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,8 +51,8 @@ impl PinError {
         Self { kind: PinFailureKind::PolicyOrMissing, message: msg.into() }
     }
 
-    pub fn collision(msg: impl Into<String>) -> Self {
-        Self { kind: PinFailureKind::Collision, message: msg.into() }
+    pub fn stated_digest(msg: impl Into<String>) -> Self {
+        Self { kind: PinFailureKind::StatedDigest, message: msg.into() }
     }
 }
 
@@ -291,7 +291,7 @@ fn run_temp_fetch(real_git: &Path, dir: &Path, remote_url: &str, shallow: bool, 
 
 fn map_chain_err(safe_url: &str, oid_hex: &str, e: ChainError) -> PinError {
     let msg = format!("remote {safe_url}@{oid_hex}: {}", e.message);
-    if e.kind == ChainErrorKind::Mismatch { PinError::collision(msg) } else { PinError::policy(msg) }
+    if e.kind == ChainErrorKind::Mismatch { PinError::stated_digest(msg) } else { PinError::policy(msg) }
 }
 
 fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed_tag: bool) -> Result<FetchedPin, PinError> {
@@ -344,7 +344,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
 
     let tag_status = need_signed_tag.then(|| {
         verify_signed_anchor_tag_for_commit_typed(&mut repo, &commit_oid, anchor_mode)
-            .map_err(|err| if err.is_collision() { PinError::collision(err.message) } else { PinError::policy(err.message) })
+            .map_err(|err| if err.is_disagreement() { PinError::stated_digest(err.message) } else { PinError::policy(err.message) })
     });
     Ok(FetchedPin { commit_oid, digest, tag_status })
 }
@@ -398,9 +398,9 @@ impl RepoPolicy {
 
 #[derive(Default)]
 struct ErrorCollector {
-    verify: BTreeMap<(String, GitOid), (Vec<String>, String)>,
+    stated: BTreeMap<(String, GitOid), (Vec<String>, String)>,
+    other: BTreeMap<(String, GitOid), (Vec<String>, String)>,
     pre: BTreeMap<(String, String), (Vec<String>, String)>,
-    saw_collision: bool,
 }
 
 impl ErrorCollector {
@@ -409,22 +409,22 @@ impl ErrorCollector {
     }
 
     fn push_verify(&mut self, repo: &str, oid: GitOid, loc: String, err: PinError) {
-        self.saw_collision |= err.kind == PinFailureKind::Collision;
-        self.verify.entry((repo.to_owned(), oid)).or_insert_with(|| (Vec::new(), err.message)).0.push(loc);
+        let map = if err.kind == PinFailureKind::StatedDigest { &mut self.stated } else { &mut self.other };
+        map.entry((repo.to_owned(), oid)).or_insert_with(|| (Vec::new(), err.message)).0.push(loc);
     }
 
+    /// One error for the run. Where a stated digest disagrees with the bytes, those lines
+    /// come first and every policy or missing-pin line is marked `also: `, as
+    /// `BoltError::join` does: no line stands under a first line that is not its own.
     fn finish(self) -> Result<(), PinError> {
-        if self.verify.is_empty() && self.pre.is_empty() {
-            return Ok(());
+        let line = |(locs, msg): (Vec<String>, String)| format!("{}: {msg}", locs.join(", "));
+        let mut stated: Vec<String> = self.stated.into_values().map(line).collect();
+        let other: Vec<String> = self.other.into_values().chain(self.pre.into_values()).map(line).collect();
+        if stated.is_empty() {
+            return if other.is_empty() { Ok(()) } else { Err(PinError::policy(other.join("\n"))) };
         }
-        let mut formatted = Vec::with_capacity(self.verify.len() + self.pre.len());
-        for (locs, msg) in self.verify.into_values() {
-            formatted.push(format!("{}: {msg}", locs.join(", ")));
-        }
-        for (locs, msg) in self.pre.into_values() {
-            formatted.push(format!("{}: {msg}", locs.join(", ")));
-        }
-        Err(if self.saw_collision { PinError::collision(formatted.join("\n")) } else { PinError::policy(formatted.join("\n")) })
+        stated.extend(other.into_iter().map(|l| format!("also: {l}")));
+        Err(PinError::stated_digest(stated.join("\n")))
     }
 }
 
@@ -575,8 +575,8 @@ pub fn verify_pins(
                 let lock_fetch = computed.get_or_fetch(&task.url, task.oid, lock_ent.scope, need_signed && lock_ent.scope == task.scope)?;
                 last_observed = Some(lock_fetch.digest);
                 if lock_fetch.digest != lock_ent.digest {
-                    return Err(PinError::collision(format!(
-                        "COLLISION / DIGEST MISMATCH on `{}@{}` ({}): locked blake3:{}, fetched blake3:{}",
+                    return Err(PinError::stated_digest(format!(
+                        "`{}@{}` ({}): locked blake3:{}, fetched blake3:{}",
                         task.repo,
                         task.oid.to_hex(),
                         lock_ent.scope.as_str(),
@@ -773,8 +773,8 @@ pub fn lock_pins(
                     &repo,
                     oid,
                     lock_loc.clone(),
-                    PinError::collision(format!(
-                        "COLLISION / DIGEST MISMATCH: refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",
+                    PinError::stated_digest(format!(
+                        "refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",
                         lockfile_path.display(),
                         repo,
                         oid.to_hex(),
@@ -859,5 +859,24 @@ mod tests {
         assert!(parse_workflow_uses_line(p, 15, "      # uses: actions/checkout@v4").unwrap().is_none());
         assert!(parse_workflow_uses_line(p, 16, "      - run: echo \"uses\"").unwrap().is_none());
         assert!(parse_workflow_uses_line(p, 17, &format!("      - uses: -evil/repo@{sha}")).is_err());
+    }
+
+    /// A run with a stated digest that disagrees and a policy error: the disagreement
+    /// leads, whatever the repositories' names sort to, and the policy lines say `also:`.
+    #[test]
+    fn a_mixed_run_reports_the_stated_digest_first_and_marks_the_rest() {
+        let mut errors = ErrorCollector::default();
+        errors.push_verify("a/repo", GitOid::Sha1([1; 20]), "ci.yml:3".into(), PinError::policy("not locked"));
+        errors.push_verify("z/repo", GitOid::Sha1([2; 20]), "ci.yml:9".into(), PinError::stated_digest("locked blake3:aa, fetched blake3:bb"));
+        errors.push_pre("m/repo", "v1".into(), "ci.yml:5".into(), "not a full SHA".into());
+        let err = errors.finish().unwrap_err();
+        assert_eq!(err.kind, PinFailureKind::StatedDigest);
+        assert_eq!(err.message, "ci.yml:9: locked blake3:aa, fetched blake3:bb\nalso: ci.yml:3: not locked\nalso: ci.yml:5: not a full SHA");
+        // Policy errors alone keep exit 1 and carry no mark; none at all is no error.
+        let mut errors = ErrorCollector::default();
+        errors.push_verify("a/repo", GitOid::Sha1([1; 20]), "ci.yml:3".into(), PinError::policy("not locked"));
+        let err = errors.finish().unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (PinFailureKind::PolicyOrMissing, "ci.yml:3: not locked"));
+        assert!(ErrorCollector::default().finish().is_ok());
     }
 }

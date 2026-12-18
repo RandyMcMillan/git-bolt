@@ -725,8 +725,9 @@ fn mismatch_errors_explain_non_collision_causes() {
     let bad_tree_oid = repo.hash_object_write(ObjKind::Commit, &bad_tree_bytes).unwrap();
     let err_tree = verify_commit_chain(&mut repo, &ctx, &bad_tree_oid, None, true, false).unwrap_err();
     assert!(
-        err_tree.message.contains("forged header, tool/rebase bug, or collision"),
-        "bolt-tree mismatch should explain non-collision causes, got: {}",
+        git_bolt::error::BoltError::from(err_tree.clone()).report().starts_with("A STATED DIGEST AND THESE BYTES DISAGREE\n")
+            && git_bolt::error::BoltError::from(err_tree.clone()).report().contains("A mistaken or forged statement, a tool or rebase bug"),
+        "a bolt-tree mismatch is reported as a stated digest against the bytes, with what could explain it, got: {}",
         err_tree.message
     );
 
@@ -735,8 +736,9 @@ fn mismatch_errors_explain_non_collision_causes() {
     let bad_parent_oid = repo.hash_object_write(ObjKind::Commit, &bad_parent_bytes).unwrap();
     let err_parent = verify_commit_chain(&mut repo, &ctx, &bad_parent_oid, None, true, false).unwrap_err();
     assert!(
-        err_parent.message.contains("forged header, tool/rebase bug, or collision"),
-        "bolt-parent mismatch should explain non-collision causes, got: {}",
+        git_bolt::error::BoltError::from(err_parent.clone()).report().starts_with("A STATED DIGEST AND THESE BYTES DISAGREE\n")
+            && git_bolt::error::BoltError::from(err_parent.clone()).report().ends_with("This alone does not show which."),
+        "a bolt-parent mismatch is reported as a stated digest against the bytes, with what could explain it, got: {}",
         err_parent.message
     );
 

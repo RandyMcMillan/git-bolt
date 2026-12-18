@@ -347,7 +347,7 @@ impl Claim {
     fn check(self, id: GitOid, measured: H3Digest) -> Result<(), ChainError> {
         if measured != self.digest {
             return Err(ChainError::mismatch(format!(
-                "bolt-links {} mismatch for {} {}: header {} on {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
+                "bolt-links {} mismatch for {} {}: header {} on {}, computed {}",
                 self.role.as_str(),
                 id.format().as_str(),
                 id.to_hex(),

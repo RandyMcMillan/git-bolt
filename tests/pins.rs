@@ -142,7 +142,7 @@ fn lock_and_verify_pins_keep_workflow_yaml_untouched_and_distinguish_missing_vs_
     fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v2\nacme/checkout\t{sha2}\ttree:blake3:{}\n", "0".repeat(64))).unwrap();
     let col_ver = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
     assert_eq!(col_ver.status.code(), Some(2), "digest mismatch must exit 2: stderr={}", String::from_utf8_lossy(&col_ver.stderr));
-    assert!(String::from_utf8_lossy(&col_ver.stderr).contains("COLLISION / DIGEST MISMATCH"));
+    assert!(String::from_utf8_lossy(&col_ver.stderr).contains("A STATED DIGEST AND THESE BYTES DISAGREE"));
 
     let col_lk = bolt(&consumer, &home, &["lock", "--map", &map_arg]);
     assert_eq!(col_lk.status.code(), Some(2), "`git bolt lock` must refuse to overwrite mismatched digest with exit 2");

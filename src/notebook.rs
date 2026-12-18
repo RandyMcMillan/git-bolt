@@ -337,30 +337,24 @@ pub enum RecordOutcome {
 /// Cryptographic collision alarm: the same Git object ID produced two distinct
 /// canonical 256-bit BLAKE3 digests.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Collision {
+pub struct RecordMismatch {
     pub kind: ObjKind,
     pub oid: GitOid,
     pub recorded: B3Digest,
     pub observed: B3Digest,
 }
 
-impl std::fmt::Display for Collision {
+impl std::fmt::Display for RecordMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "COLLISION DETECTED on {} {} ({}): notebook recorded blake3:{}, observed blake3:{}",
+            "{} {} ({}): the Notebook recorded blake3:{}, these bytes have blake3:{}",
             self.kind.as_str(),
             self.oid.to_hex(),
             self.oid.format().as_str(),
             to_hex(&self.recorded),
             to_hex(&self.observed),
         )
-    }
-}
-
-impl From<Collision> for BoltError {
-    fn from(c: Collision) -> Self {
-        Self::collision(c.to_string())
     }
 }
 
@@ -555,50 +549,53 @@ impl Notebook {
     /// A non-existent file yields an empty notebook; any symlink, non-regular file, truncated
     /// 0-byte file, malformed line, or conflicting duplicate/cross-type entry fails closed.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let Some(file) = open_bounded_regular_file_opt(path, MAX_NOTEBOOK_BYTES, "notebook")? else {
+        Self::load_typed(path).map_err(|e| e.message)
+    }
+
+    /// `load`, with the kind of each failure: a file that cannot be read or does not
+    /// parse is one of git-bolt's own files damaged; one Git ID under two records is
+    /// a finding of its own.
+    pub(crate) fn load_typed(path: &Path) -> Result<Self, BoltError> {
+        let Some(file) = open_bounded_regular_file_opt(path, MAX_NOTEBOOK_BYTES, "notebook").map_err(BoltError::own_files)? else {
             return Ok(Self::default());
         };
         Self::parse_reader_bounded(BufReader::new(file.take(MAX_NOTEBOOK_BYTES + 1)), MAX_NOTEBOOK_BYTES)
-            .map_err(|e| format!("notebook {}: {e}", path.display()))
+            .map_err(|e| e.prefix(format_args!("notebook {}", path.display())))
     }
 
-    fn parse_reader_bounded<R: BufRead>(mut reader: R, max_bytes: u64) -> Result<Self, String> {
+    fn parse_reader_bounded<R: BufRead>(mut reader: R, max_bytes: u64) -> Result<Self, BoltError> {
         let mut line = String::new();
         let mut nb = Self::default();
         let mut lineno = 0usize;
         let mut total_bytes = 0u64;
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
+            let n = reader.read_line(&mut line).map_err(|e| BoltError::own_files(format!("read: {e}")))?;
             if n == 0 {
                 break;
             }
             total_bytes = total_bytes.saturating_add(n as u64);
             if total_bytes > max_bytes {
-                return Err(format!("exceeds {max_bytes}-byte safety limit"));
+                return Err(BoltError::own_files(format!("exceeds {max_bytes}-byte safety limit")));
             }
             lineno += 1;
             let trimmed = line.strip_suffix('\n').unwrap_or(&line);
             let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
             if lineno == 1 {
                 if trimmed != HEADER {
-                    return Err(format!("line 1: expected header {HEADER:?}"));
+                    return Err(BoltError::own_files(format!("line 1: expected header {HEADER:?}")));
                 }
                 continue;
             }
-            Self::parse_entry_line(&mut nb, lineno, trimmed)?;
+            let Some((kind, oid, b3)) = Self::parse_record(lineno, trimmed).map_err(BoltError::own_files)? else {
+                continue;
+            };
+            nb.check_and_record(kind, oid, b3).map(drop).map_err(|_| BoltError::two_records(nb.two_records(lineno, kind, oid, b3)))?;
         }
         if lineno == 0 {
-            return Err(format!("line 1: expected header {HEADER:?} (empty notebook file)"));
+            return Err(BoltError::own_files(format!("line 1: expected header {HEADER:?} (empty notebook file)")));
         }
         Ok(nb)
-    }
-
-    fn parse_entry_line(nb: &mut Self, lineno: usize, line: &str) -> Result<(), String> {
-        let Some((kind, oid, b3)) = Self::parse_record(lineno, line)? else {
-            return Ok(());
-        };
-        nb.check_and_record(kind, oid, b3).map(drop).map_err(|col| format!("line {lineno}: internal notebook conflict: {col}"))
     }
 
     /// The record a line holds: `Ok(None)` for an empty line or a comment.
@@ -627,16 +624,16 @@ impl Notebook {
     /// Parse strict `# git-bolt-notebook-v1` TSV text.
     /// Rejects truncated 0-byte files (`Notebook::load` handles `NotFound` separately).
     pub fn parse(raw: &str) -> Result<Self, String> {
-        Self::parse_reader_bounded(Cursor::new(raw.as_bytes()), MAX_NOTEBOOK_BYTES)
+        Self::parse_reader_bounded(Cursor::new(raw.as_bytes()), MAX_NOTEBOOK_BYTES).map_err(|e| e.message)
     }
 
     /// Check an observation against the notebook and record it if unseen.
     /// Never overwrites an existing entry; returns `Err(Collision)` on same-kind digest
     /// mismatch OR cross-type Git OID reuse (`blob`/`tree`/`commit` sharing one OID).
-    pub fn check_and_record(&mut self, kind: ObjKind, oid: GitOid, observed: B3Digest) -> Result<RecordOutcome, Collision> {
+    pub fn check_and_record(&mut self, kind: ObjKind, oid: GitOid, observed: B3Digest) -> Result<RecordOutcome, RecordMismatch> {
         match self.entries.get(&oid) {
             Some(&(k, recorded)) if k == kind && recorded == observed => Ok(RecordOutcome::Matched),
-            Some(&(_, recorded)) => Err(Collision { kind, oid, recorded, observed }),
+            Some(&(_, recorded)) => Err(RecordMismatch { kind, oid, recorded, observed }),
             None => {
                 self.entries.insert(oid, (kind, observed));
                 Ok(RecordOutcome::Added)
@@ -677,31 +674,43 @@ impl Notebook {
     }
 
     fn merge_iter(&mut self, observed: impl IntoIterator<Item = (ObjKind, GitOid, B3Digest)>) -> Result<(usize, usize), BoltError> {
-        let mut collisions: Vec<String> = Vec::new();
+        let mut found: Vec<BoltError> = Vec::new();
         let mut staged: BTreeMap<GitOid, (ObjKind, B3Digest)> = BTreeMap::new();
         let mut matched = 0usize;
         for (kind, oid, dig) in observed {
             if kind == ObjKind::Tag {
                 continue;
             }
-            match self.entries.get(&oid).or_else(|| staged.get(&oid)) {
-                Some(&(prev_kind, _)) if prev_kind != kind => collisions.push(format!(
-                    "COLLISION DETECTED: cross-type Git OID {} recorded as {} and observed as {}",
-                    oid.to_hex(),
-                    prev_kind.as_str(),
-                    kind.as_str()
-                )),
-                Some(&(_, prev_dig)) if prev_dig == dig => matched += 1,
-                Some(&(_, prev_dig)) => collisions.push(Collision { kind, oid, recorded: prev_dig, observed: dig }.to_string()),
+            // What the Notebook recorded for this ID, or else what this run already read under it.
+            let recorded = self.entries.get(&oid);
+            match recorded.or_else(|| staged.get(&oid)) {
+                Some(&(prev_kind, prev_dig)) if prev_kind == kind && prev_dig == dig => matched += 1,
+                Some(&(prev_kind, prev_dig)) => found.push(if recorded.is_none() {
+                    BoltError::seen_twice(format!(
+                        "Git ID {}: read as a {} with blake3:{} and as a {} with blake3:{}",
+                        oid.to_hex(),
+                        prev_kind.as_str(),
+                        to_hex(&prev_dig),
+                        kind.as_str(),
+                        to_hex(&dig)
+                    ))
+                } else if prev_kind != kind {
+                    BoltError::notebook_record(format!(
+                        "Git ID {}: the Notebook recorded a {}, these bytes are a {}",
+                        oid.to_hex(),
+                        prev_kind.as_str(),
+                        kind.as_str()
+                    ))
+                } else {
+                    BoltError::notebook_record(RecordMismatch { kind, oid, recorded: prev_dig, observed: dig }.to_string())
+                }),
                 None => {
                     staged.insert(oid, (kind, dig));
                 }
             }
         }
-        if !collisions.is_empty() {
-            collisions.sort();
-            collisions.dedup();
-            return Err(BoltError::collision(collisions.join("\n")));
+        if !found.is_empty() {
+            return Err(BoltError::join(found));
         }
         let added = staged.len();
         self.entries.extend(staged);
@@ -758,11 +767,10 @@ impl Notebook {
 
         let mut dirty: Vec<(PathBuf, Notebook)> = Vec::new();
         let (mut total_added, mut total_matched, mut total_persisted) = (0usize, 0usize, 0usize);
-        let mut all_errors: Vec<String> = Vec::new();
-        let mut saw_collision = false;
+        let mut all_errors: Vec<BoltError> = Vec::new();
 
         for (target_path, items) in targets {
-            let mut nb = match Self::load(&target_path) {
+            let mut nb = match Self::load_typed(&target_path) {
                 Ok(n) => n,
                 Err(e) => {
                     all_errors.push(e);
@@ -778,19 +786,15 @@ impl Notebook {
                     if !read_only && added > 0 && all_errors.is_empty() {
                         match nb.validate_serializable() {
                             Ok(()) => dirty.push((target_path, nb)),
-                            Err(e) => all_errors.push(e),
+                            Err(e) => all_errors.push(BoltError::policy(e)),
                         }
                     }
                 }
-                Err(err) => {
-                    saw_collision |= err.is_collision();
-                    all_errors.push(err.message);
-                }
+                Err(err) => all_errors.push(err),
             }
         }
         if !all_errors.is_empty() {
-            let msg = all_errors.join("\n");
-            return Err(if saw_collision { BoltError::collision(msg) } else { BoltError::policy(msg) });
+            return Err(BoltError::join(all_errors));
         }
         Ok(PreparedMerge { counts: (total_added, total_matched, total_persisted), dirty })
     }
@@ -840,8 +844,8 @@ fn collect_repo_digests_in_session(
                     let actual_tree =
                         session.anchored_tree(repo, &ctx, &target_oid).map_err(|e| BoltError::from(e).prefix(format_args!("scan ref {safe_ref}")))?;
                     if actual_tree != exp_tree {
-                        return Err(BoltError::collision(format!(
-                            "scan ref {safe_ref}: COLLISION / DIGEST MISMATCH on Bolt-Tree (expected {}, got {})",
+                        return Err(BoltError::stated_digest(format!(
+                            "scan ref {safe_ref}: Bolt-Tree states {}, the tree hashes to {}",
                             to_hex(&exp_tree),
                             to_hex(&actual_tree)
                         )));
@@ -986,6 +990,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Whose word a disagreement is against decides its kind: the Notebook's record, or
+    /// an earlier read of the same Git ID in the same run, which is no record at all.
+    #[test]
+    fn a_merge_tells_the_notebooks_record_from_a_second_read_in_one_run() {
+        use crate::error::FailureKind;
+        let (one, two) = (GitOid::Sha1([1; 20]), GitOid::Sha1([2; 20]));
+        let mut nb = Notebook::default();
+        nb.merge_iter([(ObjKind::Commit, one, [0xaa; 32])]).unwrap();
+        let recorded = nb.merge_iter([(ObjKind::Commit, one, [0xbb; 32])]).unwrap_err();
+        assert_eq!(recorded.kind, FailureKind::NotebookRecord);
+        assert!(recorded.message.contains("the Notebook recorded blake3:aaaa"), "{recorded}");
+        let kind = nb.merge_iter([(ObjKind::Blob, one, [0xaa; 32])]).unwrap_err();
+        assert_eq!((kind.kind, kind.message.contains("the Notebook recorded a commit, these bytes are a blob")), (FailureKind::NotebookRecord, true), "{kind}");
+        // The same ID twice in one batch, never recorded: by digest, and by kind.
+        for second in [(ObjKind::Tree, two, [0xdd; 32]), (ObjKind::Blob, two, [0xcc; 32])] {
+            let twice = nb.merge_iter([(ObjKind::Tree, two, [0xcc; 32]), second]).unwrap_err();
+            assert_eq!(twice.kind, FailureKind::SeenTwice, "{twice}");
+            assert!(
+                twice.message.starts_with(&format!("Git ID {}: read as a tree with blake3:cccc", two.to_hex())) && !twice.message.contains("Notebook"),
+                "{twice}"
+            );
+        }
+        // Both in one batch: the second read leads, and the record's finding keeps its own line.
+        let both = nb.merge_iter([(ObjKind::Commit, one, [0xbb; 32]), (ObjKind::Tree, two, [0xcc; 32]), (ObjKind::Tree, two, [0xdd; 32])]).unwrap_err();
+        assert_eq!(both.kind, FailureKind::SeenTwice);
+        assert!(both.message.contains("\nalso, YOUR NOTEBOOK AND THESE BYTES DISAGREE: commit "), "{both}");
+        assert_eq!(nb.len(), 1, "a refused batch records nothing");
+    }
+
     #[test]
     fn parse_rejects_malformed_and_conflicting_lines() {
         assert!(Notebook::parse("bad header\n").is_err());
@@ -998,7 +1031,7 @@ mod tests {
 
         let conflict = format!("{HEADER}\ncommit\t{sha1}\t{b1}\ncommit\t{sha1}\t{b2}\n");
         let err = Notebook::parse(&conflict).unwrap_err();
-        assert!(err.contains("COLLISION DETECTED"), "err={err}");
+        assert!(err.contains("line 3: one Git ID under two records: commit "), "err={err}");
 
         let bad_kind = format!("{HEADER}\ntag\t{sha1}\t{b1}\n");
         assert!(Notebook::parse(&bad_kind).is_err());
@@ -1016,7 +1049,7 @@ mod tests {
         let oid = GitOid::Sha1([0x42; 20]);
         Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xaa; 32])], false).unwrap();
         let err = Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xbb; 32])], false).unwrap_err();
-        assert!(err.contains("COLLISION DETECTED"), "err={err}");
+        assert!(err.contains("the Notebook recorded blake3:") && err.contains(", these bytes have blake3:"), "err={err}");
 
         #[cfg(unix)]
         {

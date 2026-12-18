@@ -212,7 +212,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
         required_pins: BTreeMap::from([("org/act1".into(), PinScope::Commit)]),
     };
     let col_err = lock_pins(&[wf_path.clone()], &[commit_layer.clone()], &lock_path, false, &opts).unwrap_err();
-    assert_eq!(col_err.kind, PinFailureKind::Collision, "scope upgrade over mismatched digest must be Collision: {col_err:?}");
+    assert_eq!(col_err.kind, PinFailureKind::StatedDigest, "scope upgrade over mismatched digest must be Collision: {col_err:?}");
 
     fs::write(&lock_path, &raw_lock).unwrap();
     let (_, upgraded, _) = lock_pins(&[wf_path.clone()], &[commit_layer], &lock_path, false, &opts).unwrap();
@@ -254,7 +254,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
     fs::write(&two_pin_wf, format!("steps:\n  - uses: org/missing@main\n  - uses: org/act1@{sha1}\n")).unwrap();
     let bad_entry = BTreeMap::from([(("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap()), LockEntry { scope: PinScope::Tree, digest: [0x11; 32] })]);
     let err = verify_pins(&[two_pin_wf], &[], &bad_entry, &opts).unwrap_err();
-    assert_eq!(err.kind, PinFailureKind::Collision, "collision must not be masked by policy error: {err:?}");
+    assert_eq!(err.kind, PinFailureKind::StatedDigest, "collision must not be masked by policy error: {err:?}");
 }
 
 #[test]
@@ -366,7 +366,7 @@ fn p2_notebook_zero_byte_cross_type_intra_batch_and_hook_ancestor_collision() {
 
     let bad_fetch = git_cmd(&local, &home, &["fetch", "origin"]);
     assert!(!bad_fetch.status.success(), "git fetch MUST abort on ancestor commit collision in local notebook!");
-    assert!(String::from_utf8_lossy(&bad_fetch.stderr).contains("COLLISION"));
+    assert!(String::from_utf8_lossy(&bad_fetch.stderr).contains("YOUR NOTEBOOK AND THESE BYTES DISAGREE"));
 }
 
 #[test]

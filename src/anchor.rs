@@ -366,7 +366,7 @@ impl TagAnchors {
         }
         let tag = parse_anchor_tag_object(raw).map_err(ChainError::malformed)?;
         Self::combine(bare, name_commit, Some(tag))
-            .map_err(|err| if err.is_collision() { ChainError::mismatch(err.message) } else { ChainError::malformed(err.message) })
+            .map_err(|err| if err.is_disagreement() { ChainError::mismatch(err.message) } else { ChainError::malformed(err.message) })
     }
 
     /// Common SPEC §6.1 tag-rename and name/body agreement rules.
@@ -387,13 +387,13 @@ impl TagAnchors {
         };
         let commit = agree(name_commit, body_commit, |a, b| {
             format!(
-                "COLLISION / DIGEST MISMATCH on tag {:?}: +blake3- name ({}) conflicts with Bolt-Commit body ({})",
+                "tag {:?}: its +blake3- name states {} and its Bolt-Commit body states {}; both cannot match the commit",
                 sanitize_for_tty(bare),
                 to_hex(a),
                 to_hex(b)
             )
         })
-        .map_err(BoltError::collision)?;
+        .map_err(BoltError::stated_digest)?;
         Ok(Self { tree, commit, name_commit, body_commit })
     }
 
@@ -424,8 +424,8 @@ fn verify_tree_anchor(
         None => compute_commit_tree_digest_oid(repo, ctx, commit_oid)?,
     };
     if actual_tree != exp_tree {
-        return Err(BoltError::collision(format!(
-            "COLLISION / DIGEST MISMATCH on tag {:?} Bolt-Tree: expected {}, got {}",
+        return Err(BoltError::stated_digest(format!(
+            "tag {:?} Bolt-Tree: expected {}, got {}",
             sanitize_for_tty(bare),
             to_hex(&exp_tree),
             to_hex(&actual_tree)
@@ -489,8 +489,8 @@ fn verify_anchor_tag_oid(
                 (Some(exp_commit), _) => {
                     let dig = report.digest.ok_or_else(|| BoltError::policy("missing computed canonical BLAKE3 commit digest"))?;
                     if dig != exp_commit {
-                        return Err(BoltError::collision(format!(
-                            "COLLISION / DIGEST MISMATCH on tag {:?} Bolt-Commit: expected {}, got {}",
+                        return Err(BoltError::stated_digest(format!(
+                            "tag {:?} Bolt-Commit: expected {}, got {}",
                             sanitize_for_tty(bare),
                             to_hex(&exp_commit),
                             to_hex(&dig)
@@ -568,7 +568,7 @@ pub fn verify_signed_anchor_tag_for_commit(repo: &mut GitRepo, commit_oid: &GitO
     verify_signed_anchor_tag_for_commit_typed(repo, commit_oid, expected).map_err(String::from)
 }
 
-/// Typed internal variant distinguishing cryptographic collision (`BoltError::collision`, exit 2)
+/// Typed internal variant distinguishing cryptographic collision (`BoltError::stated_digest`, exit 2)
 /// from missing/unauthorized tags without substring parsing.
 pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, commit_oid: &GitOid, expected: AnchorDigestMode) -> Result<String, BoltError> {
     let tags = repo.for_each_ref_oid(Some("refs/tags"))?;
@@ -623,7 +623,7 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
         };
         let anchors = match TagAnchors::resolve(&refname, Some(parsed)) {
             Ok(a) => a,
-            Err(err) if err.is_collision() => return Err(err),
+            Err(err) if err.is_disagreement() => return Err(err),
             Err(err) => {
                 candidate_errors.push(format!("{safe_bare}: {}", err.message));
                 continue;
@@ -651,8 +651,8 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
             }
         };
         if signed_dig != expected.bytes() {
-            return Err(BoltError::collision(format!(
-                "COLLISION / DIGEST MISMATCH on authorized signed tag {:?}: signed {}, computed {}",
+            return Err(BoltError::stated_digest(format!(
+                "authorized signed tag {:?}: signed {}, computed {}",
                 safe_bare,
                 to_hex(&signed_dig),
                 to_hex(&expected.bytes())

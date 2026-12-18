@@ -275,7 +275,7 @@ fn r2_bolt_tag_typed_preserves_collision_exit_code() {
     git_ok(&dir, &home, &["update-ref", "refs/heads/main", &forged.to_hex()]);
 
     let err = format_bolt_tag_typed(&mut repo, "v1.0", "HEAD").expect_err("forged commit must fail");
-    assert!(err.is_collision(), "format_bolt_tag_typed must return collision, got: {err}");
+    assert_eq!(err.kind, git_bolt::error::FailureKind::StatedDigest, "format_bolt_tag_typed must report a stated digest against the bytes, got: {err}");
 
     let out_fmt = bolt(&dir, &home, &["tag", "v1.0", "--format", "--strict"]);
     assert_eq!(out_fmt.status.code(), Some(2), "tag --format --strict must exit 2 on collision");
