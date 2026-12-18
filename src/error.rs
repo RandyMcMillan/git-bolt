@@ -1,11 +1,13 @@
 //! Typed failure classification: what kind of finding an error is decides its exit code
 //! and the first line it is printed under, never its message text.
 //!
-//! git-bolt holds, at each of these findings, one byte string and one digest that was
-//! recorded or stated. None is proof of a hash collision (that needs two different byte
-//! strings in hand that hash to one Git ID), so none of them uses that word.
+//! Disagreements where git-bolt holds one byte string against one record or statement exit 2
+//! and never claim proof. Only [`crate::evidence::prove_files`] / [`crate::evidence::prove_saved`]
+//! backed by stock Git can construct `FailureKind::CollisionProof` (exit 4) via its private
+//! [`ProofWitness`] token.
 
 use crate::chain::{ChainError, ChainErrorKind};
+use crate::evidence::{DetectorWitness, ProofWitness};
 use crate::git::StoreError;
 use crate::pins::{PinError, PinFailureKind};
 use std::fmt;
@@ -23,6 +25,10 @@ pub enum FailureKind {
     TwoRecords,
     /// One Git ID read in one run as two different objects, neither kept. Exit 2.
     SeenTwice,
+    /// Git's own collision detector refused to hash an object. Exit 2.
+    DetectorRefused(DetectorWitness),
+    /// Two distinct objects hashed by Git in this run to one Git ID. Exit 4.
+    CollisionProof(ProofWitness),
     /// One of git-bolt's own files is damaged or cannot be read. Exit 3.
     OwnFiles,
 }
@@ -31,8 +37,9 @@ impl FailureKind {
     pub const fn exit_code(self) -> u8 {
         match self {
             Self::PolicyOrInvalid => 1,
-            Self::StatedDigest | Self::NotebookRecord | Self::TwoRecords | Self::SeenTwice => 2,
+            Self::StatedDigest | Self::NotebookRecord | Self::TwoRecords | Self::SeenTwice | Self::DetectorRefused(_) => 2,
             Self::OwnFiles => 3,
+            Self::CollisionProof(_) => 4,
         }
     }
 
@@ -57,6 +64,14 @@ impl FailureKind {
                 "ONE GIT ID WAS READ AS TWO DIFFERENT OBJECTS IN THIS RUN",
                 "Both were read in this run and neither was kept. Two object stores with different bytes under one Git ID, or a store that changed while it was read, could explain it. This alone does not show which.",
             )),
+            Self::DetectorRefused(_) => Some((
+                "GIT'S COLLISION DETECTOR REFUSED THESE BYTES",
+                "Git refused to hash at least one object with its built-in detector. Run the standalone commands above outside Git: if they print one ID, you hold proof.",
+            )),
+            Self::CollisionProof(_) => Some((
+                "PROOF OF A HASH COLLISION",
+                "Git hashed two distinct objects to the same Git ID in this run. Verify independently with the commands above.",
+            )),
             Self::OwnFiles => Some((
                 "ONE OF GIT-BOLT'S OWN FILES IS DAMAGED OR CANNOT BE READ",
                 "This says nothing about your repository. `git bolt doctor` reports the state of git-bolt's files, and `git bolt doctor --repair` repairs a damaged Notebook file.",
@@ -64,9 +79,10 @@ impl FailureKind {
         }
     }
 
-    /// Of two findings in one run, the one to report first: one ID read as two objects,
-    /// then the Notebook's record against the bytes, a stated digest against the bytes,
-    /// two records, a damaged file, and last a policy error.
+    /// Of two findings in one run, the one to report first: proved collision, then Git's
+    /// detector refusing bytes, then one ID read as two objects, the Notebook's record
+    /// against the bytes, a stated digest against the bytes, two records, a damaged file,
+    /// and last a policy error.
     const fn rank(self) -> u8 {
         match self {
             Self::PolicyOrInvalid => 0,
@@ -75,6 +91,8 @@ impl FailureKind {
             Self::StatedDigest => 3,
             Self::NotebookRecord => 4,
             Self::SeenTwice => 5,
+            Self::DetectorRefused(_) => 6,
+            Self::CollisionProof(_) => 7,
         }
     }
 }
@@ -136,6 +154,11 @@ impl BoltError {
     /// A record or a stated digest disagrees (exit 2), as against policy and damage.
     pub const fn is_disagreement(&self) -> bool {
         self.kind.exit_code() == 2
+    }
+
+    /// True only when `evidence::prove` verified two distinct objects hashing to one Git ID (exit 4).
+    pub const fn is_proof(&self) -> bool {
+        matches!(self.kind, FailureKind::CollisionProof(_))
     }
 
     pub fn prefix(mut self, label: impl fmt::Display) -> Self {
@@ -258,30 +281,41 @@ mod tests {
         assert_eq!(joined.message, "n1\nn2\nalso, ONE OF GIT-BOLT'S OWN FILES IS DAMAGED OR CANNOT BE READ: o\nalso: p");
     }
 
-    /// Nothing this crate can print or name says "collision": every finding it has today
-    /// is one byte string against one record or statement, which is no proof of one. The
-    /// word may stand in comments. Outside them (and outside the test modules, which must
-    /// spell it to forbid it) it is nowhere in `src/`: no literal, single- or multi-line,
-    /// and no name.
+    /// Only the proof module (`src/evidence.rs`) and the two witness-gated variants in
+    /// `src/error.rs` may say "collision" outside comments. No other file in `src/` can
+    /// name or print the word (neither in a literal, single- or multi-line, nor in an
+    /// identifier).
     #[test]
     fn nothing_in_src_outside_comments_says_collision() {
-        fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
+        fn visit(root: &std::path::Path, dir: &std::path::Path, found: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    visit(&path, found);
+                    visit(root, &path, found);
                 } else if path.extension().is_some_and(|e| e == "rs") {
+                    let rel = path.strip_prefix(root).unwrap();
+                    if rel == std::path::Path::new("evidence.rs") {
+                        continue;
+                    }
                     let text = std::fs::read_to_string(&path).unwrap();
                     for (n, line) in text.split("#[cfg(test)]").next().unwrap().lines().enumerate() {
-                        if line.split("//").next().unwrap().to_lowercase().contains("collision") {
-                            found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                        let code = line.split("//").next().unwrap();
+                        if code.to_lowercase().contains("collision") {
+                            let allowed_in_error = rel == std::path::Path::new("error.rs")
+                                && (code.contains("CollisionProof")
+                                    || code.contains("PROOF OF A HASH COLLISION")
+                                    || code.contains("GIT'S COLLISION DETECTOR REFUSED THESE BYTES"));
+                            if !allowed_in_error {
+                                found.push(format!("{}:{}: {}", rel.display(), n + 1, line.trim()));
+                            }
                         }
                     }
                 }
             }
         }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found = Vec::new();
-        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        visit(&root, &root, &mut found);
         assert!(found.is_empty(), "{}", found.join("\n"));
     }
 }

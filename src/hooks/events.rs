@@ -8,7 +8,8 @@ use super::{
 use crate::cache::Scope;
 use crate::canonical::{ContextKeys, sanitize_for_tty};
 use crate::chain::{DigestCache, StampOutcome, VerifySession, parse_commit_oid, stamp_commit_in_cache, verify_ref_commit_in_session};
-use crate::error::BoltError;
+use crate::error::{BoltError, FailureKind};
+use crate::evidence;
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, Oid};
 use crate::hex::{extract_blake3_pin_from_refname, to_hex};
 use crate::notebook::{HookMerge, Notebook};
@@ -200,10 +201,28 @@ pub(super) fn verify_single_ref_inner(
     session: &mut VerifySession,
     warn: impl FnOnce(String),
 ) -> Result<Option<bool>, BoltError> {
+    verify_single_ref_with_target(repo, ctx, refname, new_oid, missing_policy, compute_plain_digest, session, warn, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_single_ref_with_target(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    refname: &str,
+    new_oid: &GitOid,
+    missing_policy: MissingPolicy,
+    compute_plain_digest: bool,
+    session: &mut VerifySession,
+    warn: impl FnOnce(String),
+    target_oid: Option<&mut GitOid>,
+) -> Result<Option<bool>, BoltError> {
     let safe_ref = sanitize_for_tty(refname);
     let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
 
     let (kind, commit_oid, tree_pin, b3_pin) = crate::anchor::peel_ref_with_anchors(repo, refname, new_oid, true)?;
+    if let Some(slot) = target_oid {
+        *slot = commit_oid;
+    }
     if kind != ObjKind::Commit {
         if b3_pin.is_some() || tree_pin.is_some() {
             return Err(BoltError::policy(format!("ref {safe_ref} pins a BLAKE3 commit digest but expected commit or tag, got {}", kind.as_str())));
@@ -266,14 +285,26 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
     let missing_policy = load_missing_policy(repo)?;
     let record_notebook = bolt_notebook_enabled(repo)?;
     if !updates.iter().any(|u| u.target != u.old_target && matches!(u.target, RefTargetOid::Object(_))) {
-        return check_updates(repo, updates, missing_policy, false, &mut VerifySession::new(true), print_warning);
+        return check_updates(repo, updates, missing_policy, false, &mut VerifySession::new(true), print_warning).map_err(|(e, _)| e);
+    }
+    let nb_path = if record_notebook { Some(Notebook::default_path()?) } else { None };
+    if let Some(path) = &nb_path {
+        evidence::check_watched_in_repo(repo, path, false)?;
     }
     let scope = if record_notebook { Scope::Notebook } else { Scope::Storage };
     for reuse in [true, false] {
         repo.reset_batch();
         let mut session = VerifySession::hook(repo, scope, reuse);
         let mut warnings = Vec::new();
-        check_updates(repo, updates, missing_policy, record_notebook, &mut session, |w| warnings.push(w))?;
+        if let Err((err, oids)) = check_updates(repo, updates, missing_policy, record_notebook, &mut session, |w| warnings.push(w)) {
+            if let Some(path) = &nb_path
+                && err.kind == FailureKind::StatedDigest
+            {
+                let expanded: Vec<GitOid> = oids.into_iter().flat_map(|o| evidence::commit_and_root_tree_oids(repo, o)).collect();
+                return Err(evidence::capture_disagreeing_objects(repo, path, err, &expanded, false));
+            }
+            return Err(err);
+        }
         let memo = session.into_cache();
         // Do not omit an object that could resolve a detached observation.
         // Retry only a tentative success, never an actual verification error.
@@ -288,8 +319,14 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
                 }
                 cache.publish(None, facts.into_iter(), claim_sets);
             } else if cache.prior().is_some() || !obs.is_empty() {
-                let path = Notebook::default_path()?;
-                let receipt = Notebook::merge_frontier(&path, &obs, cache.prior(), || cache.current())?;
+                let path = nb_path.as_deref().expect("notebook path resolved above");
+                let receipt = match Notebook::merge_frontier_with_oids(path, &obs, cache.prior(), || cache.current()) {
+                    Ok(r) => r,
+                    Err(f) => {
+                        let oids: Vec<GitOid> = f.oids.into_iter().collect();
+                        return Err(evidence::capture_disagreeing_objects(repo, path, f.err, &oids, false));
+                    }
+                };
                 drop(obs);
                 match receipt {
                     HookMerge::Recheck => continue,
@@ -299,7 +336,11 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
                 continue;
             }
         } else if !obs.is_empty() {
-            Notebook::merge_and_save_locked_typed(&Notebook::default_path()?, &obs, false)?;
+            let path = nb_path.as_deref().expect("notebook path resolved above");
+            if let Err(f) = Notebook::merge_and_save_locked_with_oids(path, &obs, false) {
+                let oids: Vec<GitOid> = f.oids.into_iter().collect();
+                return Err(evidence::capture_disagreeing_objects(repo, path, f.err, &oids, false));
+            }
         }
         warnings.into_iter().for_each(print_warning);
         return Ok(());
@@ -314,7 +355,7 @@ fn check_updates(
     record_notebook: bool,
     session: &mut VerifySession,
     mut warn: impl FnMut(String),
-) -> Result<(), BoltError> {
+) -> Result<(), (BoltError, Vec<GitOid>)> {
     let ctx = ContextKeys::new();
 
     for u in updates {
@@ -324,14 +365,19 @@ fn check_updates(
         let new_oid = match &u.target {
             RefTargetOid::Delete => continue,
             RefTargetOid::Symbolic(_) => {
-                if extract_blake3_pin_from_refname(&u.refname)?.is_some() {
-                    return Err(BoltError::policy(format!("pinned ref {} cannot target a symbolic ref", sanitize_for_tty(&u.refname))));
+                if extract_blake3_pin_from_refname(&u.refname).map_err(|e| (BoltError::from(e), Vec::new()))?.is_some() {
+                    return Err((BoltError::policy(format!("pinned ref {} cannot target a symbolic ref", sanitize_for_tty(&u.refname))), Vec::new()));
                 }
                 continue;
             }
             RefTargetOid::Object(oid) => *oid,
         };
-        verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, session, &mut warn)?;
+        let mut target = new_oid;
+        if let Err(err) =
+            verify_single_ref_with_target(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, session, &mut warn, Some(&mut target))
+        {
+            return Err((err, vec![target]));
+        }
     }
     Ok(())
 }

@@ -125,14 +125,14 @@ pub(crate) enum HookMerge {
 }
 
 impl Notebook {
-    pub(crate) fn merge_frontier(
+    pub(crate) fn merge_frontier_with_oids(
         path: &Path,
         observed: &[(ObjKind, GitOid, B3Digest)],
         prior: Option<Mark>,
         store_covered: impl FnOnce() -> bool,
-    ) -> Result<HookMerge, BoltError> {
+    ) -> Result<HookMerge, super::MergeFailure> {
         let single = Self::is_single_file_path(path);
-        let _lock = Self::write_lock(path, single)?;
+        let _lock = Self::write_lock(path, single).map_err(|e| super::MergeFailure::from_err(e.into()))?;
         let trail = if single { None } else { Trail::load(path) };
         if let Some(mark) = prior {
             let covered = match &trail {
@@ -143,14 +143,14 @@ impl Notebook {
                 return Ok(HookMerge::Recheck);
             }
         }
-        let merge = if observed.is_empty() { None } else { Some(Self::prepare_merge(path, single, observed, false)?) };
+        let merge = if observed.is_empty() { None } else { Some(Self::prepare_merge_with_oids(path, single, observed, false)?) };
         // Last check before acceptance, under the Notebook lock. Even a
         // replay racing with a new writer hasn't modified a shard yet.
         if !store_covered() {
             return Ok(HookMerge::Recheck);
         }
         let added = match merge {
-            Some(m) => m.save()?.0,
+            Some(m) => m.save().map_err(|e| super::MergeFailure::from_err(BoltError::policy(e)))?.0,
             None => 0,
         };
         Ok(HookMerge::Accepted(advance(path, single, trail, added)))

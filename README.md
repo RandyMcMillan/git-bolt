@@ -351,10 +351,11 @@ Every `git-bolt` command uses the same exit codes:
 | --- | --- | --- |
 | `0` | Verified | Proceed. |
 | `1` | Policy, missing-pin, or usage error | Read the message. For a routine Dependabot SHA bump, run `git bolt lock`. |
-| `2` | **A record or a stated digest disagrees with the bytes.** The first line says which: `YOUR NOTEBOOK AND THESE BYTES DISAGREE`, `A STATED DIGEST AND THESE BYTES DISAGREE` (a commit header, a tag, or a pin), `YOUR NOTEBOOK HOLDS TWO RECORDS FOR ONE GIT ID`, or `ONE GIT ID WAS READ AS TWO DIFFERENT OBJECTS IN THIS RUN`. | Stop the build. Keep the bytes and investigate before accepting the object. Damage, a mistaken or forged record, a tool bug, or an attack could each explain it; this alone does not show which. |
+| `2` | **A record or a stated digest disagrees with the bytes.** The first line says which: `YOUR NOTEBOOK AND THESE BYTES DISAGREE`, `A STATED DIGEST AND THESE BYTES DISAGREE` (a commit header, a tag, or a pin), `YOUR NOTEBOOK HOLDS TWO RECORDS FOR ONE GIT ID`, `ONE GIT ID WAS READ AS TWO DIFFERENT OBJECTS IN THIS RUN`, or `GIT'S COLLISION DETECTOR REFUSED THESE BYTES`. | Stop the build. Where raw bytes are in hand and writable, `git-bolt` saves them in `<notebook>/evidence/` before pointing to cleanup (record-only findings like `TWO RECORDS` have no bytes in hand). Damage, a mistaken or forged record, a tool bug, or an attack could each explain it; this alone does not show which. Search other clones with `git bolt evidence find <repo>...`. |
 | `3` | **One of `git-bolt`'s own files is damaged or cannot be read** (a Notebook file, for instance) | Run `git bolt doctor`; `git bolt doctor --repair` repairs a damaged Notebook file. This says nothing about your repository. |
+| `4` | **`PROOF OF A HASH COLLISION`** — two distinct Git objects in hand were hashed by Git in this run to the exact same Git ID | Keep both saved files in `<notebook>/evidence/` and verify independently with the printed `printf` / `sha1sum` (or `sha256sum`) / `cmp` commands. |
 
-An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats every non-zero code as failure. Exit `2` exists so that CI can alert on a disagreement separately from a routine Dependabot bump. No exit code here means proof of a hash collision: that takes two different byte strings in hand that hash to one Git ID, and `git-bolt` holds one byte string and one record.
+An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats every non-zero code as failure. Exit `2` exists so that CI can alert on a disagreement separately from a routine Dependabot bump; exit `4` is reserved exclusively for a verified collision proof produced from two distinct objects hashed by Git in one run.
 
 ## Scope and limits
 
@@ -393,6 +394,7 @@ An ordinary shell script (`if git bolt ...; then ... else ... fi`) treats every 
 | `git bolt check HEAD --json` | Cross-check the digests recorded for a commit and report how completely it is stamped. `--strict-v3` requires the new stamp. |
 | `git bolt status` | Show active hooks, Notebook, policy, lockfile, and repository status. |
 | `git bolt doctor` | Diagnose Git version, hooks, policy, and repository compatibility. `--repair` repairs a damaged Notebook file and keeps a backup of it. |
+| `git bolt evidence` | List raw objects and watched Git IDs saved in `<notebook>/evidence/`, or run `git bolt evidence find <repo>...` to search other clones for a second object under a watched Git ID. |
 
 The 1.x aliases `check`, `fsck`, `policy`, and `coverage` still work.
 

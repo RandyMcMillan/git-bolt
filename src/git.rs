@@ -821,6 +821,24 @@ impl GitRepo {
         self.batch = Some(proc);
         Ok(val)
     }
+
+    /// Stream an object of any [`ObjKind`] to `consumer`, passing the observed `(kind, size, reader)`.
+    pub(crate) fn stream_any_object_oid<T, E>(
+        &mut self,
+        oid: &GitOid,
+        map_store: impl Fn(StoreError) -> E,
+        consumer: impl FnOnce(ObjKind, u64, &mut dyn Read) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let (mut proc, kind, size) = self.begin_batch("contents", oid).map_err(&map_store)?;
+        let mut limited = proc.stdout.by_ref().take(size);
+        let val = consumer(kind, size, &mut limited)?;
+        if limited.limit() != 0 {
+            return Err(map_store(StoreError::failed("cat-file stream left unread bytes")));
+        }
+        proc.read_trailing_lf().map_err(&map_store)?;
+        self.batch = Some(proc);
+        Ok(val)
+    }
 }
 
 const MAX_BATCH_HEADER_BYTES: usize = 512;

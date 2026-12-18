@@ -12,8 +12,10 @@ pub mod policy;
 
 use crate::anchor::{AnchorDigestMode, verify_signed_anchor_tag_for_commit_typed};
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr};
-use crate::chain::{ChainError, ChainErrorKind, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
-use crate::git::{GitOid, GitRepo, ObjectFormat, TempDirGuard, resolve_real_git, scrubbed_git_cmd};
+use crate::chain::{ChainError, ChainErrorKind, compute_commit_tree_digest_oid, parse_commit_oid, peel_to_commit_oid, verify_commit_chain_oid};
+use crate::error::BoltError;
+use crate::evidence;
+use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, TempDirGuard, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::to_hex;
 use crate::notebook::{FileLock, atomic_write_new_file, refuse_symlink};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -108,16 +110,24 @@ pub struct PinVerifyReport {
 struct FetchedPin {
     commit_oid: GitOid,
     digest: B3Digest,
+    commit_raw: Option<Vec<u8>>,
+    tree_raw: Option<(GitOid, Vec<u8>)>,
     /// `Some(Ok(tag_label))` / `Some(Err(pin_err))` when signed-tag verification ran.
     tag_status: Option<Result<String, PinError>>,
 }
 
-#[derive(Default)]
-struct PinFetchCache(HashMap<(String, GitOid, PinScope), Result<FetchedPin, PinError>>);
+struct PinFetchCache {
+    map: HashMap<(String, GitOid, PinScope), Result<FetchedPin, PinError>>,
+    capture_raw: bool,
+}
 
 const MAX_PIN_FETCH_THREADS: usize = 6;
 
 impl PinFetchCache {
+    fn new(capture_raw: bool) -> Self {
+        Self { map: HashMap::new(), capture_raw }
+    }
+
     /// Prefetch distinct `(url, oid, scope)` targets in parallel (bounded to 6 worker threads)
     /// while preserving 100% deterministic per-task evaluation and collision precedence.
     fn prefetch(&mut self, requests: Vec<(String, GitOid, PinScope, bool)>) {
@@ -128,7 +138,7 @@ impl PinFetchCache {
         }
         let queue: Vec<((String, GitOid, PinScope), bool)> = merged
             .into_iter()
-            .filter(|(k, need_signed)| match self.0.get(k) {
+            .filter(|(k, need_signed)| match self.map.get(k) {
                 Some(Ok(hit)) => *need_signed && hit.tag_status.is_none(),
                 Some(Err(_)) => false,
                 None => true,
@@ -137,6 +147,7 @@ impl PinFetchCache {
         if queue.len() <= 1 {
             return;
         }
+        let capture_raw = self.capture_raw;
         let workers = queue.len().min(MAX_PIN_FETCH_THREADS);
         let work = std::sync::Mutex::new(std::collections::VecDeque::from(queue));
         let results: std::sync::Mutex<Vec<((String, GitOid, PinScope), Result<FetchedPin, PinError>)>> = std::sync::Mutex::new(Vec::new());
@@ -150,7 +161,7 @@ impl PinFetchCache {
                         let Some(((url, oid, scope), need_signed)) = next else {
                             break;
                         };
-                        let res = fetch_and_compute(&url, oid, scope, need_signed);
+                        let res = fetch_and_compute(&url, oid, scope, need_signed, capture_raw);
                         if let Ok(mut out) = results.lock() {
                             out.push(((url, oid, scope), res));
                         }
@@ -160,30 +171,30 @@ impl PinFetchCache {
         });
         if let Ok(done) = results.into_inner() {
             for (k, v) in done {
-                self.0.insert(k, v);
+                self.map.insert(k, v);
             }
         }
     }
 
     fn get_or_fetch(&mut self, url: &str, oid: GitOid, scope: PinScope, need_signed_tag: bool) -> Result<&FetchedPin, PinError> {
         let key = (url.to_owned(), oid, scope);
-        let need_fetch = match self.0.get(&key) {
+        let need_fetch = match self.map.get(&key) {
             Some(Ok(hit)) => need_signed_tag && hit.tag_status.is_none(),
             Some(Err(_)) => false,
             None => true,
         };
         if need_fetch {
-            let fetched = fetch_and_compute(url, oid, scope, need_signed_tag);
-            self.0.insert(key.clone(), fetched);
+            let fetched = fetch_and_compute(url, oid, scope, need_signed_tag, self.capture_raw);
+            self.map.insert(key.clone(), fetched);
         }
-        match self.0.get(&key).expect("just inserted or verified present") {
+        match self.map.get(&key).expect("just inserted or verified present") {
             Ok(hit) => Ok(hit),
             Err(e) => Err(e.clone()),
         }
     }
 
     fn unique_commits(&self) -> usize {
-        self.0.iter().filter_map(|((u, _, _), v)| v.as_ref().ok().map(|hit| (u.as_str(), hit.commit_oid))).collect::<BTreeSet<_>>().len()
+        self.map.iter().filter_map(|((u, _, _), v)| v.as_ref().ok().map(|hit| (u.as_str(), hit.commit_oid))).collect::<BTreeSet<_>>().len()
     }
 }
 
@@ -294,7 +305,7 @@ fn map_chain_err(safe_url: &str, oid_hex: &str, e: ChainError) -> PinError {
     if e.kind == ChainErrorKind::Mismatch { PinError::stated_digest(msg) } else { PinError::policy(msg) }
 }
 
-fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed_tag: bool) -> Result<FetchedPin, PinError> {
+fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed_tag: bool, capture_commit_raw: bool) -> Result<FetchedPin, PinError> {
     let real_git = resolve_real_git().map_err(PinError::policy)?;
     let tmp = TempDirGuard::create("pins-fetch").map_err(PinError::policy)?;
     init_bare_temp(&real_git, tmp.path(), oid.format()).map_err(PinError::policy)?;
@@ -342,11 +353,70 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
         }
     };
 
+    let commit_raw = if capture_commit_raw { repo.read_object_oid(&commit_oid).ok().map(|(_, raw)| raw) } else { None };
+    let tree_raw = if capture_commit_raw && scope == PinScope::Tree {
+        commit_raw
+            .as_ref()
+            .and_then(|raw| parse_commit_oid(raw.clone(), repo.object_format).ok())
+            .and_then(|parsed| repo.read_object_oid(&parsed.tree).ok().map(|(_, raw)| (parsed.tree, raw)))
+    } else {
+        None
+    };
     let tag_status = need_signed_tag.then(|| {
         verify_signed_anchor_tag_for_commit_typed(&mut repo, &commit_oid, anchor_mode)
             .map_err(|err| if err.is_disagreement() { PinError::stated_digest(err.message) } else { PinError::policy(err.message) })
     });
-    Ok(FetchedPin { commit_oid, digest, tag_status })
+    Ok(FetchedPin { commit_oid, digest, commit_raw, tree_raw, tag_status })
+}
+
+fn capture_pin_evidence(evidence_ctx: Option<(&Path, bool)>, hit: &FetchedPin, upgraded: &mut Vec<BoltError>) -> Option<String> {
+    let (ev_dir, read_only) = evidence_ctx?;
+    let real_git = match resolve_real_git() {
+        Ok(g) => g,
+        Err(e) => return Some(format!("evidence NOT saved for {}: {e}", hit.commit_oid.to_hex())),
+    };
+    let mut notes = Vec::new();
+    match hit.commit_raw.as_deref() {
+        Some(raw) => match evidence::capture_raw_object_bytes(ev_dir, &real_git, hit.commit_oid, ObjKind::Commit, raw, read_only) {
+            Ok(note) => notes.push(note),
+            Err(b) => upgraded.push(b),
+        },
+        None => notes.push(format!("evidence NOT saved for {}: raw commit bytes unavailable", hit.commit_oid.to_hex())),
+    }
+    if let Some((tree_oid, tree_bytes)) = hit.tree_raw.as_ref() {
+        match evidence::capture_raw_object_bytes(ev_dir, &real_git, *tree_oid, ObjKind::Tree, tree_bytes, read_only) {
+            Ok(note) => notes.push(note),
+            Err(b) => upgraded.push(b),
+        }
+    }
+    if notes.is_empty() { None } else { Some(notes.join("\n")) }
+}
+
+enum PinRunErr {
+    Pin(PinError),
+    Upgraded(BoltError),
+}
+
+impl From<PinError> for PinRunErr {
+    fn from(e: PinError) -> Self {
+        Self::Pin(e)
+    }
+}
+
+impl PinRunErr {
+    fn into_pin_without_evidence(self) -> PinError {
+        match self {
+            Self::Pin(e) => e,
+            Self::Upgraded(_) => unreachable!("evidence_ctx is None in legacy verify_pins/lock_pins"),
+        }
+    }
+
+    fn into_bolt(self) -> BoltError {
+        match self {
+            Self::Pin(e) => BoltError::from(e),
+            Self::Upgraded(b) => b,
+        }
+    }
 }
 
 /// Single-pass resolved policy summary shared identically by `verify_pins` and `lock_pins`.
@@ -437,6 +507,28 @@ pub fn verify_pins(
     lock_entries: &BTreeMap<(String, GitOid), LockEntry>,
     opts: &PinOptions,
 ) -> Result<PinVerifyReport, PinError> {
+    verify_pins_inner(workflow_files, layers, lock_entries, opts, None).map_err(PinRunErr::into_pin_without_evidence)
+}
+
+/// CLI-facing [`verify_pins`] taking an optional `(evidence_dir, read_only)` context and
+/// returning [`BoltError`] so a proved collision exits 4 directly without ever downgrading.
+pub fn verify_pins_bolt(
+    workflow_files: &[PathBuf],
+    layers: &[PolicyLayer],
+    lock_entries: &BTreeMap<(String, GitOid), LockEntry>,
+    opts: &PinOptions,
+    evidence_ctx: Option<(&Path, bool)>,
+) -> Result<PinVerifyReport, BoltError> {
+    verify_pins_inner(workflow_files, layers, lock_entries, opts, evidence_ctx).map_err(PinRunErr::into_bolt)
+}
+
+fn verify_pins_inner(
+    workflow_files: &[PathBuf],
+    layers: &[PolicyLayer],
+    lock_entries: &BTreeMap<(String, GitOid), LockEntry>,
+    opts: &PinOptions,
+    evidence_ctx: Option<(&Path, bool)>,
+) -> Result<PinVerifyReport, PinRunErr> {
     let mut wf_pins = Vec::new();
     for wf in workflow_files {
         wf_pins.extend(parse_workflow_file(wf).map_err(PinError::policy)?);
@@ -545,7 +637,7 @@ pub fn verify_pins(
         });
     }
 
-    let mut computed = PinFetchCache::default();
+    let mut computed = PinFetchCache::new(evidence_ctx.is_some());
     let prefetch_reqs: Vec<_> = tasks
         .iter()
         .flat_map(|t| {
@@ -564,6 +656,7 @@ pub fn verify_pins(
     let mut verified_lines: Vec<String> = Vec::new();
     let mut verified_logged: BTreeSet<(String, GitOid)> = BTreeSet::new();
     let mut verified = 0usize;
+    let mut upgraded: Vec<BoltError> = Vec::new();
 
     for task in tasks {
         let res: Result<(Option<B3Digest>, Vec<String>), PinError> = (|| {
@@ -575,14 +668,18 @@ pub fn verify_pins(
                 let lock_fetch = computed.get_or_fetch(&task.url, task.oid, lock_ent.scope, need_signed && lock_ent.scope == task.scope)?;
                 last_observed = Some(lock_fetch.digest);
                 if lock_fetch.digest != lock_ent.digest {
-                    return Err(PinError::stated_digest(format!(
+                    let mut msg = format!(
                         "`{}@{}` ({}): locked blake3:{}, fetched blake3:{}",
                         task.repo,
                         task.oid.to_hex(),
                         lock_ent.scope.as_str(),
                         to_hex(&lock_ent.digest),
                         to_hex(&lock_fetch.digest),
-                    )));
+                    );
+                    if let Some(note) = capture_pin_evidence(evidence_ctx, lock_fetch, &mut upgraded) {
+                        msg = format!("{msg}\n{note}");
+                    }
+                    return Err(PinError::stated_digest(msg));
                 }
                 verified_via.push(format!("pins.lock ({})", lock_ent.scope.as_str()));
             }
@@ -593,16 +690,19 @@ pub fn verify_pins(
                 match fetched.tag_status.as_ref() {
                     Some(Ok(lbl)) => verified_via.push(format!("tag {lbl} [{}]", task.signed_layers.join("+"))),
                     Some(Err(e)) => {
-                        return Err(PinError {
-                            kind: e.kind,
-                            message: format!(
-                                "[{}] SIGNED TAG VERIFICATION FAILED on `{}@{}`: {}",
-                                task.signed_layers.join("+"),
-                                task.repo,
-                                task.oid.to_hex(),
-                                e.message
-                            ),
-                        });
+                        let mut msg = format!(
+                            "[{}] SIGNED TAG VERIFICATION FAILED on `{}@{}`: {}",
+                            task.signed_layers.join("+"),
+                            task.repo,
+                            task.oid.to_hex(),
+                            e.message
+                        );
+                        if e.kind == PinFailureKind::StatedDigest
+                            && let Some(note) = capture_pin_evidence(evidence_ctx, fetched, &mut upgraded)
+                        {
+                            msg = format!("{msg}\n{note}");
+                        }
+                        return Err(PinError { kind: e.kind, message: msg });
                     }
                     None => {
                         return Err(PinError::policy(format!(
@@ -639,6 +739,12 @@ pub fn verify_pins(
         }
     }
 
+    if !upgraded.is_empty() {
+        if let Err(pin_err) = errors.finish() {
+            upgraded.push(BoltError::from(pin_err));
+        }
+        return Err(PinRunErr::Upgraded(BoltError::join(upgraded)));
+    }
     errors.finish()?;
 
     Ok(PinVerifyReport {
@@ -666,6 +772,30 @@ pub fn lock_pins(
     check_only: bool,
     opts: &PinOptions,
 ) -> Result<(usize, usize, usize), PinError> {
+    lock_pins_inner(workflow_files, layers, lockfile_path, check_only, opts, None).map_err(PinRunErr::into_pin_without_evidence)
+}
+
+/// CLI-facing [`lock_pins`] taking an optional `(evidence_dir, read_only)` context and
+/// returning [`BoltError`] so a proved collision exits 4 directly without ever downgrading.
+pub fn lock_pins_bolt(
+    workflow_files: &[PathBuf],
+    layers: &[PolicyLayer],
+    lockfile_path: &Path,
+    check_only: bool,
+    opts: &PinOptions,
+    evidence_ctx: Option<(&Path, bool)>,
+) -> Result<(usize, usize, usize), BoltError> {
+    lock_pins_inner(workflow_files, layers, lockfile_path, check_only, opts, evidence_ctx).map_err(PinRunErr::into_bolt)
+}
+
+fn lock_pins_inner(
+    workflow_files: &[PathBuf],
+    layers: &[PolicyLayer],
+    lockfile_path: &Path,
+    check_only: bool,
+    opts: &PinOptions,
+    evidence_ctx: Option<(&Path, bool)>,
+) -> Result<(usize, usize, usize), PinRunErr> {
     let parent = lockfile_path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = parent {
         refuse_symlink(dir).map_err(PinError::policy)?;
@@ -684,12 +814,12 @@ pub fn lock_pins(
     let existing = match fs::symlink_metadata(lockfile_path) {
         Ok(_) => parse_lockfile(lockfile_path).map_err(PinError::policy)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => return Err(PinError::policy(format!("stat {}: {e}", lockfile_path.display()))),
+        Err(e) => return Err(PinError::policy(format!("stat {}: {e}", lockfile_path.display())).into()),
     };
 
     let mut desired: BTreeMap<(String, GitOid), LockEntry> = BTreeMap::new();
     let mut workflow_repos: BTreeSet<String> = BTreeSet::new();
-    let mut computed = PinFetchCache::default();
+    let mut computed = PinFetchCache::new(evidence_ctx.is_some());
     let mut checked = 0usize;
 
     let effective_unlisted = opts.effective_unlisted(layers);
@@ -742,6 +872,7 @@ pub fn lock_pins(
     computed.prefetch(lock_prefetch);
 
     let mut lock_errors = ErrorCollector::default();
+    let mut upgraded: Vec<BoltError> = Vec::new();
     let lock_loc = lockfile_path.display().to_string();
     for (repo, oid, scope, url) in lock_plan {
         let key = (repo.clone(), oid);
@@ -757,11 +888,11 @@ pub fn lock_pins(
         let entry = LockEntry { scope, digest: fetched_digest };
         if let Some(&prev) = existing.get(&key) {
             // Always verify against the previously recorded scope even when upgrading scope!
-            let observed_prev = if prev.scope == entry.scope {
-                entry.digest
+            let (observed_prev, hit_for_ev) = if prev.scope == entry.scope {
+                (entry.digest, computed.get_or_fetch(&url, oid, scope, false).ok())
             } else {
                 match computed.get_or_fetch(&url, oid, prev.scope, false) {
-                    Ok(hit) => hit.digest,
+                    Ok(hit) => (hit.digest, Some(hit)),
                     Err(err) => {
                         lock_errors.push_verify(&repo, oid, lock_loc.clone(), err);
                         continue;
@@ -769,21 +900,22 @@ pub fn lock_pins(
                 }
             };
             if observed_prev != prev.digest {
-                lock_errors.push_verify(
-                    &repo,
-                    oid,
-                    lock_loc.clone(),
-                    PinError::stated_digest(format!(
-                        "refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",
-                        lockfile_path.display(),
-                        repo,
-                        oid.to_hex(),
-                        prev.scope.as_str(),
-                        to_hex(&prev.digest),
-                        prev.scope.as_str(),
-                        to_hex(&observed_prev),
-                    )),
+                let mut msg = format!(
+                    "refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",
+                    lockfile_path.display(),
+                    repo,
+                    oid.to_hex(),
+                    prev.scope.as_str(),
+                    to_hex(&prev.digest),
+                    prev.scope.as_str(),
+                    to_hex(&observed_prev),
                 );
+                if let Some(hit) = hit_for_ev
+                    && let Some(note) = capture_pin_evidence(evidence_ctx, hit, &mut upgraded)
+                {
+                    msg = format!("{msg}\n{note}");
+                }
+                lock_errors.push_verify(&repo, oid, lock_loc.clone(), PinError::stated_digest(msg));
                 continue;
             }
             if prev.scope == PinScope::Commit && entry.scope == PinScope::Tree {
@@ -803,6 +935,12 @@ pub fn lock_pins(
             }
         }
         desired.insert(key, entry);
+    }
+    if !upgraded.is_empty() {
+        if let Err(pin_err) = lock_errors.finish() {
+            upgraded.push(BoltError::from(pin_err));
+        }
+        return Err(PinRunErr::Upgraded(BoltError::join(upgraded)));
     }
     lock_errors.finish()?;
 

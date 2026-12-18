@@ -9,9 +9,11 @@
 
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr, split_header_body};
 use crate::chain::{ChainError, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
-use crate::error::BoltError;
+use crate::error::{BoltError, FailureKind};
+use crate::evidence;
 use crate::git::{GitOid, GitRepo, ObjKind};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
+use std::path::Path;
 
 /// Signed trailer line committing to the single-commit checkout tree (`b3_tree`).
 pub const BOLT_TREE_TRAILER_PREFIX: &str = "Bolt-Tree: blake3:";
@@ -729,6 +731,22 @@ pub fn verify_all_anchor_tags_in_session(
     allow_shallow: bool,
     session: &mut crate::chain::VerifySession,
 ) -> Result<usize, BoltError> {
+    verify_all_anchor_tags_in_session_with_evidence(repo, filter, verify_sig, require_carrying, allow_shallow, session, None, false)
+}
+
+/// Same as [`verify_all_anchor_tags_in_session`], additionally capturing disagreeing raw object
+/// bytes into `<notebook>/evidence/` on any `StatedDigest` failure when `evidence_notebook` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_all_anchor_tags_in_session_with_evidence(
+    repo: &mut GitRepo,
+    filter: TagFilter,
+    verify_sig: bool,
+    require_carrying: bool,
+    allow_shallow: bool,
+    session: &mut crate::chain::VerifySession,
+    evidence_notebook: Option<&Path>,
+    read_only: bool,
+) -> Result<usize, BoltError> {
     if !allow_shallow && repo.has_shallow_grafts() {
         return Err(BoltError::policy("repository is a shallow clone (unshallow first)"));
     }
@@ -762,7 +780,16 @@ pub fn verify_all_anchor_tags_in_session(
                 }
             }
         };
-        let _ = verify_anchor_tag_oid(repo, &refname, &tag_oid, preloaded, opts, Some(session))?;
+        if let Err(err) = verify_anchor_tag_oid(repo, &refname, &tag_oid, preloaded, opts, Some(session)) {
+            if let Some(nb_path) = evidence_notebook
+                && err.kind == FailureKind::StatedDigest
+            {
+                let target = peel_to_commit_oid(repo, &tag_oid).unwrap_or(tag_oid);
+                let oids = evidence::commit_and_root_tree_oids(repo, target);
+                return Err(evidence::capture_disagreeing_objects(repo, nb_path, err, &oids, read_only));
+            }
+            return Err(err);
+        }
         verified += 1;
     }
     Ok(verified)

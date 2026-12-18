@@ -161,6 +161,91 @@ CONTROLS = [
         'stated.extend(other.into_iter().map(|l| format!("also: {l}")));',
         "stated.extend(other);",
     ),
+    # Evidence store and collision proof core (#185 part 2).
+    (
+        "prove_accepts_identical_bytes",
+        "src/evidence.rs",
+        "if side_a.kind == side_b.kind && same_bytes {",
+        "if false && side_a.kind == side_b.kind && same_bytes {",
+    ),
+    (
+        "prove_accepts_different_git_ids",
+        "src/evidence.rs",
+        "if oid_a != oid_b {",
+        "if false && oid_a != oid_b {",
+    ),
+    (
+        "evidence_save_truncates_oversized_object",
+        "src/evidence.rs",
+        "if next > max_bytes {",
+        "if false && next > max_bytes {",
+    ),
+    (
+        "proof_exits_as_disagreement_not_4",
+        "src/error.rs",
+        "            Self::CollisionProof(_) => 4,",
+        "            Self::CollisionProof(_) => 2,",
+    ),
+    (
+        "detector_refusal_not_recognized",
+        "src/evidence.rs",
+        'lower.contains("sha1 collision found") || lower.contains("collision attack")',
+        "false && !lower.is_empty()",
+    ),
+    (
+        "notebook_disagreement_skips_evidence_save",
+        "src/notebook.rs",
+        "evidence::capture_disagreeing_objects(repo, notebook_path, f.err, &oids, read_only)",
+        "{ let _ = (repo, notebook_path, oids, read_only); f.err }",
+    ),
+    (
+        "unsaved_evidence_still_advises_pruning",
+        "src/evidence.rs",
+        "if !any_unsaved && any_saved {",
+        "if true || (!any_unsaved && any_saved) {",
+    ),
+    (
+        "watched_id_not_checked_on_scan",
+        "src/notebook.rs",
+        "evidence::check_watched_in_repo(repo, notebook_path, read_only)?;",
+        "let _ = (notebook_path, read_only);",
+    ),
+    (
+        "pin_disagreement_skips_evidence_save",
+        "src/pins/mod.rs",
+        "Some(raw) => match evidence::capture_raw_object_bytes(ev_dir, &real_git, hit.commit_oid, ObjKind::Commit, raw, read_only) {",
+        "Some(raw) => match Ok::<String, BoltError>({ let _ = (ev_dir, &real_git, hit.commit_oid, raw, read_only); String::new() }) {",
+    ),
+    (
+        "existing_corrupt_evidence_accepted_as_saved",
+        "src/evidence.rs",
+        "verify_existing_matches(dest, expected_len, expected_b3, max_bytes)?;",
+        "let _ = (dest, expected_len, expected_b3, max_bytes);",
+    ),
+    (
+        "truncated_batch_stream_published_as_evidence",
+        "src/evidence.rs",
+        "if let Some(exp) = expected_len\n        && total != exp",
+        "if let Some(exp) = expected_len\n        && false && total != exp",
+    ),
+    (
+        "post_hash_file_mutation_ignored",
+        "src/evidence.rs",
+        "if post_a.len != side_a.len || post_a.raw_blake3 != side_a.raw_blake3 {",
+        "if false && post_a.len != side_a.len {",
+    ),
+    (
+        "read_only_still_writes_evidence",
+        "src/evidence.rs",
+        'if read_only {\n            let reason = "read-only mode".to_owned();',
+        'if false && read_only {\n            let reason = "read-only mode".to_owned();',
+    ),
+    (
+        "find_skips_preexisting_evidence_pairs",
+        "src/evidence.rs",
+        "for i in 0..objs.len() {",
+        "for i in 0..0 {",
+    ),
     # `git bolt doctor --repair` (#181).
     (
         "repair_drops_a_conflicting_pair",

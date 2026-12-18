@@ -68,7 +68,7 @@ Rows are sharded by the first byte of `<git-oid>`, so lookups touch only the sha
 | Read-only hook (`git bolt enable`, Git 2.54+) on `git fetch`, `pull`, and `clone` | Every verified commit, tree, and blob in the arriving history, plus direct tree/blob refs, anchored tags, and carrying chains. |
 | `git bolt scan`, `git bolt fetch`, `git bolt verify` (any Git) | Every reachable commit, tree, and blob, plus `FETCH_HEAD` and direct tree/blob refs. |
 
-Rows are only ever added. If an object ID arrives with a different BLAKE3 digest—or reuses a recorded object ID under a different kind (`blob`, `tree`, or `commit`)—`git-bolt` writes nothing and exits `2`. The hook aborts the reference update; `git bolt fetch` restores the refs it moved.
+Rows are only ever added. If an object ID arrives with a different BLAKE3 digest—or reuses a recorded object ID under a different kind (`blob`, `tree`, or `commit`)—`git-bolt` writes nothing to the Notebook, saves the disagreeing raw object into `<notebook>/evidence/` (never overwriting or deleting existing evidence), and exits `2` (or `4` if Git hashes two distinct saved objects to the same Git ID). The hook aborts the reference update; `git bolt fetch` restores the refs it moved.
 
 Writers acquire a single kernel-released directory advisory lock on the Notebook, reload and verify every touched shard, and only write once every check passes. A record that disagrees with the bytes leaves the Notebook unchanged.
 

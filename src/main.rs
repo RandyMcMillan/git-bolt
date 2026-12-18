@@ -1,12 +1,13 @@
 use git_bolt::anchor::{
-    AnchorTagOptions, TagFilter, create_anchor_tag_typed, validate_tag_prefix, verify_all_anchor_tags_filtered, verify_all_anchor_tags_in_session,
+    AnchorTagOptions, TagFilter, create_anchor_tag_typed, validate_tag_prefix, verify_all_anchor_tags_in_session_with_evidence,
     verify_anchor_tag_with_options_typed,
 };
 use git_bolt::canonical::{ContextKeys, H3Digest};
 use git_bolt::chain::{
     CommitmentStatus, LinkStatus, VerifySession, compute_commit_tree_digest_oid, compute_commit_tree_v3_oid, peel_to_commit_oid, verify_commit_chain_oid,
 };
-use git_bolt::error::BoltError;
+use git_bolt::error::{BoltError, FailureKind};
+use git_bolt::evidence;
 use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
@@ -18,7 +19,7 @@ use git_bolt::hooks::{
 use git_bolt::notebook::{Notebook, parse_fetch_head_oids, scan_repo_to_path_in_session, scan_repo_to_path_typed};
 use git_bolt::pins::{
     DEFAULT_LOCKFILE_REL, DEFAULT_POLICY_REL, LockEntry, PinOptions, PinVerifyReport, PolicyLayer, UnlistedPolicy, collect_workflow_files,
-    default_user_policy_path, lock_pins, parse_lockfile, parse_policy_file, verify_pins,
+    default_user_policy_path, lock_pins_bolt, parse_lockfile, parse_policy_file, verify_pins_bolt,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -41,11 +42,17 @@ Commands:
   git bolt check [<rev>] [--strict-v3]  inspect named tree and parent observations
   git bolt status [--json]              show active hooks, notebook, policy, and lockfile summary
   git bolt doctor [--json | --repair]   diagnose Git version, hooks, policy, and repo compatibility
+  git bolt evidence [list|find <repo>…] list saved evidence or search repositories for a watched ID
 
 Exit codes: 0 = verified, 1 = missing pin / policy / usage error, 2 = a record or a stated digest disagrees with the bytes,
-            3 = one of git-bolt's own files is damaged or cannot be read.
-Run `git bolt help <command>` (or `git bolt <command> --help`) for options.
+            3 = one of git-bolt's own files is damaged or cannot be read,
 ";
+
+const USAGE_TAIL: &str = "Run `git bolt help <command>` (or `git bolt <command> --help`) for options.\n";
+
+fn print_usage() {
+    print!("{USAGE}{}{USAGE_TAIL}", evidence::EXIT_4_USAGE_LINE);
+}
 
 type CliResult = Result<(), BoltError>;
 
@@ -77,6 +84,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "doctor" => {
             "usage: git bolt doctor [--json | --repair]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n\n--repair  Repair each Notebook file that does not load: copy it unchanged to `<file>.damaged-N` beside it, then\n          rewrite it with every record that still parses. A file that cannot be read, or that holds a Git ID\n          under two records, is reported and left as it is.\n"
         }
+        "evidence" => evidence::EVIDENCE_HELP,
         "check" => "usage: git bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n",
         "verify history" => {
             "usage:\n  git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
@@ -105,12 +113,12 @@ fn main() -> ExitCode {
         }
     }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        print!("{USAGE}");
+        print_usage();
         return ExitCode::SUCCESS;
     }
     if args[0] == "help" {
         if args.len() == 1 {
-            print!("{USAGE}");
+            print_usage();
             return ExitCode::SUCCESS;
         }
         let target = args[1..].join(" ");
@@ -118,7 +126,7 @@ fn main() -> ExitCode {
             print!("{help}");
             return ExitCode::SUCCESS;
         }
-        eprintln!("git-bolt: error: unknown subcommand {target:?}\n\n{USAGE}");
+        eprintln!("git-bolt: error: unknown subcommand {target:?}\n\n{USAGE}{}{USAGE_TAIL}", evidence::EXIT_4_USAGE_LINE);
         return ExitCode::from(1);
     }
 
@@ -137,6 +145,7 @@ fn main() -> ExitCode {
         "id" => cmd_id(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
+        "evidence" => cmd_evidence(&args[1..]),
         "check" => cmd_verify_history(&args[1..], "check"),
         "fsck" => cmd_fsck(&args[1..]),
         "policy" => cmd_policy(&args[1..]),
@@ -145,7 +154,7 @@ fn main() -> ExitCode {
             println!("git-bolt {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }),
-        other => Err(BoltError::policy(format!("unknown subcommand {other:?}\n\n{USAGE}"))),
+        other => Err(BoltError::policy(format!("unknown subcommand {other:?}\n\n{USAGE}{}{USAGE_TAIL}", evidence::EXIT_4_USAGE_LINE))),
     };
 
     match res {
@@ -210,7 +219,16 @@ fn verify_tags_then_scan(
     // rejected by a signed anchor tag never poison the local notebook, sharing one VerifySession
     // so multi-tag repos run in O(tags + commits) instead of O(tags * commits).
     let mut session = VerifySession::new(allow_shallow);
-    let tags = verify_all_anchor_tags_in_session(repo, TagFilter::Anchored, verify_sig, false, allow_shallow, &mut session)?;
+    let tags = verify_all_anchor_tags_in_session_with_evidence(
+        repo,
+        TagFilter::Anchored,
+        verify_sig,
+        false,
+        allow_shallow,
+        &mut session,
+        Some(notebook_path),
+        read_only,
+    )?;
     let scan = scan_repo_to_path_in_session(repo, notebook_path, allow_shallow, read_only, session)?;
     Ok((scan, tags))
 }
@@ -224,6 +242,46 @@ fn format_scan_tag_summary(scan: &git_bolt::notebook::ScanReport, tags: usize) -
 
 fn resolve_notebook_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     explicit.map_or_else(Notebook::default_path, Ok)
+}
+
+fn default_evidence_notebook() -> Option<PathBuf> {
+    if env::var("GIT_BOLT_NO_NOTEBOOK").ok().as_deref() == Some("1") {
+        return None;
+    }
+    Notebook::default_path().ok()
+}
+
+fn capture_stated_for_oid(repo: &mut GitRepo, oid: GitOid, err: BoltError) -> BoltError {
+    if err.kind != FailureKind::StatedDigest {
+        return err;
+    }
+    let Some(nb_path) = default_evidence_notebook() else {
+        return err;
+    };
+    let oids = evidence::commit_and_root_tree_oids(repo, oid);
+    evidence::capture_disagreeing_objects(repo, &nb_path, err, &oids, false)
+}
+
+fn capture_stated_for_rev(repo: &mut GitRepo, rev: &str, err: BoltError) -> BoltError {
+    if err.kind != FailureKind::StatedDigest {
+        return err;
+    }
+    let Some(nb_path) = default_evidence_notebook() else {
+        return err;
+    };
+    let oids = match repo.rev_parse_oid(rev) {
+        Ok(oid) => {
+            let target = peel_to_commit_oid(repo, &oid).unwrap_or(oid);
+            evidence::commit_and_root_tree_oids(repo, target)
+        }
+        Err(_) => Vec::new(),
+    };
+    evidence::capture_disagreeing_objects(repo, &nb_path, err, &oids, false)
+}
+
+fn capture_stated_for_tag(repo: &mut GitRepo, tag: &str, err: BoltError) -> BoltError {
+    let bare = tag.strip_prefix("refs/tags/").unwrap_or(tag);
+    capture_stated_for_rev(repo, &format!("refs/tags/{bare}"), err)
 }
 
 fn parse_remote_map_arg(raw: &str) -> Result<(String, String), String> {
@@ -321,8 +379,14 @@ impl PinCliArgs {
         }
     }
 
-    fn verify_and_print(&self, wf: &[PathBuf], layers: &[PolicyLayer], locks: &BTreeMap<(String, GitOid), LockEntry>) -> Result<PinVerifyReport, BoltError> {
-        let report = verify_pins(wf, layers, locks, &self.opts)?;
+    fn verify_and_print(
+        &self,
+        wf: &[PathBuf],
+        layers: &[PolicyLayer],
+        locks: &BTreeMap<(String, GitOid), LockEntry>,
+        evidence_ctx: Option<(&Path, bool)>,
+    ) -> Result<PinVerifyReport, BoltError> {
+        let report = verify_pins_bolt(wf, layers, locks, &self.opts, evidence_ctx)?;
         for line in &report.verified_lines {
             println!("{line}");
         }
@@ -551,7 +615,8 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
         if !configured {
             if wf_files.is_empty() { "0 pin files".to_owned() } else { "pins not configured (no .bolt/policy or .bolt/pins.lock)".to_owned() }
         } else {
-            let pr = pin_args.verify_and_print(&wf_files, &layers, &locks.unwrap_or_default())?;
+            let ev_dir = evidence::evidence_dir_for_notebook(&path);
+            let pr = pin_args.verify_and_print(&wf_files, &layers, &locks.unwrap_or_default(), Some((&ev_dir, read_only)))?;
             format!("{} pin(s) verified", pr.pins_verified)
         }
     };
@@ -572,6 +637,7 @@ fn cmd_verify_pins(args: &[String]) -> CliResult {
             other => paths.push(PathBuf::from(other)),
         }
     }
+    let ev_dir = default_evidence_notebook().map(|p| evidence::evidence_dir_for_notebook(&p));
     let root = repo_worktree_root();
     let wf_files = discover_workflows(&root, &paths)?;
     let layers = pin_args.load_policy(&root)?;
@@ -579,7 +645,7 @@ fn cmd_verify_pins(args: &[String]) -> CliResult {
     if wf_files.is_empty() && locks.is_empty() {
         return Err("no workflow files or `.bolt/pins.lock` found".into());
     }
-    let report = pin_args.verify_and_print(&wf_files, &layers, &locks)?;
+    let report = pin_args.verify_and_print(&wf_files, &layers, &locks, ev_dir.as_deref().map(|d| (d, false)))?;
     println!(
         "git-bolt verify pins: {} file(s) scanned, {} pin(s) verified ({} skipped unlisted, {} unique remote commit(s) checked)",
         report.files_scanned, report.pins_verified, report.pins_skipped_unlisted, report.unique_commits_checked
@@ -611,7 +677,8 @@ fn cmd_verify_tag(args: &[String]) -> CliResult {
     }
     let name = tag.ok_or("usage: git bolt verify tag <name> [--allow-unsigned] [--tree-only] [--strict] [--no-shallow]")?;
     let mut repo = GitRepo::open(None)?;
-    let v = verify_anchor_tag_with_options_typed(&mut repo, &name, !allow_unsigned, tree_only, strict, !no_shallow)?;
+    let v = verify_anchor_tag_with_options_typed(&mut repo, &name, !allow_unsigned, tree_only, strict, !no_shallow)
+        .map_err(|e| capture_stated_for_tag(&mut repo, &name, e))?;
     let sig_note = match (&v.signer, v.signature_verified) {
         (Some(s), true) => format!(", sig verified: {s}"),
         (None, true) => ", sig verified".to_owned(),
@@ -674,11 +741,12 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     }
     let mut repo = GitRepo::open(None)?;
     let target = rev.unwrap_or("HEAD");
-    let (report, links) = inspect_revision_links_typed(&mut repo, target, expected.as_ref(), expected_v3.as_ref(), no_shallow, verify_submodules)?;
+    let (report, links) = inspect_revision_links_typed(&mut repo, target, expected.as_ref(), expected_v3.as_ref(), no_shallow, verify_submodules)
+        .map_err(|e| capture_stated_for_rev(&mut repo, target, e))?;
     if json {
         println!("{}", format_inspection_json(&report, links.as_ref()));
     }
-    check_commitment_status(&report.status)?;
+    check_commitment_status(&report.status).map_err(|e| capture_stated_for_oid(&mut repo, report.commit_oid, e))?;
     if strict && links.as_ref().is_some_and(|l| l.status() == LinkStatus::Partial) {
         return Err("current v3 record has incomplete coverage (shallow ancestry or ambiguous context)".into());
     }
@@ -745,7 +813,8 @@ fn cmd_lock(args: &[String]) -> CliResult {
     }
     let layers = pin_args.load_policy(&root)?;
     let lf = pin_args.lockfile.unwrap_or_else(|| repo_rel_path(&root, Path::new(DEFAULT_LOCKFILE_REL)));
-    let (checked, added, pruned) = lock_pins(&wf_files, &layers, &lf, check_only, &pin_args.opts)?;
+    let ev_dir = default_evidence_notebook().map(|p| evidence::evidence_dir_for_notebook(&p));
+    let (checked, added, pruned) = lock_pins_bolt(&wf_files, &layers, &lf, check_only, &pin_args.opts, ev_dir.as_deref().map(|d| (d, false)))?;
     if check_only {
         if added > 0 || pruned > 0 {
             return Err(format!("{} is out of date (+{added} new, -{pruned} stale; run `git bolt lock`)", lf.display()).into());
@@ -1057,6 +1126,51 @@ fn cmd_doctor(args: &[String]) -> CliResult {
     })
 }
 
+fn cmd_evidence(args: &[String]) -> CliResult {
+    let mut sub = "list";
+    let mut rest = args;
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "-h" | "--help" => return print_help("evidence"),
+            "list" | "find" => {
+                sub = first;
+                rest = &args[1..];
+            }
+            _ => {}
+        }
+    }
+
+    let mut nb_path: Option<PathBuf> = None;
+    let mut repos: Vec<PathBuf> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return print_help("evidence"),
+            "--notebook" => nb_path = Some(PathBuf::from(it.next().ok_or("--notebook requires a path")?)),
+            other if other.starts_with('-') => return Err(format!("unknown option for evidence {sub}: {other}").into()),
+            other if sub == "find" => repos.push(PathBuf::from(other)),
+            other => return Err(format!("unknown argument for evidence {sub}: {other} (try `git bolt evidence find <repo>...`)").into()),
+        }
+    }
+
+    let path = resolve_notebook_path(nb_path)?;
+    match sub {
+        "list" => {
+            println!("{}", evidence::format_evidence_list(&path)?);
+            Ok(())
+        }
+        "find" => {
+            if repos.is_empty() {
+                return Err("usage: git bolt evidence find [--notebook <path>] <repo>...".into());
+            }
+            let report = evidence::find_in_repos(&path, &repos)?;
+            println!("{}", evidence::format_find_summary(&report));
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn cmd_tag(args: &[String]) -> CliResult {
     enum TagMode {
         Create,
@@ -1126,14 +1240,17 @@ fn cmd_tag(args: &[String]) -> CliResult {
     let mut repo = GitRepo::open(None)?;
     match mode {
         TagMode::VerifyOne(t) => {
-            let v = verify_anchor_tag_with_options_typed(&mut repo, &t, verify_sig, false, strict, false)?;
+            let v =
+                verify_anchor_tag_with_options_typed(&mut repo, &t, verify_sig, false, strict, false).map_err(|e| capture_stated_for_tag(&mut repo, &t, e))?;
             let sig_note = if v.signature_verified { ", sig verified" } else { "" };
             let scope = v.displayed_scope();
             println!("OK {} ({scope}:blake3:{}{sig_note})", v.tag, to_hex(&v.digest));
         }
         TagMode::VerifyAll => {
             let filter = if only_digest_bound { TagFilter::DigestBoundOnly } else { TagFilter::All };
-            let count = verify_all_anchor_tags_filtered(&mut repo, filter, verify_sig, strict, false)?;
+            let mut session = VerifySession::new(false);
+            let nb = default_evidence_notebook();
+            let count = verify_all_anchor_tags_in_session_with_evidence(&mut repo, filter, verify_sig, strict, false, &mut session, nb.as_deref(), false)?;
             println!("OK: verified {count} anchored tag(s).");
         }
         TagMode::Format => {

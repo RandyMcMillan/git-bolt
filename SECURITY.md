@@ -43,17 +43,30 @@ Every mismatch below fails closed with exit code `2`.
 - **Ephemeral `--depth=1` pin fetches:** `git bolt verify pins` and `git bolt lock` fetch into exclusive `0700` BLAKE3-randomized temporary directories removed automatically when done. No mirror persists between runs.
 - **Memory-only explicit checks & bounded reads:** Explicit audit commands (`verify`, `scan`, `id`, `check`, `fsck`, `coverage`) hash raw objects in memory without reading local hook checkpoints. Hook paths use a strictly local, BLAKE3-checksummed checkpoint catalog (`<common_dir>/bolt-frontier`) bound to validated object-store files and Notebook continuity, falling back to uniquely located blobs (`<common_dir>/bolt-cache`) when the store cannot be sealed (`GIT_BOLT_NO_CACHE=1` disables both), and replaying cold whenever an unresolved v3 observation could name an object behind a checkpoint. Metadata reads (`tree`, `commit`, `tag`, `FETCH_HEAD`) and hook stdin are capped at 64 MiB; Notebook reads stream line-by-line up to 256 MiB.
 
-## Clearing objects from a rejected fetch
+## Saving evidence, then clearing objects from a rejected fetch
 
 Both stock `git fetch` (under the hook) and `git bolt fetch` write received objects into `.git/objects` before verification fails. Although the hook aborts the ref update and `git bolt fetch` restores moved refs, those received objects stay dangling in `.git/objects` because Git has no object quarantine for `git fetch`.
 
-If a malicious mirror served a colliding object under an honest SHA-1 you did not already hold, a later fetch from an honest remote would reuse that dangling local object until you clear it:
+**Save first, then clear:**
+
+1. At the moment of a disagreement where raw object bytes are in hand (in hooks, `scan`, `fetch`, `verify`, `check`, `verify tag`, and `verify pins`), `git-bolt` copies each disagreeing raw Git object whole into `<notebook>/evidence/` (or `<file>.evidence/` for a single-file Notebook), mode `0700` / `0600`, named `<format>-<git-id>-<kind>-<raw-blake3>`. Files in `evidence/` are never overwritten, truncated, or deleted by any command (record-only findings such as `YOUR NOTEBOOK HOLDS TWO RECORDS FOR ONE GIT ID` have no bytes in hand).
+   - **Scope of automatic saves:** Notebook disagreements save every exact disagreeing commit, tree, or blob object. Stated-digest disagreements (`Bolt-Tree`, `Bolt-Commit`, `+blake3-` refname, commit headers, and workflow pins) save the target commit and its root tree (for ephemeral pin fetches or deep ancestry mismatches, deeper subtrees and blobs are not persisted into `evidence/`; clone the repository or avoid pruning `.git/objects` if you need them). In `--read-only` mode, `git-bolt` never writes to `evidence/`, while still comparing against any already-saved objects so exit `4` can fire.
+2. If an object cannot be saved whole (for example, disk full, read-only directory, or exceeding the 256 MiB per-object limit), `git-bolt` prints `evidence NOT saved` and warns you **not** to prune `.git/objects` until you have copied the object elsewhere.
+3. Once the evidence file path is printed and you have inspected it, if a malicious mirror served a colliding object under an honest SHA-1 you did not already hold, a later fetch from an honest remote would reuse that dangling local object until you clear it:
 
 ```sh
 git gc --prune=now --no-cruft
 ```
 
 Warning: `git gc --prune=now --no-cruft` prunes **all** unreachable objects in the repository, not only those from the rejected fetch (including any unreachable stashes or commits you were keeping outside reflogs). If the repository has `.keep` packs or you want to be certain nothing lingers, discard the clone and re-clone from an honest remote.
+
+To look for a second distinct object under any saved or watched Git ID in other clones on your machine, run:
+
+```sh
+git bolt evidence find /path/to/repo1 /path/to/repo2
+```
+
+If Git hashes two distinct objects to the same Git ID in one run, `git-bolt` exits `4` with `PROOF OF A HASH COLLISION` and prints standalone `printf` + `sha1sum`/`sha256sum` + `cmp` commands so anyone can verify the proof without `git-bolt` or Git.
 
 ## Commitment scope and author authentication
 

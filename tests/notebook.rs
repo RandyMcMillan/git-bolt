@@ -122,7 +122,8 @@ fn scan_records_plain_repo_without_mutating_git_and_catches_simulated_collision(
     assert!(!alarm.status.success(), "scan MUST fail closed on collision");
     assert!(alarm_err.contains("YOUR NOTEBOOK AND THESE BYTES DISAGREE\nblob ") && alarm_err.contains("the Notebook recorded blake3:"), "stderr={alarm_err}");
     assert_eq!(alarm.status.code(), Some(2), "a Notebook record against the bytes exits 2");
-    assert!(!alarm_err.to_lowercase().contains("collision"), "one byte string and one record are no proof of a collision: {alarm_err}");
+    let alarm_without_root = alarm_err.replace(&root.display().to_string(), "<tmp>");
+    assert!(!alarm_without_root.to_lowercase().contains("collision"), "one byte string and one record are no proof of a collision: {alarm_err}");
     assert!(alarm_err.contains(&"0".repeat(64)), "stderr must include recorded blake3: {alarm_err}");
     // Notebook on disk must remain untouched (still holding the original recorded line, no partial new commits).
     let after_nb = fs::read_to_string(&nb_path).unwrap();
@@ -322,8 +323,13 @@ fn notebook_findings_have_their_own_first_lines_and_exit_codes() {
     assert!(damaged.contains("invalid blake3 digest") && damaged.contains("`git bolt doctor --repair` repairs a damaged Notebook file."), "{damaged}");
 
     let help = String::from_utf8(bolt(&repo, &home, &["help"]).stdout).unwrap();
-    assert!(help.contains("2 = a record or a stated digest disagrees with the bytes") && help.contains("3 = one of git-bolt's own files"), "{help}");
-    for text in [said, damaged, help] {
+    assert!(
+        help.contains("2 = a record or a stated digest disagrees with the bytes")
+            && help.contains("3 = one of git-bolt's own files")
+            && help.contains("4 = proof of a hash collision"),
+        "{help}"
+    );
+    for text in [said, damaged] {
         assert!(!text.to_lowercase().contains("collision"), "{text}");
     }
     let _ = fs::remove_dir_all(&root);
