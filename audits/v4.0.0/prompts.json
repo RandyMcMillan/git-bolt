@@ -1,0 +1,190 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v4.0.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v3.0.0+blake3-36648df6dc0daa8f540f86bad730bc8e66c960f3f7314a5959f8202a3a6ce520",
+  "candidate_commit": "6c85a5099f9cab2e9dafd2b8fd2aa4f753214387",
+  "candidate_bolt_id": "bd29761926ede37c5d991810da6cdbbbccca92df409df055dae14f22c721299b",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p1-evidence-error",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/evidence.rs",
+        "src/error.rs"
+      ],
+      "bytes": 110403,
+      "lines": 2343,
+      "sha256": "6d7e592b8ab87fafff63deb953d7e6e9b8c37115d2db2a65eea6e035a89684d0",
+      "blake3": "b6a3e5be684d7b39cde3e002835b80d454f7afc30180a53d0bfc58269c27bf1f"
+    },
+    {
+      "name": "p2-notebook-fsutil-doctor",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/fsutil.rs",
+        "src/notebook.rs",
+        "src/notebook/continuity.rs",
+        "src/hooks/doctor.rs"
+      ],
+      "bytes": 111924,
+      "lines": 2321,
+      "sha256": "04441dba5874dcfce4fd891c58b3b173ffa4f255b16992e93341454a594c8567",
+      "blake3": "ef78e6c92c3e0ed95fb01dec825723185f4b594632f2f5887569c5d38c636ac6"
+    },
+    {
+      "name": "p3-hooks-anchor",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/lib.rs",
+        "src/hooks/mod.rs",
+        "src/hooks/events.rs",
+        "src/hooks/inspect.rs",
+        "src/anchor.rs",
+        "src/error.rs"
+      ],
+      "bytes": 111275,
+      "lines": 2339,
+      "sha256": "2b50a762e92f6e3e0c024995e2a90b4842e95794906496dbe752d0bbc3e0805d",
+      "blake3": "5384e556a8d10f5027fb35b59966a304aa4347b637a19f6768abd74b82086a74"
+    },
+    {
+      "name": "p4-cli-install-release",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/main.rs",
+        "install.sh",
+        ".github/workflows/release-artifacts.yml",
+        "src/error.rs"
+      ],
+      "bytes": 98478,
+      "lines": 2062,
+      "sha256": "f142316039c84ae4dbcf6ce49b50eab4695c377f96e51d1623c5b2e883ef5410",
+      "blake3": "d9c5e9eef9de73607f8fdac4577b31e1a70118c8309cca3b299f34e54ce22f0c"
+    },
+    {
+      "name": "p5-pins-spec",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC.md",
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ],
+      "bytes": 118960,
+      "lines": 1991,
+      "sha256": "ce3eda38ba8b09ca84f03d6e0101544fab755f542c40315119c138c0cc2ef7d8",
+      "blake3": "29e285d559fd4cabc848761c389d423ce746392219fa9cf0c9eb02cfce0120da"
+    },
+    {
+      "name": "p6-v3-links-parse-stamp",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC-v3.md",
+        "lean/GitBolt/Links.lean",
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/chain/links.rs",
+        "src/chain/stamp.rs"
+      ],
+      "bytes": 102187,
+      "lines": 1940,
+      "sha256": "397f2377098155be04eb2a7f6adaaa3863adc0765fd21144d5141a0c65b53ca5",
+      "blake3": "fa9854e06d8c948fbf13231511c82b1e045bd28edfe6a8ab3679cbdad1ca3e28"
+    },
+    {
+      "name": "p7-verifier-walk-hash",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC-v3.md",
+        "src/chain/hash.rs",
+        "src/chain/verify.rs",
+        "src/chain/verify/walk.rs"
+      ],
+      "bytes": 104096,
+      "lines": 1860,
+      "sha256": "a26e515055aca148e7cb6d5cae820db173a790e724ec722ebfd8b75b1d944960",
+      "blake3": "492f9eb377eb2f6cf32aa3f197a53a7269e8d5fad09f471bcb4a8c2ecb387a62"
+    },
+    {
+      "name": "p8-frontier-cache",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/chain/cache.rs",
+        "src/cache.rs",
+        "src/cache/frontier.rs",
+        "src/cache/catalog.rs",
+        "src/cache/copies.rs"
+      ],
+      "bytes": 114007,
+      "lines": 2731,
+      "sha256": "1ad849a312c20429321fc83baae13e09cd5d6292c04112c349144cca3dea90ca",
+      "blake3": "e7478944b963727481c83d2a2f65b2c4978a734e36ad8ba81a8f56276b913d2f"
+    },
+    {
+      "name": "p9-git-sign-lean-frontier",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/git.rs",
+        "src/git/temp.rs",
+        "src/sign.rs",
+        "lean/GitBolt/Frontier.lean"
+      ],
+      "bytes": 99113,
+      "lines": 2159,
+      "sha256": "f073c5184f8b09f50260d600f76dea181f7c35b3fa5abd63a948dd5ffd53b99e",
+      "blake3": "645a10516790bf72a6907cbf36d627e5e921363f8772695dd60b8ff8736d51b8"
+    }
+  ]
+}
