@@ -30,7 +30,7 @@ use std::thread;
 
 /// Maximum size of a single raw Git object saved as evidence or hashed for proof (256 MiB).
 pub const MAX_EVIDENCE_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_WATCH_NOTE_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_WATCH_NOTE_BYTES: u64 = 64 * 1024;
 const MAX_GIT_DIAG_BYTES: u64 = 64 * 1024;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
 
@@ -401,6 +401,44 @@ pub fn save_watch_note(evidence_dir: &Path, oid: GitOid, note: &str) -> Result<S
     let note_b3 = raw_b3_hash(note.as_bytes());
     let dest = evidence_dir.join(watch_filename(oid, &note_b3));
     let is_new = place_without_overwrite(evidence_dir, &tmp_path, &dest, note.len() as u64, &note_b3, MAX_WATCH_NOTE_BYTES)?;
+    Ok(if is_new { SaveOutcome::Saved(dest) } else { SaveOutcome::AlreadySaved(dest) })
+}
+
+/// Sanitize a Notebook file name for inclusion in an `evidence/` snapshot filename.
+fn sanitize_snapshot_label(shard_name: &str) -> String {
+    let mut out = String::with_capacity(shard_name.len().min(64));
+    for c in shard_name.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_start_matches('.');
+    if trimmed.is_empty() { "notebook".to_owned() } else { trimmed.to_owned() }
+}
+
+/// Copy a conflicting Notebook file's raw bytes, unchanged, into `evidence/` without ever
+/// overwriting an existing file. Content-addressed by BLAKE3 so repeat snapshots with identical
+/// bytes are idempotent and distinct snapshots coexist safely.
+pub fn save_notebook_snapshot(evidence_dir: &Path, shard_name: &str, raw: &[u8]) -> Result<SaveOutcome<PathBuf>, String> {
+    if raw.len() as u64 > MAX_EVIDENCE_OBJECT_BYTES {
+        return Err(format!("notebook snapshot exceeds {MAX_EVIDENCE_OBJECT_BYTES}-byte evidence size limit"));
+    }
+    prepare_evidence_dir(evidence_dir)?;
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(evidence_dir, "notebook", true)?;
+    let _guard = TempFileGuard(Some(tmp_path.clone()));
+    tmp_file.write_all(raw).map_err(|e| format!("write notebook snapshot {}: {e}", tmp_path.display()))?;
+    tmp_file.flush().and_then(|()| tmp_file.sync_all()).map_err(|e| format!("sync notebook snapshot {}: {e}", tmp_path.display()))?;
+    drop(tmp_file);
+
+    let raw_b3 = raw_b3_hash(raw);
+    let label = sanitize_snapshot_label(shard_name);
+    let dest = evidence_dir.join(format!("notebook-{label}-{}", to_hex(&raw_b3)));
+    let is_new = place_without_overwrite(evidence_dir, &tmp_path, &dest, raw.len() as u64, &raw_b3, MAX_EVIDENCE_OBJECT_BYTES)?;
     Ok(if is_new { SaveOutcome::Saved(dest) } else { SaveOutcome::AlreadySaved(dest) })
 }
 
@@ -1536,6 +1574,17 @@ mod tests {
         fs::write(&note_path, b"tampered").unwrap();
         assert!(save_watch_note(&ev, watched_only, "set aside conflict\n").unwrap_err().contains("does not match expected digest"));
         fs::write(&note_path, b"set aside conflict\n").unwrap();
+
+        // Notebook snapshot saving (#184) preserves exact bytes without overwriting and stays invisible to EvidenceIndex.
+        let snap_bytes = b"# git-bolt-notebook-v1\nblob\t1111\taaaa\n";
+        let snap1 = save_notebook_snapshot(&ev, "04.tsv", snap_bytes).unwrap();
+        assert!(snap1.is_new());
+        let snap_path = snap1.into_inner();
+        assert_eq!(fs::read(&snap_path).unwrap(), snap_bytes);
+        assert!(!save_notebook_snapshot(&ev, "04.tsv", snap_bytes).unwrap().is_new());
+        fs::write(&snap_path, b"tampered snapshot\n").unwrap();
+        assert!(save_notebook_snapshot(&ev, "04.tsv", snap_bytes).unwrap_err().contains("does not match expected digest"));
+        fs::write(&snap_path, snap_bytes).unwrap();
 
         fs::write(ev.join("ab.tsv.damaged-1"), b"backup shard").unwrap();
         fs::write(ev.join(".stray-temp"), b"ignore").unwrap();

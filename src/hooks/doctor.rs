@@ -75,6 +75,13 @@ impl DoctorReport {
 /// each. `ok` is false where a file was left as it was (unreadable, or holding a Git ID
 /// under two records) or the Notebook could not be looked at.
 pub fn doctor_repair() -> DoctorReport {
+    doctor_repair_options(false)
+}
+
+/// `git bolt doctor --repair [--set-aside-conflicts]`: repair damaged Notebook files, and
+/// when `set_aside_conflicts` is true, move conflicting shards' snapshots and watch notes into
+/// `evidence/` before rewriting active shards with only the non-conflicting records.
+pub fn doctor_repair_options(set_aside_conflicts: bool) -> DoctorReport {
     use crate::notebook::Repair;
     let mut rep = DoctorReport { lines: Vec::new(), ok: true };
     let path = match Notebook::default_path() {
@@ -84,7 +91,7 @@ pub fn doctor_repair() -> DoctorReport {
             return rep;
         }
     };
-    match Notebook::repair_at(&path) {
+    match Notebook::repair_at_options(&path, set_aside_conflicts) {
         Err(e) => rep.push("FAIL", format!("notebook: {e}")),
         Ok(done) if done.is_empty() => rep.push("PASS", format!("notebook: {} (every file loads; nothing to repair)", path.display())),
         Ok(done) => {
@@ -98,6 +105,22 @@ pub fn doctor_repair() -> DoctorReport {
                             backup.display()
                         ),
                     ),
+                    Repair::ConflictsSetAside { kept, dropped, set_aside, cause, evidence_snapshot, evidence_dir } => rep.push(
+                        "REPAIRED",
+                        format!(
+                            "notebook: {}: kept {kept} record(s), dropped {dropped} line(s), set aside {set_aside} conflicting ID(s) ({cause}); unchanged file and watch note(s) saved in {} (snapshot: {})",
+                            file.display(),
+                            evidence_dir.display(),
+                            evidence_snapshot.display()
+                        ),
+                    ),
+                    Repair::RefusedConflict(why) => {
+                        rep.push("FAIL", format!("notebook: {why}; nothing in it was changed"));
+                        rep.push(
+                            "HINT",
+                            "notebook: run `git bolt doctor --repair --set-aside-conflicts` to copy this file into evidence/, keep watching the conflicting Git ID(s), and resume with all other records",
+                        );
+                    }
                     Repair::Refused(why) => rep.push("FAIL", format!("notebook: {why}; nothing in it was changed")),
                 }
             }

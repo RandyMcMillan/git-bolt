@@ -238,6 +238,70 @@ fn notebook_files(path: &Path) -> Result<Vec<PathBuf>, String> {
 /// makes one and the rewrite takes one, so the rewrite cannot come first.
 struct BackedUp(PathBuf);
 
+/// A conflicting Notebook file's exact bytes AND watch notes for every conflicting Git ID,
+/// durably saved in `evidence/`. Only `save_conflict_evidence` makes one and
+/// `rewrite_without_conflicts` takes one, so the rewrite cannot happen before evidence is saved.
+struct ConflictEvidenceSaved {
+    snapshot: PathBuf,
+    evidence_dir: PathBuf,
+}
+
+fn format_conflict_watch_notes(shard_name: &str, snap_label: &str, oid: GitOid, pairs: &BTreeSet<(ObjKind, B3Digest)>) -> Vec<String> {
+    let oid_hex = oid.to_hex();
+    let limit = crate::evidence::MAX_WATCH_NOTE_BYTES as usize;
+    let base_header = format!("set aside conflicting Notebook records\nsource: {shard_name}\nsnapshot: {snap_label}\n");
+    let lines: Vec<String> = pairs.iter().map(|(kind, b3)| format!("record: {} {oid_hex} blake3:{}\n", kind.as_str(), to_hex(b3))).collect();
+    let part_reserve = 32usize;
+    let mut chunks: Vec<Vec<String>> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    let mut cur_len = base_header.len() + part_reserve;
+    for line in lines {
+        if !cur.is_empty() && cur_len + line.len() > limit {
+            chunks.push(cur);
+            cur = Vec::new();
+            cur_len = base_header.len() + part_reserve;
+        }
+        cur_len += line.len();
+        cur.push(line);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    let total = chunks.len();
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, body)| {
+            let mut note = base_header.clone();
+            if total > 1 {
+                note.push_str(&format!("part: {}/{total}\n", idx + 1));
+            }
+            for line in body {
+                note.push_str(&line);
+            }
+            note
+        })
+        .collect()
+}
+
+fn save_conflict_evidence(
+    notebook_root: &Path,
+    file: &Path,
+    raw: &[u8],
+    conflicts: &BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>>,
+) -> Result<ConflictEvidenceSaved, String> {
+    let ev_dir = crate::evidence::evidence_dir_for_notebook(notebook_root);
+    let shard_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("notebook");
+    let snapshot = crate::evidence::save_notebook_snapshot(&ev_dir, shard_name, raw)?.into_inner();
+    let snap_label = snapshot.file_name().and_then(|n| n.to_str()).unwrap_or("snapshot");
+    for (&oid, pairs) in conflicts {
+        for note in format_conflict_watch_notes(shard_name, snap_label, oid, pairs) {
+            crate::evidence::save_watch_note(&ev_dir, oid, &note)?;
+        }
+    }
+    Ok(ConflictEvidenceSaved { snapshot, evidence_dir: ev_dir })
+}
+
 /// Make a new name in `dir` durable. Windows has no way to sync a directory.
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     if cfg!(unix) { File::open(dir)?.sync_all() } else { Ok(()) }
@@ -287,8 +351,14 @@ pub enum Repair {
     /// Every record that parses is kept in the rewritten file; the damaged file is,
     /// unchanged, at `backup`.
     Repaired { kept: usize, dropped: usize, cause: String, backup: PathBuf },
-    /// Left exactly as it was, with the reason: a file that cannot be read, or one
-    /// that holds a Git ID under two records.
+    /// `--set-aside-conflicts`: unchanged conflicting file and watch notes for every
+    /// conflicting Git ID were saved into `evidence_dir` first, then the active file was
+    /// rewritten with every non-conflicting parseable record (never guessing a winner).
+    ConflictsSetAside { kept: usize, dropped: usize, set_aside: usize, cause: String, evidence_snapshot: PathBuf, evidence_dir: PathBuf },
+    /// Left exactly as it was because it holds a Git ID under two records (recoverable with
+    /// `--set-aside-conflicts`).
+    RefusedConflict(String),
+    /// Left exactly as it was for another reason (e.g. unreadable file or failed backup).
     Refused(String),
 }
 
@@ -441,24 +511,30 @@ impl Notebook {
 
     /// `git bolt doctor --repair`: under the writer lock, repair each Notebook file that
     /// does not load, and say what was done with each. A file that loads is not touched.
-    ///
-    /// A damaged file is first copied, unchanged, to a backup beside it; then every record
-    /// of it that parses is written back through a temporary file and a rename. Two files
-    /// are left exactly as they were: one that cannot be read (there is nothing to keep),
-    /// and one that holds a Git ID under two records, which is no damage but the finding
-    /// the Notebook exists to report. The rewrite is no append, so the continuity trail
-    /// breaks and the next hook checks every observation again.
     pub fn repair_at(path: &Path) -> Result<Vec<(PathBuf, Repair)>, String> {
+        Self::repair_at_options(path, false)
+    }
+
+    /// `git bolt doctor --repair [--set-aside-conflicts]`: under the writer lock, repair each
+    /// Notebook file that does not load.
+    ///
+    /// With `set_aside_conflicts == false`, a file holding one Git ID under two records is
+    /// refused unchanged (`Repair::RefusedConflict`). With `set_aside_conflicts == true`, the
+    /// unchanged shard and watch notes for every conflicting Git ID are first written into
+    /// `evidence/` (enforced in types by `ConflictEvidenceSaved`), and then the active file is
+    /// rewritten with only the non-conflicting parseable records. Unreadable files are always
+    /// refused unchanged.
+    pub fn repair_at_options(path: &Path, set_aside_conflicts: bool) -> Result<Vec<(PathBuf, Repair)>, String> {
         if notebook_files(path)?.is_empty() {
             return Ok(Vec::new());
         }
         let _lock = Self::write_lock(path, Self::is_single_file_path(path))?;
-        Ok(notebook_files(path)?.into_iter().filter_map(|file| Self::repair_file(&file).map(|repair| (file, repair))).collect())
+        Ok(notebook_files(path)?.into_iter().filter_map(|file| Self::repair_file(path, &file, set_aside_conflicts).map(|repair| (file, repair))).collect())
     }
 
     /// `None` for a file that loads. The file is read once, and that one snapshot is
-    /// judged, backed up and salvaged: no file is rewritten on the word of an earlier read.
-    fn repair_file(file: &Path) -> Option<Repair> {
+    /// judged, backed up/saved, and salvaged: no file is rewritten on the word of an earlier read.
+    fn repair_file(notebook_root: &Path, file: &Path, set_aside_conflicts: bool) -> Option<Repair> {
         let read = read_bounded_regular_bytes_opt(file, MAX_NOTEBOOK_BYTES, "notebook")
             .and_then(|raw| raw.ok_or_else(|| format!("notebook {} is gone", file.display())));
         let raw = match read {
@@ -468,12 +544,26 @@ impl Notebook {
         if Self::parse_reader_bounded(Cursor::new(&raw), MAX_NOTEBOOK_BYTES).is_ok() {
             return None;
         }
-        let (kept, dropped, cause) = match Self::salvage(&raw) {
-            Ok(found) => found,
-            Err(conflict) => return Some(Repair::Refused(format!("notebook {}: {conflict}", file.display()))),
-        };
-        Some(match backup_unchanged(file, &raw).and_then(|backup| kept.rewrite(file, backup)) {
-            Ok(backup) => Repair::Repaired { kept: kept.len(), dropped, cause, backup },
+        if !set_aside_conflicts {
+            let (kept, dropped, cause) = match Self::salvage(&raw) {
+                Ok(found) => found,
+                Err(conflict) => return Some(Repair::RefusedConflict(format!("notebook {}: {conflict}", file.display()))),
+            };
+            return Some(match backup_unchanged(file, &raw).and_then(|backup| kept.rewrite(file, backup)) {
+                Ok(backup) => Repair::Repaired { kept: kept.len(), dropped, cause, backup },
+                Err(e) => Repair::Refused(e),
+            });
+        }
+        let (kept, dropped, conflicts, cause) = Self::salvage_setting_aside(&raw);
+        if conflicts.is_empty() {
+            return Some(match backup_unchanged(file, &raw).and_then(|backup| kept.rewrite(file, backup)) {
+                Ok(backup) => Repair::Repaired { kept: kept.len(), dropped, cause, backup },
+                Err(e) => Repair::Refused(e),
+            });
+        }
+        let set_aside = conflicts.len();
+        Some(match save_conflict_evidence(notebook_root, file, &raw, &conflicts).and_then(|saved| kept.rewrite_without_conflicts(file, saved)) {
+            Ok((evidence_snapshot, evidence_dir)) => Repair::ConflictsSetAside { kept: kept.len(), dropped, set_aside, cause, evidence_snapshot, evidence_dir },
             Err(e) => Repair::Refused(e),
         })
     }
@@ -482,6 +572,12 @@ impl Notebook {
     /// `backup_unchanged` makes, and gives back where the backup is.
     fn rewrite(&self, file: &Path, backup: BackedUp) -> Result<PathBuf, String> {
         self.save(file).map(|()| backup.0)
+    }
+
+    /// Replace a conflicting file with the non-conflicting records. Requires the
+    /// `ConflictEvidenceSaved` witness that only `save_conflict_evidence` constructs.
+    fn rewrite_without_conflicts(&self, file: &Path, saved: ConflictEvidenceSaved) -> Result<(PathBuf, PathBuf), String> {
+        self.save(file).map(|()| (saved.snapshot, saved.evidence_dir))
     }
 
     /// The two records one Git ID has in a file: the one kept so far and the one at `lineno`.
@@ -532,6 +628,64 @@ impl Notebook {
             seen.push("lines that are no record");
         }
         Ok((nb, dropped, seen.join(", ")))
+    }
+
+    /// Like `salvage`, but sets aside every Git ID that appears under two or more distinct
+    /// `(kind, blake3)` records: removes that ID completely from the kept Notebook (never
+    /// guessing a winner) and returns all distinct records for each conflicting ID.
+    fn salvage_setting_aside(raw: &[u8]) -> (Self, usize, BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>>, String) {
+        let mut nb = Self::default();
+        let mut conflicts: BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>> = BTreeMap::new();
+        let (mut dropped, mut header, mut last_dropped) = (0usize, false, false);
+        for (i, bytes) in raw.split(|&b| b == b'\n').enumerate() {
+            let lineno = i + 1;
+            let line = std::str::from_utf8(bytes).map(|l| l.strip_suffix('\r').unwrap_or(l));
+            if lineno == 1 && line == Ok(HEADER) {
+                header = true;
+                continue;
+            }
+            last_dropped = false;
+            match line.map_err(|_| String::new()).and_then(|l| Self::parse_record(lineno, l)) {
+                Ok(None) => {}
+                Ok(Some((kind, oid, b3))) => {
+                    if let Some(pairs) = conflicts.get_mut(&oid) {
+                        pairs.insert((kind, b3));
+                    } else if let Some(&(prev_kind, prev_b3)) = nb.entries.get(&oid) {
+                        if (prev_kind, prev_b3) != (kind, b3) {
+                            nb.entries.remove(&oid);
+                            let mut set = BTreeSet::new();
+                            set.insert((prev_kind, prev_b3));
+                            set.insert((kind, b3));
+                            conflicts.insert(oid, set);
+                        }
+                    } else {
+                        nb.entries.insert(oid, (kind, b3));
+                    }
+                }
+                Err(_) => {
+                    dropped += 1;
+                    last_dropped = true;
+                }
+            }
+        }
+        let mut seen = Vec::new();
+        if raw.is_empty() {
+            seen.push("an empty file");
+        } else if !header {
+            seen.push("no header line");
+        }
+        if last_dropped {
+            seen.push("its last line cut short");
+        }
+        if dropped > usize::from(last_dropped) {
+            seen.push("lines that are no record");
+        }
+        if conflicts.len() == 1 {
+            seen.push("conflicting records for one Git ID");
+        } else if conflicts.len() > 1 {
+            seen.push("conflicting records for multiple Git IDs");
+        }
+        (nb, dropped, conflicts, seen.join(", "))
     }
 
     pub fn len(&self) -> usize {
@@ -1061,6 +1215,96 @@ mod tests {
         assert_eq!(Notebook::load(&file).unwrap().len(), 0);
         assert!(Notebook::repair_at(&dir).unwrap().is_empty(), "a Notebook that loads is not touched");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn salvage_setting_aside_drops_all_conflicting_records_and_fails_closed_when_evidence_unwritable() {
+        let (one, two, three) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
+        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        // `one` has THREE conflicting records (two digests + second kind); `two` has identical duplicate (not a conflict);
+        // `three` is normal; plus one malformed line.
+        let raw = format!(
+            "{HEADER}\ncommit\t{one}\t{a}\nblob\t{two}\t{b}\nblob\t{two}\t{b}\ncommit\t{one}\t{b}\nblob\t{one}\t{c}\nnot a record\nblob\t{three}\t{c}\n"
+        );
+        let (kept, dropped, conflicts, cause) = Notebook::salvage_setting_aside(raw.as_bytes());
+        assert_eq!(kept.len(), 2, "only non-conflicting IDs two and three stay kept");
+        assert_eq!(dropped, 1);
+        assert!(cause.contains("conflicting records for one Git ID"), "{cause}");
+        let oid_one = GitOid::from_hex(&one, crate::git::ObjectFormat::Sha1).unwrap();
+        assert!(!kept.entries.contains_key(&oid_one), "conflicting ID must never stay in kept");
+        assert_eq!(conflicts[&oid_one].len(), 3, "all three distinct records captured");
+
+        // Fail closed when `evidence/` is a regular file (unwritable evidence dir): shard MUST stay untouched.
+        let dir = env::temp_dir().join(format!("git-bolt-setaside-failclosed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let shard = dir.join("11.tsv");
+        fs::write(&shard, &raw).unwrap();
+        fs::write(dir.join("evidence"), b"blocking file").unwrap();
+        let done = Notebook::repair_at_options(&dir, true).unwrap();
+        assert_eq!(done.len(), 1);
+        assert!(matches!(&done[0].1, Repair::Refused(msg) if msg.contains("not a directory")), "{done:?}");
+        assert_eq!(fs::read_to_string(&shard).unwrap(), raw, "shard must remain unchanged when evidence save fails");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Multi-ID + 3-way conflict persistence, partial-failure retry idempotency, and oversized watch-note chunking.
+        let dir2 = env::temp_dir().join(format!("git-bolt-setaside-multi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(&dir2).unwrap();
+        let four = "4".repeat(40);
+        let oid_four = GitOid::from_hex(&four, crate::git::ObjectFormat::Sha1).unwrap();
+        let multi = format!("{HEADER}\ncommit\t{one}\t{a}\ncommit\t{one}\t{b}\nblob\t{one}\t{c}\nblob\t{four}\t{a}\nblob\t{four}\t{b}\nblob\t{two}\t{b}\n");
+        let shard2 = dir2.join("11.tsv");
+        fs::write(&shard2, &multi).unwrap();
+
+        let ev2 = crate::evidence::evidence_dir_for_notebook(&dir2);
+        let (_, _, multi_conflicts, multi_cause) = Notebook::salvage_setting_aside(multi.as_bytes());
+        assert!(multi_cause.contains("multiple Git IDs"), "{multi_cause}");
+        let snap = crate::evidence::save_notebook_snapshot(&ev2, "11.tsv", multi.as_bytes()).unwrap().into_inner();
+        let snap_lbl = snap.file_name().unwrap().to_str().unwrap();
+        let four_notes = format_conflict_watch_notes("11.tsv", snap_lbl, oid_four, &multi_conflicts[&oid_four]);
+        let bad_note = crate::evidence::save_watch_note(&ev2, oid_four, &four_notes[0]).unwrap().into_inner();
+        fs::write(&bad_note, b"corrupted partial watch note").unwrap();
+
+        let first_try = Notebook::repair_at_options(&dir2, true).unwrap();
+        assert!(matches!(&first_try[0].1, Repair::Refused(m) if m.contains("does not match expected digest")), "{first_try:?}");
+        assert_eq!(fs::read_to_string(&shard2).unwrap(), multi, "partial evidence failure must leave active shard untouched");
+
+        fs::remove_file(&bad_note).unwrap();
+        let retry = Notebook::repair_at_options(&dir2, true).unwrap();
+        assert!(matches!(&retry[0].1, Repair::ConflictsSetAside { kept: 1, dropped: 0, set_aside: 2, .. }), "{retry:?}");
+        let watch_txt: String = fs::read_dir(&ev2)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.contains("-watch-")))
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in [
+            format!("commit {one} blake3:{a}"),
+            format!("commit {one} blake3:{b}"),
+            format!("blob {one} blake3:{c}"),
+            format!("blob {four} blake3:{a}"),
+            format!("blob {four} blake3:{b}"),
+        ] {
+            assert!(watch_txt.contains(&needle), "missing {needle} in persisted watch notes:\n{watch_txt}");
+        }
+
+        // Oversized watch-note chunking: 650 distinct digests (> 64 KiB single note) split cleanly into multiple chunks.
+        let mut huge_pairs = BTreeSet::new();
+        for i in 0..650u16 {
+            let mut b3 = [0u8; 32];
+            b3[0..2].copy_from_slice(&i.to_be_bytes());
+            huge_pairs.insert((ObjKind::Blob, b3));
+        }
+        let chunks = format_conflict_watch_notes("11.tsv", "snap", oid_one, &huge_pairs);
+        assert!(chunks.len() >= 2, "expected multiple chunks, got {}", chunks.len());
+        for ch in &chunks {
+            assert!(ch.len() as u64 <= crate::evidence::MAX_WATCH_NOTE_BYTES);
+            crate::evidence::save_watch_note(&ev2, oid_one, ch).unwrap();
+        }
+        assert_eq!(chunks.iter().flat_map(|c| c.lines().filter(|l| l.starts_with("record: "))).count(), 650);
+        let _ = fs::remove_dir_all(&dir2);
     }
 
     /// Whose word a disagreement is against decides its kind: the Notebook's record, or

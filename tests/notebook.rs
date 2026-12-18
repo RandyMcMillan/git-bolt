@@ -260,6 +260,7 @@ fn doctor_repair_keeps_parseable_records_backs_up_the_damage_and_refuses_what_is
             let (ok, said) = run(&["doctor", "--repair"]);
             let both = format!("one Git ID under two records: {kind} {id} blake3:{digest} and {second_kind} {id} blake3:{second_digest}");
             assert!(!ok && said.contains("FAIL notebook: ") && said.contains(&both) && said.contains("nothing in it was changed"), "{said}");
+            assert!(said.contains("HINT notebook: run `git bolt doctor --repair --set-aside-conflicts`"), "{said}");
             assert_eq!(fs::read(&target).unwrap(), conflicting);
             let names = |all: &[(String, Vec<u8>, u64)]| all.iter().map(|(f, ..)| f.clone()).collect::<Vec<_>>();
             assert_eq!(names(&files()), names(&before), "no backup of a file that was not repaired");
@@ -333,4 +334,137 @@ fn notebook_findings_have_their_own_first_lines_and_exit_codes() {
         assert!(!text.to_lowercase().contains("collision"), "{text}");
     }
     let _ = fs::remove_dir_all(&root);
+}
+
+/// `git bolt doctor --repair --set-aside-conflicts` (#184) over both a single-file Notebook
+/// and a sharded one: rejects invalid flag combinations, copies the conflicting file unchanged
+/// into `evidence/`, writes watch notes for every conflicting Git ID, rewrites the active file
+/// without guessing a winner, and lets subsequent scans / `evidence find` resume and watch.
+#[test]
+fn doctor_repair_set_aside_conflicts_preserves_evidence_watches_and_resumes_work() {
+    for flat in [true, false] {
+        let root = temp_dir(if flat { "setaside-file" } else { "setaside-dir" });
+        let (home, repo) = (root.join("home"), root.join("repo"));
+        let book = if flat { root.join("notebook.tsv") } else { root.join("notebook") };
+        let ev_dir = git_bolt::evidence::evidence_dir_for_notebook(&book);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &home, &["init", "-b", "main"]);
+        for n in 1..=3 {
+            fs::write(repo.join(format!("f{n}")), format!("payload-{n}\n")).unwrap();
+            git_ok(&repo, &home, &["add", "."]);
+            git_ok(&repo, &home, &["commit", "-m", &format!("c{n}")]);
+        }
+        let run = |args: &[&str]| {
+            let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+                .current_dir(&repo)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_BOLT_NOTEBOOK", &book)
+                .args(args)
+                .output()
+                .unwrap();
+            let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            (out.status.code(), combined)
+        };
+
+        // Flag validation: --set-aside-conflicts requires --repair, and refuses --json.
+        let (code, err) = run(&["doctor", "--set-aside-conflicts"]);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains("requires `--repair`"), "{err}");
+        let (code, err) = run(&["doctor", "--repair", "--set-aside-conflicts", "--json"]);
+        assert_eq!(code, Some(1), "{err}");
+        assert!(err.contains("cannot be combined"), "{err}");
+
+        assert_eq!(run(&["scan"]).0, Some(0));
+        let target = if flat {
+            book.clone()
+        } else {
+            fs::read_dir(&book)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("tsv"))
+                .max_by_key(|p| fs::metadata(p).unwrap().len())
+                .unwrap()
+        };
+        let whole = fs::read(&target).unwrap();
+        let header_end = whole.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let orig_records = whole.iter().filter(|&&b| b == b'\n').count() - 1;
+        let first_rec = String::from_utf8(whole[header_end..].to_vec()).unwrap().lines().next().unwrap().to_owned();
+        let [kind, id, digest] = first_rec.split('\t').collect::<Vec<_>>()[..] else { panic!("{first_rec}") };
+        let other_digest = if digest.starts_with('0') { "1".repeat(64) } else { "0".repeat(64) };
+
+        // Inject BOTH a conflicting record for `id` AND a malformed line.
+        let mut conflicting = whole.clone();
+        conflicting.extend_from_slice(format!("malformed garbage line\n{kind}\t{id}\t{other_digest}\n").as_bytes());
+        fs::write(&target, &conflicting).unwrap();
+
+        // Plain `--repair` refuses with hint; `--repair --set-aside-conflicts` succeeds.
+        let (code, plain) = run(&["doctor", "--repair"]);
+        assert_eq!(code, Some(1), "{plain}");
+        assert!(plain.contains("HINT notebook: run `git bolt doctor --repair --set-aside-conflicts`"), "{plain}");
+        assert!(!ev_dir.exists(), "plain --repair must not create evidence/");
+
+        let (code, repaired) = run(&["doctor", "--repair", "--set-aside-conflicts"]);
+        assert_eq!(code, Some(0), "{repaired}");
+        assert!(
+            repaired.contains(&format!("kept {} record(s), dropped 1 line(s), set aside 1 conflicting ID(s)", orig_records - 1))
+                && repaired.contains(&ev_dir.display().to_string()),
+            "{repaired}"
+        );
+
+        // 1. Unchanged snapshot saved in evidence/ (byte-for-byte identical to conflicting file).
+        let snapshots: Vec<PathBuf> = fs::read_dir(&ev_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with("notebook-")))
+            .collect();
+        assert_eq!(snapshots.len(), 1, "expected exactly 1 notebook snapshot in evidence/: {snapshots:?}");
+        assert_eq!(fs::read(&snapshots[0]).unwrap(), conflicting);
+
+        // 2. Watch note saved in evidence/ recording BOTH conflicting digests for `id`.
+        let watch_files: Vec<PathBuf> = fs::read_dir(&ev_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.contains("-watch-")))
+            .collect();
+        assert_eq!(watch_files.len(), 1, "expected 1 watch note: {watch_files:?}");
+        let note_txt = fs::read_to_string(&watch_files[0]).unwrap();
+        assert!(note_txt.contains(id) && note_txt.contains(digest) && note_txt.contains(&other_digest), "{note_txt}");
+
+        // 3. Active Notebook file loads cleanly, keeps unrelated records, and does NOT hold `id`.
+        let active_txt = fs::read_to_string(&target).unwrap();
+        assert!(!active_txt.contains(id), "conflicting ID must be absent from active shard: {active_txt}");
+        assert_eq!(active_txt.lines().count() - 1, orig_records - 1);
+
+        // 4. `evidence list` shows the set-aside ID as watched with no raw bytes yet.
+        let (code, listed) = run(&["evidence", "list"]);
+        assert_eq!(code, Some(0), "{listed}");
+        assert!(listed.contains(id) && listed.contains("[watched, no raw bytes saved yet]"), "{listed}");
+
+        // 5. Next `scan` resumes immediately, captures raw bytes into evidence/ with one notice,
+        //    and stays quiet on repeat scan of identical bytes.
+        let (code, s1) = run(&["scan"]);
+        assert_eq!(code, Some(0), "{s1}");
+        assert!(s1.contains(&format!("saved watched object {kind} {id}")), "{s1}");
+        let (code, s2) = run(&["scan"]);
+        assert_eq!(code, Some(0), "{s2}");
+        assert!(!s2.contains("saved watched object"), "repeat scan should stay quiet: {s2}");
+
+        // 6. Unreadable file is still refused even with `--set-aside-conflicts` (and never prints the hint).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&target).is_err() {
+                let (code, unrd) = run(&["doctor", "--repair", "--set-aside-conflicts"]);
+                assert_eq!(code, Some(1), "{unrd}");
+                assert!(unrd.contains("FAIL notebook: ") && unrd.contains("nothing in it was changed") && !unrd.contains("HINT"), "{unrd}");
+            }
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

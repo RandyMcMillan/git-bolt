@@ -5,7 +5,7 @@ mod events;
 mod inspect;
 
 pub use crate::anchor::validate_tag_prefix;
-pub use doctor::{DoctorReport, doctor_repair, doctor_report, doctor_report_json, status_report, status_report_json};
+pub use doctor::{DoctorReport, doctor_repair, doctor_repair_options, doctor_report, doctor_report_json, status_report, status_report_json};
 pub use events::{
     RefTarget, RefUpdate, parse_ref_transaction_lines, run_post_commit_hook, run_post_commit_hook_typed, run_post_merge_hook, run_post_merge_hook_typed,
     run_post_rewrite_hook, run_post_rewrite_hook_typed, run_reference_transaction_hook, run_reference_transaction_hook_typed, verify_ref_batch,

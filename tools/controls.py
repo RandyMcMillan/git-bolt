@@ -259,11 +259,30 @@ CONTROLS = [
         "let written = f.write_all(raw).and_then(|()| f.sync_all())",
         "let written = f.sync_all()",
     ),
+    # `git bolt doctor --repair --set-aside-conflicts` (#184).
+    (
+        "set_aside_keeps_conflicting_winner",
+        "src/notebook.rs",
+        "nb.entries.remove(&oid);",
+        "let _ = &oid;",
+    ),
+    (
+        "set_aside_skips_watch_note",
+        "src/notebook.rs",
+        "crate::evidence::save_watch_note(&ev_dir, oid, &note)?;",
+        "let _ = (&ev_dir, oid, &note);",
+    ),
+    (
+        "set_aside_allowed_without_repair",
+        "src/main.rs",
+        "if set_aside && !repair {",
+        "if false && set_aside && !repair {",
+    ),
     (
         "repair_keeps_no_record",
         "src/notebook.rs",
-        "            Ok(found) => found,\n            Err(conflict) =>",
-        "            Ok((_, dropped, cause)) => (Self::default(), dropped, cause),\n            Err(conflict) =>",
+        "                Ok(found) => found,\n                Err(conflict) =>",
+        "                Ok((_, dropped, cause)) => (Self::default(), dropped, cause),\n                Err(conflict) =>",
     ),
     (
         "repair_replaces_an_unreadable_file",
