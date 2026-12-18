@@ -264,6 +264,10 @@ impl VerifySession {
         self.cache.get_verified(oid).map(|v| &v.links)
     }
 
+    pub(crate) fn cached_commit_ids(&mut self, oid: &GitOid) -> Option<(Option<B3Digest>, Option<H3Digest>)> {
+        self.cache.cached_commit_ids(oid)
+    }
+
     pub(crate) fn standalone(&mut self, repo: &mut GitRepo, ctx: &ContextKeys, kind: ObjKind, oid: &GitOid) -> Result<(), BoltError> {
         self.bind_repo(repo);
         hash_standalone_object(repo, ctx, kind, oid, &mut self.cache)?;

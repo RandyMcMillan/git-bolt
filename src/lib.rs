@@ -25,6 +25,7 @@ pub(crate) mod fsutil;
 pub mod git;
 pub mod hex;
 pub mod hooks;
+pub mod index;
 pub mod notebook;
 pub mod pins;
 pub(crate) mod sign;

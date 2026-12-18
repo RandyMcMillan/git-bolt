@@ -518,6 +518,22 @@ impl Notebook {
         self.entries.get(oid).and_then(|&(k, d)| (k == kind).then_some(d))
     }
 
+    /// Scan local Notebook file(s) for commit records matching `fmt` whose 64-hex BLAKE3
+    /// digest begins with `prefix_hex` (used as a zero-config local lookup fallback when
+    /// `refs/bolt/index` has not been created yet).
+    pub(crate) fn find_commits_by_blake3_prefix(path: &Path, fmt: crate::git::ObjectFormat, prefix_hex: &str) -> Result<Vec<(B3Digest, GitOid)>, BoltError> {
+        let mut found = Vec::new();
+        for file in notebook_files(path).map_err(BoltError::own_files)? {
+            let nb = Self::load(&file)?;
+            for (&oid, &(kind, dig)) in &nb.entries {
+                if kind == ObjKind::Commit && oid.format() == fmt && to_hex(&dig).starts_with(prefix_hex) {
+                    found.push((dig, oid));
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Load a notebook from disk using a streaming line reader (capped at 256 MiB).
     /// A non-existent file yields an empty notebook; any symlink, non-regular file, truncated
     /// 0-byte file, or malformed line returns `FailureKind::OwnFiles` (exit 3), and one Git ID

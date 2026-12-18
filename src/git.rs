@@ -509,7 +509,7 @@ impl GitRepo {
         if !allow_shallow && self.has_shallow_grafts() {
             return Err("repository is a shallow clone (unshallow first)".into());
         }
-        let mut refs = self.for_each_ref_oid(None)?;
+        let mut refs: Vec<(String, GitOid)> = self.for_each_ref_oid(None)?.into_iter().filter(|(n, _)| !crate::index::is_index_ref(n)).collect();
         if self.head_symref()?.is_none() {
             let head_oid = self.rev_parse_oid("HEAD")?;
             refs.push(("HEAD".to_owned(), head_oid));

@@ -331,7 +331,7 @@ fn check_updates(
     let ctx = ContextKeys::new();
 
     for u in updates {
-        if u.old_target == u.target {
+        if u.old_target == u.target || crate::index::is_index_ref(&u.refname) {
             continue;
         }
         let new_oid = match &u.target {

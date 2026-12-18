@@ -268,6 +268,9 @@ pub fn coverage_report(repo: &mut GitRepo, verbose: bool, sink: Option<&Evidence
     let mut incomplete_refs: Vec<String> = Vec::new();
     let mut plain_refs: Vec<String> = Vec::new();
     for (refname, oid) in &refs {
+        if crate::index::is_index_ref(refname) {
+            continue;
+        }
         let commit_oid = match peel_to_commit_oid(repo, oid) {
             Ok(c) => c,
             Err(e) if e.kind == ChainErrorKind::NotACommit => continue,

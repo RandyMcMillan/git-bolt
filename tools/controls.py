@@ -526,6 +526,18 @@ FRONTIER_CONTROLS = [
         'if strict_errors {\n                    return Some(BoltError::own_files(format!("compare saved evidence for {}: {e}", oid.to_hex())));\n                }',
         "evidence::tests::strict_comparison_preserves_exit_4_proof_when_later_pair_errors",
     ),
+    (
+        "index_fetch_verifies_candidate_digest", "src/index.rs",
+        "let verified_oid = match verify_candidates_locally(repo, query.kind, &digest, &candidates, opts.depth.is_none(), opts.strict) {",
+        "let verified_oid = match Ok::<GitOid, BoltError>(candidates[0]) {",
+        "index_fetch_untagged_commit_from_remote_and_rejects_poisoned_index",
+    ),
+    (
+        "index_gbix_rejects_unsorted_shard", "src/index.rs",
+        "if prev >= cur {\n            return Err(BoltError::policy(format!(\"GBIX shard {shard_byte:02x} is unsorted or contains duplicate entries at row {i}\")));\n        }",
+        "let _ = (prev, cur);",
+        "index::tests::gbix_rejects_corrupt_unsorted_and_mismatched_headers",
+    ),
 ]
 
 
@@ -556,8 +568,10 @@ def main():
                 return 1
             command = ["cargo", "nextest", "run", "--locked"]
             if witness:
-                if witness.startswith(("cache::", "evidence::")):
+                if witness.startswith(("cache::", "evidence::", "index::")):
                     command += ["--lib"]
+                elif name.startswith("index_"):
+                    command += ["--test", "index"]
                 elif name.startswith(("p7_", "ghsa_")):
                     command += ["--test", "prereg_v3_audit_regressions"]
                 elif name.startswith("r2_"):

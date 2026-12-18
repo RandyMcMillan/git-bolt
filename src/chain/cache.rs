@@ -4,7 +4,7 @@
 use super::links::Evidence;
 use super::verify::{ClosedStamp, VerifiedCommitInfo};
 use crate::cache::{Fact, HookCache, MAX_CLAIM_SETS, Scope, SealedClaim};
-use crate::canonical::B3Digest;
+use crate::canonical::{B3Digest, H3Digest};
 use crate::git::{GitOid, GitRepo, ObjKind};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -294,6 +294,25 @@ impl DigestCache {
         match self.commits.get(oid)?.value() {
             Value::Known(d) => Some(d),
             _ => None,
+        }
+    }
+
+    /// Return cached `(H1, H3)` digests for a commit already computed in memory or
+    /// stored in the warm `GBFR` v4 frontier, without re-reading or re-hashing it.
+    pub(crate) fn cached_commit_ids(&mut self, oid: &GitOid) -> Option<(Option<B3Digest>, Option<H3Digest>)> {
+        if let Some(m) = self.commits.get(oid) {
+            let h1 = match m.value() {
+                Value::Known(d) => Some(d),
+                _ => None,
+            };
+            let h3 = m.verified().and_then(|v| v.links.digest);
+            if h1.is_some() || h3.is_some() {
+                return Some((h1, h3));
+            }
+        }
+        match self.lookup(oid)? {
+            Fact::Plain(h1, h3, ..) | Fact::Carrying(h1, h3, ..) | Fact::Named(h1, h3, ..) => Some((Some(h1), Some(h3))),
+            Fact::Tree(..) | Fact::Blob(..) => None,
         }
     }
 

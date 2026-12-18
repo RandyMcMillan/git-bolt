@@ -15,6 +15,7 @@ use git_bolt::hooks::{
     format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links, run_post_commit_hook, run_post_merge_hook,
     run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report, status_report_json,
 };
+use git_bolt::index::{DEFAULT_INDEX_REF, FetchOptions, IndexQuery, LookupOptions, UpdateOptions, fetch_by_blake3, lookup_index, update_index};
 use git_bolt::notebook::{Notebook, RepairMode, parse_fetch_head_oids, scan_repo_to_path, scan_repo_to_path_in_session};
 use git_bolt::pins::{
     DEFAULT_LOCKFILE_REL, DEFAULT_POLICY_REL, LockEntry, PinOptions, PinVerifyReport, PolicyLayer, UnlistedPolicy, collect_workflow_files,
@@ -43,6 +44,7 @@ Commands:
   git bolt doctor [--json | --repair [--set-aside-conflicts]]
                                         diagnose Git version, hooks, policy, and repo compatibility
   git bolt evidence [list|find <repo>…] list saved evidence or search repositories for a watched ID
+  git bolt index <update|lookup|fetch>  unobtrusive BLAKE3 -> Git commit lookup index (`refs/bolt/index`)
 
 Exit codes: 0 = verified, 1 = missing pin / policy / usage error, 2 = a record or a stated digest disagrees with the bytes,
             3 = one of git-bolt's own files is damaged or cannot be read,
@@ -85,6 +87,9 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage: git bolt doctor [--json | --repair [--set-aside-conflicts]]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n\n--repair               Repair each Notebook file that does not load: copy it unchanged to `<file>.damaged-N`\n                       beside it, then rewrite it with every record that still parses. A file that cannot be\n                       read, or that holds a Git ID under two records, is reported and left as it is.\n--set-aside-conflicts  Requires --repair. For each Notebook file holding a Git ID under two records, copy\n                       the file unchanged into evidence/ and record watch notes for every conflicting Git ID,\n                       then rewrite the active file with all non-conflicting records so work can resume.\n                       Unreadable files are still refused unchanged.\n"
         }
         "evidence" => evidence::EVIDENCE_HELP,
+        "index" => {
+            "usage:\n  git bolt index update [--ref <ref>] [--rebuild] [--append] [--json]\n  git bolt index lookup <8..64-hex|blake3-v3:hex> [--ref <ref>] [--hint-only] [--allow-shallow] [--json]\n  git bolt index fetch <remote-or-url> <64-hex|blake3-v3:64-hex> [--ref <ref>] [--into <ref>] [--depth <n>] [--strict] [--json]\n\nBuild, query, and fetch via an unobtrusive 256-way sharded BLAKE3 -> Git commit index (`refs/bolt/index`, GBIX v1).\nThe index is strictly an untrusted lookup hint; `lookup` and `fetch` verify candidates against the requested 256-bit BLAKE3 digest.\n"
+        }
         "check" => "usage: git bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n",
         "verify history" => {
             "usage:\n  git bolt verify history [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n  git bolt verify history --all-refs [--no-shallow]\n"
@@ -148,6 +153,7 @@ fn main() -> ExitCode {
         "status" => cmd_status(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "evidence" => cmd_evidence(&args[1..]),
+        "index" => cmd_index(&args[1..]),
         "check" => cmd_verify_history(&args[1..], "check"),
         "fsck" => cmd_fsck(&args[1..]),
         "policy" => cmd_policy(&args[1..]),
@@ -1326,6 +1332,187 @@ fn cmd_tag(args: &[String]) -> CliResult {
             .map_err(|e| capture_with_default_sink(e, |s, err| s.capture_stated_rev(&mut repo, rev, err)))?;
             println!("{tag}");
         }
+    }
+    Ok(())
+}
+
+fn index_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cmd_index(args: &[String]) -> CliResult {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        print!("{}", subcommand_help("index").unwrap());
+        return Ok(());
+    }
+    match args[0].as_str() {
+        "update" => cmd_index_update(&args[1..]),
+        "lookup" => cmd_index_lookup(&args[1..]),
+        "fetch" => cmd_index_fetch(&args[1..]),
+        other => Err(BoltError::policy(format!("unknown index subcommand {other:?} (expected update, lookup, or fetch)"))),
+    }
+}
+
+fn cmd_index_update(args: &[String]) -> CliResult {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        print!("{}", subcommand_help("index").unwrap());
+        return Ok(());
+    }
+    let mut opts = UpdateOptions::default();
+    let mut json = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--ref" => opts.index_ref = next_value_arg(&mut it, "--ref", "refname").map_err(BoltError::policy)?.to_owned(),
+            "--rebuild" => opts.rebuild = true,
+            "--append" => opts.append = true,
+            "--json" => json = true,
+            other => return Err(BoltError::policy(format!("unknown option for `index update`: {other}"))),
+        }
+    }
+    let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
+    let sum = update_index(&mut repo, &opts)?;
+    if json {
+        println!(
+            "{{\"index_ref\":{},\"index_commit\":{},\"updated\":{},\"incremental\":{},\"total_h1\":{},\"total_h3\":{},\"new_commits\":{},\"shards_written\":{},\"total_shards\":{},\"total_bytes\":{}}}",
+            index_json_str(&sum.index_ref),
+            index_json_str(&sum.index_commit.to_hex()),
+            sum.updated,
+            sum.incremental,
+            sum.total_h1,
+            sum.total_h3,
+            sum.new_commits,
+            sum.shards_written,
+            sum.total_shards,
+            sum.total_bytes,
+        );
+    } else if !sum.updated {
+        println!(
+            "OK {} up to date ({} H1, {} H3 commit(s) across {} shard(s), {} bytes)",
+            sum.index_ref, sum.total_h1, sum.total_h3, sum.total_shards, sum.total_bytes
+        );
+    } else {
+        let mode = if sum.incremental { "incremental" } else { "full" };
+        println!(
+            "OK {} ({mode}): {} H1, {} H3 commit(s) (+{} new, {} shard(s) written / {} total, {} bytes)",
+            sum.index_ref, sum.total_h1, sum.total_h3, sum.new_commits, sum.shards_written, sum.total_shards, sum.total_bytes
+        );
+    }
+    Ok(())
+}
+
+fn cmd_index_lookup(args: &[String]) -> CliResult {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        print!("{}", subcommand_help("index").unwrap());
+        return Ok(());
+    }
+    let mut opts = LookupOptions::default();
+    let mut json = false;
+    let mut query_raw: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--ref" => {
+                opts.index_ref = next_value_arg(&mut it, "--ref", "refname").map_err(BoltError::policy)?.to_owned();
+                opts.explicit_ref = true;
+            }
+            "--hint-only" => opts.hint_only = true,
+            "--allow-shallow" => opts.allow_shallow = true,
+            "--json" => json = true,
+            other if other.starts_with('-') => return Err(BoltError::policy(format!("unknown option for `index lookup`: {other}"))),
+            other => {
+                if query_raw.is_some() {
+                    return Err(BoltError::policy(format!("unexpected extra argument for `index lookup`: {other}")));
+                }
+                query_raw = Some(other.to_owned());
+            }
+        }
+    }
+    let raw = query_raw.ok_or_else(|| BoltError::policy("usage: git bolt index lookup <8..64-hex|blake3-v3:hex> [--ref <ref>] [--hint-only] [--json]"))?;
+    let query = IndexQuery::parse(&raw)?;
+    let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
+    let res = lookup_index(&mut repo, &query, &opts)?;
+    let b3_str = res.kind.format_digest(&res.digest);
+    if json {
+        println!(
+            "{{\"git_oid\":{},\"kind\":{},\"blake3\":{},\"source\":{},\"verified\":{}}}",
+            index_json_str(&res.git_oid.to_hex()),
+            index_json_str(res.kind.label()),
+            index_json_str(&b3_str),
+            index_json_str(&res.source),
+            res.verified,
+        );
+    } else {
+        println!("{}", res.git_oid.to_hex());
+    }
+    Ok(())
+}
+
+fn cmd_index_fetch(args: &[String]) -> CliResult {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        print!("{}", subcommand_help("index").unwrap());
+        return Ok(());
+    }
+    let mut opts = FetchOptions::default();
+    let mut json = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--ref" => opts.index_ref = next_value_arg(&mut it, "--ref", "refname").map_err(BoltError::policy)?.to_owned(),
+            "--into" => opts.into_ref = Some(next_value_arg(&mut it, "--into", "target refname").map_err(BoltError::policy)?.to_owned()),
+            "--depth" => {
+                let raw = next_value_arg(&mut it, "--depth", "positive integer").map_err(BoltError::policy)?;
+                let d: u32 = raw.parse().map_err(|_| BoltError::policy(format!("invalid --depth {raw:?}: expected positive integer")))?;
+                if d == 0 {
+                    return Err(BoltError::policy("--depth must be at least 1"));
+                }
+                opts.depth = Some(d);
+            }
+            "--strict" => opts.strict = true,
+            "--json" => json = true,
+            other if other.starts_with('-') => return Err(BoltError::policy(format!("unknown option for `index fetch`: {other}"))),
+            other => positionals.push(other.to_owned()),
+        }
+    }
+    if positionals.len() != 2 {
+        return Err(BoltError::policy(format!(
+            "usage: git bolt index fetch <remote-or-url> <64-hex|blake3-v3:64-hex> [--ref {DEFAULT_INDEX_REF}] [--into <ref>] [--depth <n>] [--strict] [--json]"
+        )));
+    }
+    let query = IndexQuery::parse(&positionals[1])?;
+    let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
+    let res = fetch_by_blake3(&mut repo, &positionals[0], &query, &opts)?;
+    let b3_str = res.kind.format_digest(&res.digest);
+    if json {
+        let into_json = res.into_ref.as_deref().map_or_else(|| "null".to_owned(), index_json_str);
+        println!(
+            "{{\"git_oid\":{},\"kind\":{},\"blake3\":{},\"into_ref\":{},\"shard_bytes\":{},\"partial_clone\":{}}}",
+            index_json_str(&res.git_oid.to_hex()),
+            index_json_str(res.kind.label()),
+            index_json_str(&b3_str),
+            into_json,
+            res.shard_bytes,
+            res.used_partial_clone,
+        );
+    } else if let Some(into) = &res.into_ref {
+        println!("OK {} -> {} ({b3_str}, shard {} bytes)", into, res.git_oid.to_hex(), res.shard_bytes);
+    } else {
+        println!("OK {} ({b3_str}, shard {} bytes)", res.git_oid.to_hex(), res.shard_bytes);
     }
     Ok(())
 }
