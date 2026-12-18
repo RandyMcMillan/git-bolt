@@ -2,10 +2,34 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## Unreleased
+## 4.0.0 — 2026-12-18
+
+**100% wire-, tag-, `GBFR` v4 cache-, and Notebook-compatible with `v3.0.x`** — a
+seamless drop-in upgrade for existing repositories and hooks. The major SemVer bump
+reflects public Rust library API cleanup (retiring 1.x SHA-1-only wrappers, `String`-error
+twins, `PinError`, and `BoltError::collision`, and sealing `BoltError` fields),
+tightened CLI exit codes (`0`/`1`/`2`/`3`/`4`), and strict terminology hygiene (never
+calling an unproved exit-2 disagreement a "collision").
+
+### Breaking (CLI exit codes & library API — zero wire/repo migration)
+- **Honest typed failure taxonomy & exit codes (`#187`):**
+  - Exit `0`: verified
+  - Exit `1`: policy, missing pin, or usage error
+  - Exit `2`: disagreement (`YOUR NOTEBOOK AND THESE BYTES DISAGREE`, `A STATED DIGEST AND THESE BYTES DISAGREE`, `YOUR NOTEBOOK HOLDS TWO RECORDS FOR ONE GIT ID`, `ONE GIT ID WAS READ AS TWO DIFFERENT OBJECTS IN THIS RUN`, or `GIT'S COLLISION DETECTOR REFUSED THESE BYTES`) — unproved disagreements never use the word "collision"
+  - Exit `3`: damaged or unreadable `git-bolt` own file (e.g., a Notebook file)
+  - Exit `4`: `PROOF OF A HASH COLLISION` (two distinct Git objects in hand hashed by stock Git in one run to one Git ID)
+- **Library crate API cleanup (`#193`, `#195`):** retired 1.x SHA-1-only compatibility shims (`Oid`, `Dig`, `ZERO_OID`, `GitlinkMap`, `TreeEntry`, `ParsedCommit`, `VerifyReport`, `AncestryCoverage`, `insert_bolt_headers*`, `resolve_local_gitlinks*`, `verify_checked_out_submodules`, SHA-1 `RefTarget`/`RefUpdate`, `*_typed`/String wrappers, and `PinError`/`PinFailureKind`); unified all subsystems on `GitOid`, `BoltError` (private fields, `pub(crate) BoltError::of`, no lossy `From<String>`), and `EvidenceSink`.
 
 ### Added
-- **Install script:** `install.sh` is a prebuilt-binary installer for Linux x86-64, Linux AArch64 and macOS Arm64. The release workflow writes the release tag and the SHA-256 and BLAKE3 digests of the three binaries into the script and stages it in the `release-upload` artifact. A maintainer attaches the staged files to the release.
+- **Automatic raw evidence capture & collision proofs (`#188`):** saves disagreeing raw objects immutably in `<notebook>/evidence/` without deleting evidence, tracks watched Git IDs across runs, adds `git bolt evidence list` and `git bolt evidence find <repo>...`, and upgrades to exit `4` (`PROOF OF A HASH COLLISION`) with independent `printf`/`sha1sum`/`cmp` verification commands whenever stock Git hashes two distinct objects to one Git ID.
+- **Non-destructive Notebook repair (`#181`, `#184`):** `git bolt doctor --repair` keeps all readable records while backing up damaged files unchanged; `git bolt doctor --repair --set-aside-conflicts` first snapshots conflicting shards and watch notes into `evidence/` (enforced in types by `ConflictEvidenceSaved`) before rewriting active shards without the conflicting IDs. `git bolt doctor` / `doctor --json` now checks Notebook integrity directly.
+- **Hash-pinned `install.sh` & reproducible multi-builder release staging (`#166`, `e1cd027`):** `install.sh` verifies SHA-256 and optional BLAKE3 digests before installing on Linux x86-64/AArch64 and macOS Arm64, backed by 4 independent Linux builders (2 x86-64 + 2 AArch64) and 2 macOS Arm64 builders in `.github/workflows/release-artifacts.yml`.
+- **Lean 4 cache refinement proof & conformance vectors (`66098fc`, `26c0e0f`, `fc4e96d`, `91e29cd`):** machine-checked `lean/GitBolt/Frontier.lean` proving `GBFR` v4 warm-cache vs. cold-replay soundness plus frozen conformance vectors (`vectors/v3-conformance.json`, `vectors/v3-writer.json`, `vectors/history.json`).
+- **Lightweight digest-bound tags (`f849a47`):** documented and enabled `git bolt tag <prefix> [<rev>] --lightweight --digest-name`.
+
+### Changed & Fixed
+- **Pre-v4.0.0 Simplicity Pass (`#193`, `6c85a509`):** 3-family Simplicity Audit (`claude-fable-5.2`, `gemini-4-neon`, `gpt-6.3-astra`) + Rule 2 review; cut 571 net lines across `src/`, extracted shared `src/fsutil.rs` with typed `LockError`, fixed `Catalog::MAX_ENCODED_BYTES` for full SHA-256 `Fact::Named` catalogs, unified `HookInventory`/`OnboardingState`, and fixed CLI `--help`/`--notebook` edge cases.
+- **Pre-registered 3-family security & correctness audit (`audits/v4.0.0/REPORT.md`, `#194`, `#195`, `49c1c905`):** 27/27 clean-room reports across `claude-fable-5.2`, `gemini-4-neon`, and `gpt-6.3-astra` (Wayback-archived before running, 0 Critical findings). Fixed frontier tree-cut `cuts_hit` replay (`P8-1`), `--full-history` enforcement under `unlisted = ignore` (`P5`), same-fetch `Tree -> Commit` pin upgrades (`P5-01`), exit-4 proof preservation past later comparison errors (`EVID-01`), `OwnFiles` exit-3 Notebook write classification (`P2-03`), locked pre-write untouched-shard validation (`P2-2`), CLI option-value guards (`P4-1`), malformed double-hyphen hex-pin rejection (`P6-01`), shallow plain submodule coverage (`P7-1`), Windows `Cutoff::stable` byte-witness enforcement (`P8-2`), and `GitRepo::refresh_state()` after `git fetch` (`P9-01`). **236 tests** and **101 planted-fault controls**.
 
 ## 3.0.1 — 2026-12-16
 
