@@ -34,7 +34,7 @@ cargo causal --base main --locked          # optional locally; runs in Linux CI 
 2. `cargo fmt -- --check`
 3. `cargo clippy --all-targets --locked -- -D warnings` (`unsafe_code = "forbid"`, `unused_must_use = "deny"`, `unreachable_patterns = "deny"`, `clippy::correctness = "deny"`)
 4. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
-5. `cargo nextest run --locked`
+5. `cargo nextest run --locked` (on Linux and macOS, this includes the offline `install.sh` and stamp tool tests in `tools/test_install.sh`)
 6. `cargo test --doc --locked`
 7. `python3 tools/smoke_user_env.py` (clean-`$HOME` real-user shell scenarios)
 8. `python3 tools/controls.py` (verifies each planted fault fails a runtime test)

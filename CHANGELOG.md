@@ -2,6 +2,11 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## Unreleased
+
+### Added
+- **Install script:** `install.sh` is a prebuilt-binary installer for Linux x86-64, Linux AArch64 and macOS Arm64. The release workflow writes the release tag and the SHA-256 and BLAKE3 digests of the three binaries into the script and stages it in the `release-upload` artifact. A maintainer attaches the staged files to the release.
+
 ## 3.0.1 — 2026-12-16
 
 Patch release fixing `GIT_DIR` handling in opt-in stamping hooks for detached
