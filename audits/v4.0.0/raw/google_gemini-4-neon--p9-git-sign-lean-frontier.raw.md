@@ -1,0 +1,8 @@
+PASS — no concrete defects found.
+
+I audited all four files in partition `p9-git-sign-lean-frontier` (`src/git.rs`, `src/git/temp.rs`, `src/sign.rs`, and `lean/GitBolt/Frontier.lean`) against the defensive properties for `git-bolt` `v4.0.0`:
+
+- **`src/git.rs`**: Subprocess environment scrubbing (`scrubbed_git_cmd`, `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, `GIT_NO_LAZY_FETCH=1`), `resolve_real_git_with` (rejecting relative `PATH` entries and self-recursion), `BatchProc` response framing (owned take/re-park with kill+wait on any early exit, 512-byte header cap, 64 MiB pre-allocation check), deadlock-free scoped-thread stdin feeding (`run_cmd_with_input`), and strict SHA-1/SHA-256 tree/commit/tag parsers are sound.
+- **`src/git/temp.rs`**: Exclusive `0o700` directory creation with 128-bit unpredictable BLAKE3-derived names, `create_new` + `0o600` private file writes, and RAII cleanup on `Drop` are free of symlink/TOCTOU issues.
+- **`src/sign.rs`**: `gpgsig` / `gpgsig-sha256` extraction and re-attachment (including bodyless commits and fail-closed rejection of foreign/duplicate/unsupported headers), `GIT_*` env scrubbing, shell-free `split_git_cmdline`, wire-format validation for `SSHSIG` / OpenPGP v3–v6 / X.509 CMS `SignedData`, and cryptographic pre-/post-verification with signer-identity equality checks are sound.
+- **`lean/GitBolt/Frontier.lean`**: The Lean 4 formalization (`warm_refines_cold`, `absent_external_claim_needs_no_replay`, `multi_cut_replay_necessary`, `pending_replay_necessary`, and `standalone_prior_claims_necessary`) has no `sorry` or hidden axioms and faithfully models `DigestCache::needs_replay`, `MayContainSound`, and `ValidCut`.
