@@ -3,7 +3,7 @@ include!("../tools/require_nextest.rs");
 
 use git_bolt::canonical::{ContextKeys, build_canonical_commit};
 use git_bolt::chain::{
-    CommitmentStatus, VerifySession, add_blake3_headers_to_commit_oid_typed, inspect_commit_chain_in_session_oid, parse_commit_links_oid, parse_commit_oid,
+    CommitmentStatus, VerifySession, add_blake3_headers_to_commit, inspect_commit_chain_in_session_oid, parse_commit_links_oid, parse_commit_oid,
 };
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
 use git_bolt::hex::to_hex;
@@ -61,7 +61,7 @@ impl TestRepo {
         String::from_utf8(self.repo.as_mut().unwrap().read_object_oid(&oid).unwrap().1).unwrap()
     }
     fn stamp(&mut self, oid: GitOid) -> GitOid {
-        add_blake3_headers_to_commit_oid_typed(self.repo.as_mut().unwrap(), &oid).unwrap()
+        add_blake3_headers_to_commit(self.repo.as_mut().unwrap(), &oid).unwrap()
     }
     fn run(&self, args: &[&str], code: i32) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
@@ -192,7 +192,7 @@ fn copied_observations_follow_names_not_slots() {
     assert!(reply.contains("\"tree_checked\": false") && reply.contains("[\"verified\"]"), "{reply}");
     let false_claim = r.write(&[a], &one.replace(&ad, &"0".repeat(64)).replacen(&r.tree.to_hex(), &"4".repeat(40), 1), "contradiction");
     r.check(false_claim, 2);
-    assert!(add_blake3_headers_to_commit_oid_typed(r.repo.as_mut().unwrap(), &false_claim).is_err());
+    assert!(add_blake3_headers_to_commit(r.repo.as_mut().unwrap(), &false_claim).is_err());
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout() {
         assert!(result.contains("\"ambiguous\": true") && result.contains("\"digest\": null"), "{result}");
         r.run(&["id", "--v3", &ambiguous.to_hex()], 1);
         let descendant = r.write(&[ambiguous], "", "no context");
-        assert!(add_blake3_headers_to_commit_oid_typed(r.repo.as_mut().unwrap(), &descendant).is_err());
+        assert!(add_blake3_headers_to_commit(r.repo.as_mut().unwrap(), &descendant).is_err());
         let conflict = r.write(&[], &format!("{a}\n{}", b.replace(&resolved, &"0".repeat(64))), "conflict");
         r.check(conflict, 2);
         let contradictory = r.write(&[], &format!("{b} p={}:{}", sub.to_hex(), "0".repeat(64)), "ordering");
@@ -352,7 +352,7 @@ fn submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout() {
             r.write(&[], &format!("bolt-tree blake3 {} {resolved}\nbolt-gitlink blake3 {} {}", r.tree.to_hex(), sub.to_hex(), to_hex(&sub_digest)), "old");
         r.check(legacy, 0);
         assert_eq!(r.run(&["id", "--v3", &legacy.to_hex(), "--tree"], 0).trim(), format!("tree:blake3-v3:{resolved}"));
-        assert!(add_blake3_headers_to_commit_oid_typed(r.repo.as_mut().unwrap(), &legacy).is_err(), "no silent submodule downgrade");
+        assert!(add_blake3_headers_to_commit(r.repo.as_mut().unwrap(), &legacy).is_err(), "no silent submodule downgrade");
     }
 }
 
@@ -367,7 +367,7 @@ fn incomplete_arm_is_not_authority_and_does_not_hide_the_other_arm() {
     let tip = r.write(&[b, a], &record, "merge");
     let wrong = r.write(&[b, a], &record.replace(&aa, &"f".repeat(64)), "wrong");
     r.check(tip, 0);
-    r.repo.as_mut().unwrap().shallow.insert(b.as_sha1().unwrap());
+    r.repo.as_mut().unwrap().shallow.insert(b);
     let mut session = VerifySession::new(true);
     assert!(!r.status(tip, &mut session).is_failure());
     let report = session.links(&tip).unwrap();
@@ -375,7 +375,7 @@ fn incomplete_arm_is_not_authority_and_does_not_hide_the_other_arm() {
     assert_eq!(report.parents.iter().map(|p| p.as_str()).collect::<Vec<_>>(), ["unchecked", "verified"]);
     assert!(matches!(r.status(wrong, &mut session), CommitmentStatus::DigestMismatch { .. }));
     let plain = r.write(&[b], "", "partial");
-    assert!(add_blake3_headers_to_commit_oid_typed(r.repo.as_mut().unwrap(), &plain).is_err());
+    assert!(add_blake3_headers_to_commit(r.repo.as_mut().unwrap(), &plain).is_err());
 }
 
 #[test]

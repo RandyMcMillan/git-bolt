@@ -2,11 +2,18 @@ include!("../tools/require_nextest.rs");
 
 use blake3_servil_core::throughput::context_key;
 use blake3_servil_core::{Mode, convenience, initialize};
-use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{DigestCache, GitlinkMap, add_blake3_headers_to_commit, compute_commit_digest, insert_bolt_headers, parse_commit, verify_commit_chain};
-use git_bolt::git::{GitRepo, ObjKind, resolve_real_git};
+use git_bolt::canonical::{ContextKeys, H3Digest};
+use git_bolt::chain::{
+    DigestCache, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, compute_commit_digest_oid, insert_link_record, parse_commit_oid,
+    verify_commit_chain_oid,
+};
+use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
 use git_bolt::hex::to_hex;
-use git_bolt::hooks::{RefTarget, RefUpdate, check_revision, fsck_repo, verify_ref_batch};
+use git_bolt::hooks::{RefTarget, RefUpdate, format_inspection_human, fsck_repo, inspect_revision_links, verify_ref_batch};
+
+fn upd(refname: impl Into<String>, oid: GitOid) -> RefUpdate {
+    RefUpdate { refname: refname.into(), old_target: RefTarget::Delete, target: RefTarget::Object(oid) }
+}
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -60,17 +67,17 @@ fn init_carrying_repo(label: &str) -> (PathBuf, PathBuf, PathBuf) {
     run_git_ok(&repo_dir, &home, &["commit", "-m", "c1"]);
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let c1 = repo.rev_parse("HEAD").unwrap();
+    let c1 = repo.rev_parse_oid("HEAD").unwrap();
     let s1 = add_blake3_headers_to_commit(&mut repo, &c1).unwrap();
-    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &to_hex(&s1)]);
+    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &s1.to_hex()]);
 
     fs::write(repo_dir.join("dir_a/one.txt"), b"alpha content v2\n").unwrap();
     run_git_ok(&repo_dir, &home, &["add", "."]);
     run_git_ok(&repo_dir, &home, &["commit", "-m", "c2"]);
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let c2 = repo.rev_parse("HEAD").unwrap();
+    let c2 = repo.rev_parse_oid("HEAD").unwrap();
     let s2 = add_blake3_headers_to_commit(&mut repo, &c2).unwrap();
-    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &to_hex(&s2)]);
+    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &s2.to_hex()]);
 
     (root, home, repo_dir)
 }
@@ -97,11 +104,11 @@ fn disk_cache_persists_and_verifies_packed_repo() {
     let _ = fs::remove_file(&cache_path);
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let head = repo.rev_parse("HEAD").unwrap();
+    let head = repo.rev_parse_oid("HEAD").unwrap();
     let ctx = ContextKeys::new();
-    let head_b3 = compute_commit_digest(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
+    let head_b3 = compute_commit_digest_oid(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
 
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
+    verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", head)]).unwrap();
     let bytes = fs::read(&cache_path).unwrap();
     assert!(bytes.starts_with(b"GBFR\0\0\0\x04"));
     assert!(bytes.windows(32).any(|w| w == head_b3.as_slice()), "catalog must record packed verified commit digest");
@@ -111,12 +118,12 @@ fn disk_cache_persists_and_verifies_packed_repo() {
     run_git_ok(&repo_dir, &home, &["add", "."]);
     run_git_ok(&repo_dir, &home, &["commit", "-m", "c3"]);
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let c3 = repo.rev_parse("HEAD").unwrap();
+    let c3 = repo.rev_parse_oid("HEAD").unwrap();
     let s3 = add_blake3_headers_to_commit(&mut repo, &c3).unwrap();
-    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &to_hex(&s3)]);
+    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &s3.to_hex()]);
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let fsck = fsck_repo(&mut repo).unwrap();
+    let fsck = fsck_repo(&mut repo, true, None).unwrap();
     assert!(fsck.contains("3 carrying commit(s) verified"), "unexpected fsck: {fsck}");
 
     let _ = fs::remove_dir_all(&root);
@@ -130,21 +137,22 @@ fn rejected_fetch_never_persists_disk_cache() {
     let _ = fs::remove_file(&cache_path);
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let head = repo.rev_parse("HEAD").unwrap();
-    let (_, raw_head) = repo.read_object(&head).unwrap();
-    let parsed = parse_commit(raw_head.clone()).unwrap();
-    let expected_parents: Vec<_> = git_bolt::chain::parse_link_records(&raw_head).unwrap()[0].parents().iter().map(|p| *p.1.as_bytes()).collect();
-    let forged_bytes = insert_bolt_headers(&raw_head, &parsed.tree, &[0xaa; 32], &expected_parents, &GitlinkMap::new());
-    let forged_oid = repo.hash_object_write(ObjKind::Commit, &forged_bytes).unwrap();
+    let head = repo.rev_parse_oid("HEAD").unwrap();
+    let (_, raw_head) = repo.read_object_oid(&head).unwrap();
+    let parsed = parse_commit_oid(raw_head.clone(), ObjectFormat::Sha1).unwrap();
+    let expected_parents: Vec<_> = git_bolt::chain::parse_link_records(&raw_head).unwrap()[0].parents().to_vec();
+    let forged_rec = LinkRecord::new((parsed.tree, H3Digest::from_hex(&"aa".repeat(32)).unwrap()), expected_parents, H3GitlinkMap::new()).unwrap();
+    let forged_bytes = insert_link_record(&raw_head, &forged_rec).unwrap();
+    let forged_oid = repo.hash_object_write_oid(ObjKind::Commit, &forged_bytes).unwrap();
 
-    let err = verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/forged".into(), target: RefTarget::Object(forged_oid) }]).unwrap_err();
-    assert!(err.contains("bolt-links t mismatch"), "expected mismatch, got: {err}");
+    let err = verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/forged", forged_oid)]).unwrap_err();
+    assert!(err.message().contains("bolt-links t mismatch"), "expected mismatch, got: {err}");
     assert!(!cache_path.exists(), "rejected fetch must not create a manifest");
 
     // Populate a valid cache, then verify another rejected fetch leaves the exact file bytes untouched.
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
+    verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", head)]).unwrap();
     let before_bytes = fs::read(&cache_path).unwrap();
-    assert!(verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/forged".into(), target: RefTarget::Object(forged_oid) }]).is_err());
+    assert!(verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/forged", forged_oid)]).is_err());
     let after_bytes = fs::read(&cache_path).unwrap();
     assert_eq!(before_bytes, after_bytes, "rejected fetch must not modify a manifest");
 
@@ -158,11 +166,11 @@ fn corrupt_cache_checksum_is_rejected_and_rebuilt() {
     let cache_path = repo_dir.join(".git/bolt-frontier/manifest");
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let head = repo.rev_parse("HEAD").unwrap();
+    let head = repo.rev_parse_oid("HEAD").unwrap();
     let ctx = ContextKeys::new();
-    let head_b3 = compute_commit_digest(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
+    let head_b3 = compute_commit_digest_oid(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
 
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
+    verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", head)]).unwrap();
 
     // Change the digest without updating the checksum.
     let mut raw = fs::read(&cache_path).unwrap();
@@ -172,7 +180,7 @@ fn corrupt_cache_checksum_is_rejected_and_rebuilt() {
     fs::write(&cache_path, &raw).unwrap();
 
     let good_pin = format!("refs/tags/v1.0.0+blake3-{}", to_hex(&head_b3));
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin, target: RefTarget::Object(head) }]).expect("bad checksum must cause a fresh read");
+    verify_ref_batch(&mut repo, &[upd(good_pin, head)]).expect("bad checksum must cause a fresh read");
 
     // Rebuilt cache must now contain the restored true digest.
     let rebuilt = fs::read(&cache_path).unwrap();
@@ -191,38 +199,34 @@ fn overlap_and_repack_invalidate_even_a_checksummed_catalog() {
     let cache_path = repo_dir.join(".git/bolt-frontier/manifest");
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let head = repo.rev_parse("HEAD").unwrap();
+    let head = repo.rev_parse_oid("HEAD").unwrap();
     let ctx = ContextKeys::new();
-    let head_b3 = compute_commit_digest(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
+    let head_b3 = compute_commit_digest_oid(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
     let good_pin = format!("refs/tags/v1.0.0+blake3-{}", to_hex(&head_b3));
 
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
+    verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", head)]).unwrap();
 
     // With the pack unchanged, prove the hook actually consulted the catalog.
     resign_cache(&cache_path, |body| {
         let pos = body.windows(32).position(|w| w == head_b3.as_slice()).expect("head_b3 in cache");
         body[pos..pos + 32].copy_from_slice(&[0xde; 32]);
     });
-    assert!(
-        verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin.clone(), target: RefTarget::Object(head) }]).is_err(),
-        "sanity check: checksummed entry was not consulted"
-    );
+    assert!(verify_ref_batch(&mut repo, &[upd(good_pin.clone(), head)]).is_err(), "sanity check: checksummed entry was not consulted");
 
     // A loose shadow of a packed parent invalidates reuse. Identical
     // packed copies are a different case (thin fetch tests in frontier.rs).
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, loose).unwrap();
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin.clone(), target: RefTarget::Object(head) }]).expect("loose shadow requires a fresh walk");
+    verify_ref_batch(&mut repo, &[upd(good_pin.clone(), head)]).expect("loose shadow requires a fresh walk");
     fs::remove_file(path).unwrap();
-    assert!(verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin.clone(), target: RefTarget::Object(head) }]).is_err());
+    assert!(verify_ref_batch(&mut repo, &[upd(good_pin.clone(), head)]).is_err());
     // Add one dummy commit & gc so the pack hash changes cleanly while head remains reachable.
     fs::write(repo_dir.join("dir_b/two.txt"), b"beta v2\n").unwrap();
     run_git_ok(&repo_dir, &home, &["add", "."]);
     run_git_ok(&repo_dir, &home, &["commit", "-m", "c3"]);
     run_git_ok(&repo_dir, &home, &["gc", "--prune=now", "--no-cruft", "--quiet"]);
 
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: good_pin, target: RefTarget::Object(head) }])
-        .expect("repack changing pack hash/fingerprint must invalidate old cached entries");
+    verify_ref_batch(&mut repo, &[upd(good_pin, head)]).expect("repack changing pack hash/fingerprint must invalidate old cached entries");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -234,19 +238,21 @@ fn fsck_and_check_ignore_even_a_checksummed_catalog() {
     let cache_path = repo_dir.join(".git/bolt-frontier/manifest");
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let head = repo.rev_parse("HEAD").unwrap();
+    let head = repo.rev_parse_oid("HEAD").unwrap();
     let ctx = ContextKeys::new();
-    let true_b3 = compute_commit_digest(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
+    let true_b3 = compute_commit_digest_oid(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
 
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
+    verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", head)]).unwrap();
     resign_cache(&cache_path, |body| {
         let pos = body.windows(32).position(|w| w == true_b3.as_slice()).expect("true_b3 in cache");
         body[pos..pos + 32].copy_from_slice(&[0xde; 32]);
     });
 
-    let fsck_out = fsck_repo(&mut repo).expect("fsck must ignore the catalog");
+    let fsck_out = fsck_repo(&mut repo, true, None).expect("fsck must ignore the catalog");
     assert!(fsck_out.contains("2 carrying commit(s) verified"), "unexpected fsck output: {fsck_out}");
-    let chk_out = check_revision(&mut repo, "HEAD", Some(&true_b3), false).expect("check --expect must ignore the catalog");
+    let (chk_rep, chk_links) = inspect_revision_links(&mut repo, "HEAD", Some(&true_b3), None, false, false).expect("check --expect must ignore the catalog");
+    assert!(chk_rep.status.failure_message().is_none());
+    let chk_out = format_inspection_human("HEAD", &chk_rep, chk_links.as_ref());
     assert!(chk_out.contains(&to_hex(&true_b3)));
 
     let _ = fs::remove_dir_all(&root);
@@ -258,20 +264,20 @@ fn pinned_ref_mismatch_still_fails_closed_on_cached_verified_commit() {
     run_git_ok(&repo_dir, &home, &["gc", "--quiet"]);
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let head = repo.rev_parse("HEAD").unwrap();
+    let head = repo.rev_parse_oid("HEAD").unwrap();
     let ctx = ContextKeys::new();
-    let true_b3 = compute_commit_digest(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
+    let true_b3 = compute_commit_digest_oid(&mut repo, &ctx, &head, &mut DigestCache::memory_only()).unwrap();
 
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(head) }]).unwrap();
+    verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", head)]).unwrap();
 
     // Wrong +blake3- pin targeting cached commit MUST still fail closed!
     let bad_ref = format!("refs/tags/v1.0.0+blake3-{}", "0".repeat(64));
-    let err = verify_ref_batch(&mut repo, &[RefUpdate { refname: bad_ref, target: RefTarget::Object(head) }]).unwrap_err();
-    assert!(err.contains("BLAKE3 digest mismatch"), "wrong pin on cached commit must fail closed, got: {err}");
+    let err = verify_ref_batch(&mut repo, &[upd(bad_ref, head)]).unwrap_err();
+    assert!(err.message().contains("BLAKE3 digest mismatch"), "wrong pin on cached commit must fail closed, got: {err}");
 
     // Matching +blake3- pin targeting cached commit MUST succeed!
     let good_ref = format!("refs/tags/v1.0.0+blake3-{}", to_hex(&true_b3));
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: good_ref, target: RefTarget::Object(head) }]).unwrap();
+    verify_ref_batch(&mut repo, &[upd(good_ref, head)]).unwrap();
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -291,9 +297,9 @@ fn alternates_disable_disk_cache_and_worktree_uses_common_dir() {
     run_git_ok(&wt_dir, &home, &["add", "."]);
     run_git_ok(&wt_dir, &home, &["commit", "-m", "wt commit"]);
     let mut wt_repo = GitRepo::open(Some(&wt_dir)).unwrap();
-    let wt_head = wt_repo.rev_parse("HEAD").unwrap();
+    let wt_head = wt_repo.rev_parse_oid("HEAD").unwrap();
     let stamped = add_blake3_headers_to_commit(&mut wt_repo, &wt_head).unwrap();
-    run_git_ok(&wt_dir, &home, &["update-ref", "refs/heads/wt-branch", &to_hex(&stamped)]);
+    run_git_ok(&wt_dir, &home, &["update-ref", "refs/heads/wt-branch", &stamped.to_hex()]);
     assert!(cache_path.is_file(), "linked worktree must write to the shared frontier");
 
     // 2. Non-empty objects/info/alternates disables disk cache cleanly (no cache created when absent).
@@ -302,8 +308,8 @@ fn alternates_disable_disk_cache_and_worktree_uses_common_dir() {
     fs::create_dir_all(alt.parent().unwrap()).unwrap();
     fs::write(&alt, "/nonexistent/alternate/objects\n").unwrap();
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let main_head = repo.rev_parse("refs/heads/main").unwrap();
-    verify_ref_batch(&mut repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(main_head) }]).unwrap();
+    let main_head = repo.rev_parse_oid("refs/heads/main").unwrap();
+    verify_ref_batch(&mut repo, &[upd("refs/remotes/origin/main", main_head)]).unwrap();
     assert!(!cache_path.exists(), "active alternates must disable disk cache creation");
 
     let _ = fs::remove_dir_all(&root);
@@ -324,9 +330,9 @@ fn cached_subtree_with_submodule_still_resolves_bolt_gitlink() {
     run_git_ok(&sub_dir, &home, &["add", "."]);
     run_git_ok(&sub_dir, &home, &["commit", "-m", "sub1"]);
     let mut sub_repo = GitRepo::open(Some(&sub_dir)).unwrap();
-    let sub_c1 = sub_repo.rev_parse("HEAD").unwrap();
+    let sub_c1 = sub_repo.rev_parse_oid("HEAD").unwrap();
     let sub_s1 = add_blake3_headers_to_commit(&mut sub_repo, &sub_c1).unwrap();
-    run_git_ok(&sub_dir, &home, &["update-ref", "refs/heads/main", &to_hex(&sub_s1)]);
+    run_git_ok(&sub_dir, &home, &["update-ref", "refs/heads/main", &sub_s1.to_hex()]);
 
     run_git_ok(&super_dir, &home, &["init", "-b", "main"]);
     fs::create_dir_all(super_dir.join("plain_dir")).unwrap();
@@ -338,30 +344,30 @@ fn cached_subtree_with_submodule_still_resolves_bolt_gitlink() {
     // Pack superproject and warm plain-tree cache (deps/ is packed with legacy_gl == 1).
     run_git_ok(&super_dir, &home, &["gc", "--quiet"]);
     let mut super_repo = GitRepo::open(Some(&super_dir)).unwrap();
-    let c_plain = super_repo.rev_parse("HEAD").unwrap();
+    let c_plain = super_repo.rev_parse_oid("HEAD").unwrap();
     let s1 = add_blake3_headers_to_commit(&mut super_repo, &c_plain).unwrap();
-    run_git_ok(&super_dir, &home, &["update-ref", "refs/heads/main", &to_hex(&s1)]);
+    run_git_ok(&super_dir, &home, &["update-ref", "refs/heads/main", &s1.to_hex()]);
     // Verify via verify_ref_batch after packing a plain commit whose deps/ subtree has legacy_gl == 1.
     run_git_ok(&super_dir, &home, &["gc", "--quiet"]);
     let mut super_repo = GitRepo::open(Some(&super_dir)).unwrap();
-    verify_ref_batch(&mut super_repo, &[RefUpdate { refname: "refs/remotes/origin/main".into(), target: RefTarget::Object(s1) }]).unwrap();
+    verify_ref_batch(&mut super_repo, &[upd("refs/remotes/origin/main", s1)]).unwrap();
 
     // Now commit a change strictly under plain_dir/ while deps/ tree OID stays unchanged & packed:
-    // resolve_local_gitlinks_cached MUST NOT skip deps/ (legacy_gl == 1) and MUST attach bolt-gitlink!
+    // resolve_v3_gitlinks_cached MUST NOT skip deps/ (legacy_gl == 1) and MUST attach bolt-links g=!
     fs::write(super_dir.join("plain_dir/p.txt"), b"plain v2\n").unwrap();
     run_git_ok(&super_dir, &home, &["add", "plain_dir/p.txt"]);
     run_git_ok(&super_dir, &home, &["commit", "-m", "touch plain_dir"]);
     let mut super_repo = GitRepo::open(Some(&super_dir)).unwrap();
-    let c2 = super_repo.rev_parse("HEAD").unwrap();
+    let c2 = super_repo.rev_parse_oid("HEAD").unwrap();
     let s2 = add_blake3_headers_to_commit(&mut super_repo, &c2).unwrap();
-    run_git_ok(&super_dir, &home, &["update-ref", "refs/heads/main", &to_hex(&s2)]);
+    run_git_ok(&super_dir, &home, &["update-ref", "refs/heads/main", &s2.to_hex()]);
 
     let raw_s2 = run_git_ok(&super_dir, &home, &["cat-file", "-p", "HEAD"]);
-    assert!(raw_s2.contains(&format!(" g={}:", to_hex(&sub_s1))), "cached subtree must still resolve gitlink:\n{raw_s2}");
+    assert!(raw_s2.contains(&format!(" g={}:", sub_s1.to_hex())), "cached subtree must still resolve gitlink:\n{raw_s2}");
     let ctx = ContextKeys::new();
-    let rep = verify_commit_chain(&mut super_repo, &ctx, &s2, None, true, false).unwrap();
+    let rep = verify_commit_chain_oid(&mut super_repo, &ctx, &s2, None, true, false).unwrap();
     assert_eq!(rep.submodules.legacy_gitlinks(), 1);
-    let (_, links) = git_bolt::hooks::inspect_revision_links(&mut super_repo, "HEAD", None, None, true, false).unwrap();
+    let (_, links) = inspect_revision_links(&mut super_repo, "HEAD", None, None, true, false).unwrap();
     assert_eq!(links.unwrap().submodules().unwrap().asserted_blake3_gitlinks, 1);
 
     let _ = fs::remove_dir_all(&root);

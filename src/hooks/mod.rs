@@ -4,22 +4,16 @@ mod doctor;
 mod events;
 mod inspect;
 
-pub use crate::anchor::validate_tag_prefix;
-pub use doctor::{DoctorReport, doctor_repair, doctor_repair_options, doctor_report, doctor_report_json, status_report, status_report_json};
+pub use crate::anchor::{parse_digest_bound_tag_name, validate_tag_prefix};
+pub use doctor::{DoctorReport, doctor_repair, doctor_report, doctor_report_json, status_report, status_report_json};
 pub use events::{
-    RefTarget, RefUpdate, parse_ref_transaction_lines, run_post_commit_hook, run_post_commit_hook_typed, run_post_merge_hook, run_post_merge_hook_typed,
-    run_post_rewrite_hook, run_post_rewrite_hook_typed, run_reference_transaction_hook, run_reference_transaction_hook_typed, verify_ref_batch,
-    verify_single_ref,
+    RefTarget, RefUpdate, parse_ref_transaction_lines, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook,
+    verify_ref_batch, verify_single_ref,
 };
-pub use inspect::{
-    check_revision, coverage_report, coverage_report_verbose, coverage_report_verbose_typed, create_bolt_tag, create_bolt_tag_typed, format_bolt_tag,
-    format_bolt_tag_typed, format_inspection_human, format_inspection_json, format_links_human, format_verify_report_human, format_verify_report_json,
-    format_verify_report_oid_human, format_verify_report_oid_json, fsck_repo, fsck_repo_with_options, fsck_repo_with_options_typed, inspect_revision,
-    inspect_revision_links, inspect_revision_links_typed, inspect_revision_oid, parse_digest_bound_tag_name, verify_all_bolt_tags, verify_all_bolt_tags_typed,
-    verify_bolt_tag, verify_bolt_tag_typed,
-};
+pub use inspect::{coverage_report, format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links};
 
 use crate::canonical::sanitize_for_tty;
+use crate::error::BoltError;
 use crate::git::{GitRepo, MAX_METADATA_OBJECT_BYTES, resolve_real_git, scrubbed_git_cmd};
 use std::env;
 use std::fs;
@@ -267,15 +261,14 @@ pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
     }
 }
 
-/// True for non-bare local branch and operational refs (`HEAD`, `refs/heads/*`,
-/// `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/rewritten/*`, `refs/jj/*`, `*_HEAD`, `AUTO_MERGE`)
-/// that Git or Jujutsu updates locally without incoming remote commits; these are still verified for
-/// BLAKE3 tampering and `+blake3-` ref pins, but are exempt from `bolt.missing` rejection.
-pub(super) fn open_repo_for_hook() -> Result<GitRepo, String> {
+/// Open the repository targeted by a Git hook, honoring Git's `GIT_DIR` when set
+/// (e.g. during `git clone` or detached `--git-dir` invocations).
+pub(super) fn open_repo_for_hook() -> Result<GitRepo, BoltError> {
     match env::var_os("GIT_DIR").filter(|v| !v.is_empty()) {
         Some(gd) => GitRepo::open_with_git_dir(std::path::Path::new(&gd)),
         None => GitRepo::open(None),
     }
+    .map_err(BoltError::policy)
 }
 
 #[cfg(test)]

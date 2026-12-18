@@ -5,14 +5,15 @@
 //! Replacing a file concurrently or dropping an old run can only cause misses.
 use super::{B3Digest, GitOid, ObjectFormat, Path, Reader, hash_with_context_key, put_u32_count};
 use crate::canonical::{H3Digest, MAX_TREE_DEPTH};
-use crate::notebook::atomic_write_new_file;
+use crate::fsutil::atomic_write_new_file;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 const CONTEXT: &str = "git-bolt frontier page v4";
 const FANOUT: usize = 128;
-const PAGE_LIMIT: usize = 1 + FANOUT * (32 + 1 + 32 + 32 + 2 + 8 + 8 + 4);
+const MAX_OID_BYTES: usize = 32;
+const PAGE_LIMIT: usize = 1 + FANOUT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES);
 const MAX_RECORDS: usize = 3_000_000;
 // Conservative writer cap so even an all-commit SHA-256 run (119 B/row + index pages) fits MAX_BYTES.
 const MAX_WRITE_RECORDS: usize = 2_000_000;
@@ -99,6 +100,10 @@ pub(crate) enum Fact {
 }
 
 impl Fact {
+    /// Maximum encoded size of a single `Fact` row:
+    /// tag (1) + H1 digest (32) + H3 digest (32) + asserted (8) + claims_id (4) + height (2) + links (8) = 87 B.
+    pub(super) const MAX_ENCODED_BYTES: usize = 1 + 32 + 32 + 8 + 4 + 2 + 8;
+
     fn is_valid(self) -> bool {
         match self {
             Self::Tree(_, height, _) => (1..=MAX_TREE_DEPTH).contains(&height),
@@ -164,6 +169,8 @@ struct Page {
 }
 
 impl Page {
+    const ENCODED_BYTES: usize = 4 + 2 + 32;
+
     fn encode(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.offset.to_le_bytes());
         out.extend_from_slice(&self.len.to_le_bytes());
@@ -298,6 +305,11 @@ pub(super) struct Catalog {
 }
 
 impl Catalog {
+    /// Exact upper bound on `Catalog::encode` bytes (both SHA-1 and SHA-256):
+    /// hot_count (4) + HOT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES)
+    /// + runs_count (4) + RUNS * (slot (1) + count (4) + Page::ENCODED_BYTES).
+    pub(super) const MAX_ENCODED_BYTES: u64 = (4 + HOT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES) + 4 + RUNS * (1 + 4 + Page::ENCODED_BYTES)) as u64;
+
     pub(super) fn lookup(&mut self, common: &Path, oid: &GitOid) -> Option<Fact> {
         if let Some(fact) = self.hot.get(oid) {
             return Some(*fact);
@@ -366,5 +378,43 @@ impl Catalog {
             c.runs.push(Run { slot, count: r.count(MAX_RECORDS)?, root: Page::decode(r)?, file: None, loaded: HashMap::new() });
         }
         Some(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_encoded_bytes_covers_maximal_sha256_named_catalog() {
+        let mut catalog = Catalog::default();
+        for i in 0..HOT {
+            let mut oid = [0u8; 32];
+            oid[0..8].copy_from_slice(&(i as u64).to_be_bytes());
+            catalog.hot.insert(GitOid::Sha256(oid), Fact::Named([0x11; 32], H3Digest::from_bytes([0x22; 32]), 1, 2, 3));
+        }
+        for slot in 0..RUNS {
+            catalog.runs.push(Run {
+                slot: slot as u8,
+                count: MAX_RECORDS,
+                root: Page { offset: 1234, len: PAGE_LIMIT as u16, checksum: [0x55; 32] },
+                file: None,
+                loaded: HashMap::new(),
+            });
+        }
+        let mut encoded = Vec::new();
+        catalog.encode(&mut encoded).expect("maximal catalog must encode");
+        assert!(encoded.len() > 16 * 1024, "maximal SHA-256 named catalog exceeds 16 KiB: {}", encoded.len());
+        assert!(
+            encoded.len() as u64 <= Catalog::MAX_ENCODED_BYTES,
+            "encoded length {} exceeds Catalog::MAX_ENCODED_BYTES {}",
+            encoded.len(),
+            Catalog::MAX_ENCODED_BYTES
+        );
+        let mut reader = Reader::new(&encoded);
+        let decoded = Catalog::decode(&mut reader, ObjectFormat::Sha256).expect("maximal catalog must decode");
+        assert_eq!(decoded.hot.len(), HOT);
+        assert_eq!(decoded.runs.len(), RUNS);
+        assert!(reader.is_eof());
     }
 }

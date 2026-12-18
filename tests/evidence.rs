@@ -373,3 +373,65 @@ fn read_only_never_writes_evidence_even_on_writable_notebook_dir() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn fsck_captures_stated_digest_evidence_and_verify_cli_help_and_flags() {
+    let root = fresh_dir("fsck-evidence-and-verify-cli");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    let nb = root.join("notebook");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &home, &["init", "-b", "main"]);
+    fs::write(repo.join("f.txt"), "honest\n").unwrap();
+    git_ok(&repo, &home, &["add", "f.txt"]);
+    git_ok(&repo, &home, &["commit", "-m", "init"]);
+
+    // 1. `verify pins --help` and `verify tag --help` exit 0 with subcommand help;
+    //    `verify --read-only HEAD` fails closed instead of silently dropping `HEAD`.
+    let pins_help = bolt(&repo, &home, &["verify", "pins", "--help"]);
+    assert!(pins_help.status.success(), "stderr: {}", String::from_utf8_lossy(&pins_help.stderr));
+    assert!(String::from_utf8_lossy(&pins_help.stdout).contains("verify pins"));
+
+    let tag_help = bolt(&repo, &home, &["verify", "tag", "--help"]);
+    assert!(tag_help.status.success(), "stderr: {}", String::from_utf8_lossy(&tag_help.stderr));
+    assert!(String::from_utf8_lossy(&tag_help.stdout).contains("verify tag"));
+
+    let bad_mix = bolt(&repo, &home, &["verify", "--read-only", "HEAD"]);
+    assert_eq!(bad_mix.status.code(), Some(1), "mixed flag + rev must fail closed: {}", String::from_utf8_lossy(&bad_mix.stderr));
+
+    // `--notebook --read-only` must fail closed and never create a file named `--read-only`.
+    let bad_nb = bolt(&repo, &home, &["scan", "--notebook", "--read-only"]);
+    assert_eq!(bad_nb.status.code(), Some(1), "option-like --notebook value must fail closed: {}", String::from_utf8_lossy(&bad_nb.stderr));
+    assert!(!repo.join("--read-only").exists(), "--notebook --read-only must never write a file named --read-only");
+
+    // 2. `fsck` on a repo with a forged carrying commit captures evidence in `<notebook>/evidence/`.
+    let mut grepo = git_bolt::git::GitRepo::open(Some(&repo)).unwrap();
+    let head = grepo.rev_parse_oid("HEAD").unwrap();
+    let (_, raw) = grepo.read_object_oid(&head).unwrap();
+    let parsed = git_bolt::chain::parse_commit_oid(raw.clone(), ObjectFormat::Sha1).unwrap();
+    let forged_rec = git_bolt::chain::LinkRecord::new(
+        (parsed.tree, git_bolt::canonical::H3Digest::from_hex(&"00".repeat(32)).unwrap()),
+        vec![],
+        git_bolt::chain::H3GitlinkMap::new(),
+    )
+    .unwrap();
+    let forged_bytes = git_bolt::chain::insert_link_record(&raw, &forged_rec).unwrap();
+    let forged_oid = grepo.hash_object_write_oid(ObjKind::Commit, &forged_bytes).unwrap();
+    git_ok(&repo, &home, &["update-ref", "refs/heads/forged", &forged_oid.to_hex()]);
+
+    let fsck = Command::new(bolt_bin())
+        .args(["fsck"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_BOLT_NOTEBOOK", &nb)
+        .output()
+        .unwrap();
+    assert_eq!(fsck.status.code(), Some(2), "forged carrying commit must exit 2: {}", String::from_utf8_lossy(&fsck.stderr));
+    let ev = nb.join("evidence");
+    let idx = EvidenceIndex::load(&ev).unwrap();
+    assert!(!idx.objects_for(&forged_oid).is_empty(), "fsck must capture conflicting commit bytes into evidence/");
+
+    let _ = fs::remove_dir_all(&root);
+}

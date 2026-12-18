@@ -4,10 +4,11 @@
 //! so alternating between repositories doesn't invalidate every checkpoint.
 //! An old writer, an external edit, or a lost file breaks the trail. The
 //! fallback checks every observation again; it never resets the Notebook.
-use super::{Notebook, atomic_write_new_file, read_bounded_regular_bytes_opt};
+use super::Notebook;
 use crate::cache::{Cutoff, FileFingerprint, Mark, witness};
 use crate::canonical::{B3Digest, hash_with_context_key};
 use crate::error::BoltError;
+use crate::fsutil::{atomic_write_new_file, parent_or_dot, read_bounded_regular_bytes_opt};
 use crate::git::{GitOid, ObjKind};
 use std::{fs, io::Write, path::Path};
 
@@ -97,7 +98,7 @@ pub(super) fn append(path: &Path, single: bool, merge: super::PreparedMerge) -> 
 }
 
 fn advance(path: &Path, single: bool, trail: Option<Trail>, added: usize) -> Option<Mark> {
-    let cutoff = Cutoff::capture(if single { super::parent_or_dot(path) } else { path })?;
+    let cutoff = Cutoff::capture(if single { parent_or_dot(path) } else { path })?;
     if added == 0
         && let Some(t) = &trail
         && cutoff == t.latest.cutoff
@@ -132,7 +133,7 @@ impl Notebook {
         store_covered: impl FnOnce() -> bool,
     ) -> Result<HookMerge, super::MergeFailure> {
         let single = Self::is_single_file_path(path);
-        let _lock = Self::write_lock(path, single).map_err(|e| super::MergeFailure::from_err(e.into()))?;
+        let _lock = Self::write_lock(path, single).map_err(|e| super::MergeFailure::from_err(e.into_bolt_error()))?;
         let trail = if single { None } else { Trail::load(path) };
         if let Some(mark) = prior {
             let covered = match &trail {

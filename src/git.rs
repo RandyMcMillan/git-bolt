@@ -24,10 +24,6 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
-pub type Oid = [u8; 20];
-pub type Dig = [u8; 32];
-
-pub const ZERO_OID: Oid = [0u8; 20];
 pub const MAX_METADATA_OBJECT_BYTES: usize = 64 << 20;
 
 /// Git repository object hash algorithm (`extensions.objectFormat`).
@@ -143,17 +139,10 @@ impl GitOid {
             ObjectFormat::Sha256 => bytes.try_into().map(Self::Sha256).map_err(bad),
         }
     }
-
-    pub fn as_sha1(self) -> Result<Oid, String> {
-        match self {
-            Self::Sha1(b) => Ok(b),
-            Self::Sha256(_) => Err("cannot convert sha256 GitOid to 20-byte sha1 Oid; use the *_oid API".into()),
-        }
-    }
 }
 
-impl From<Oid> for GitOid {
-    fn from(oid: Oid) -> Self {
+impl From<[u8; 20]> for GitOid {
+    fn from(oid: [u8; 20]) -> Self {
         Self::Sha1(oid)
     }
 }
@@ -200,10 +189,6 @@ pub struct StoreError {
 }
 
 impl StoreError {
-    pub fn missing(oid: &Oid) -> Self {
-        Self::missing_oid(&GitOid::Sha1(*oid))
-    }
-
     pub fn missing_oid(oid: &GitOid) -> Self {
         Self::missing_msg(format!("missing git object {}", oid.to_hex()))
     }
@@ -365,8 +350,7 @@ pub struct GitRepo {
     pub is_bare: bool,
     pub object_format: ObjectFormat,
     work_tree_path: Option<PathBuf>,
-    pub shallow: HashSet<Oid>,
-    shallow_sha256: HashSet<[u8; 32]>,
+    pub shallow: HashSet<GitOid>,
     batch: Option<BatchProc>,
     partial_clone: Cell<Option<bool>>,
 }
@@ -447,7 +431,6 @@ impl GitRepo {
             ObjectFormat::from_name(fmt_str).ok_or_else(|| format!("unsupported git object format {fmt_str:?}; git-bolt supports sha1 and sha256"))?;
 
         let mut shallow = HashSet::new();
-        let mut shallow_sha256 = HashSet::new();
         let shallow_file = common_dir.join("shallow");
         match fs::symlink_metadata(&shallow_file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -462,14 +445,7 @@ impl GitRepo {
                     if s.is_empty() {
                         continue;
                     }
-                    match GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))? {
-                        GitOid::Sha1(b) => {
-                            shallow.insert(b);
-                        }
-                        GitOid::Sha256(b) => {
-                            shallow_sha256.insert(b);
-                        }
-                    }
+                    shallow.insert(GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?);
                 }
             }
         }
@@ -492,7 +468,7 @@ impl GitRepo {
             }
         };
 
-        Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, shallow_sha256, batch: None, partial_clone: Cell::new(None) })
+        Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, batch: None, partial_clone: Cell::new(None) })
     }
 
     /// Start the transaction's object reader against the current pack set,
@@ -502,22 +478,14 @@ impl GitRepo {
     }
 
     /// Whether `oid` is an active shallow graft in this repository.
-    /// For SHA-1 repositories, `self.shallow` (the 1.x public field) is authoritative so callers
-    /// that mutate `repo.shallow` after `open` observe immediate effect.
+    /// Return whether `oid` is an active shallow graft in this repository.
     pub(crate) fn is_shallow_graft(&self, oid: &GitOid) -> bool {
-        match (self.object_format, *oid) {
-            (ObjectFormat::Sha1, GitOid::Sha1(b)) => self.shallow.contains(&b),
-            (ObjectFormat::Sha256, GitOid::Sha256(b)) => self.shallow_sha256.contains(&b),
-            _ => false,
-        }
+        oid.format() == self.object_format && self.shallow.contains(oid)
     }
 
     /// Whether this repository currently has any active shallow grafts.
     pub(crate) fn has_shallow_grafts(&self) -> bool {
-        match self.object_format {
-            ObjectFormat::Sha1 => !self.shallow.is_empty(),
-            ObjectFormat::Sha256 => !self.shallow_sha256.is_empty(),
-        }
+        !self.shallow.is_empty()
     }
 
     /// Collect every ref under `refs/`, plus detached `HEAD` when present.
@@ -532,14 +500,6 @@ impl GitRepo {
             refs.push(("HEAD".to_owned(), head_oid));
         }
         Ok(refs)
-    }
-
-    /// Snapshot of all active shallow grafts in format-tagged form (single source of truth).
-    pub(crate) fn effective_shallow_oids(&self) -> HashSet<GitOid> {
-        match self.object_format {
-            ObjectFormat::Sha1 => self.shallow.iter().copied().map(GitOid::Sha1).collect(),
-            ObjectFormat::Sha256 => self.shallow_sha256.iter().copied().map(GitOid::Sha256).collect(),
-        }
     }
 
     pub fn cmd(&self) -> Command {
@@ -561,20 +521,9 @@ impl GitRepo {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut child =
-            self.cmd().args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("spawn git: {e}"))?;
-        let mut stdin = child.stdin.take().ok_or_else(|| "missing git child stdin".to_string())?;
-        let (write_res, out_res) = std::thread::scope(|s| {
-            let writer = s.spawn(move || stdin.write_all(input));
-            let out = child.wait_with_output();
-            let w = writer.join().map_err(|_| std::io::Error::other("stdin writer thread panicked")).and_then(|r| r);
-            (w, out)
-        });
-        let out = out_res.map_err(|e| format!("wait git: {e}"))?;
-        if out.status.success() {
-            write_res.map_err(|e| format!("write git stdin: {e}"))?;
-        }
-        Ok(out)
+        let mut cmd = self.cmd();
+        cmd.args(args);
+        run_cmd_with_input(cmd, Some(input))
     }
 
     pub fn rev_parse_oid(&self, rev: &str) -> Result<GitOid, String> {
@@ -584,14 +533,6 @@ impl GitRepo {
         }
         let s = String::from_utf8_lossy(&out.stdout);
         GitOid::from_hex(s.trim(), self.object_format).map_err(|e| format!("bad oid for {rev:?}: {e}"))
-    }
-
-    pub(crate) fn require_sha1(&self, api: &str) -> Result<(), String> {
-        self.require_sha1_with(api, &format!("{api}_oid"))
-    }
-
-    pub(crate) fn require_sha1_with(&self, api: &str, replacement: &str) -> Result<(), String> {
-        if self.object_format == ObjectFormat::Sha1 { Ok(()) } else { Err(format!("{api} requires a sha1 repository; use {replacement} for sha256")) }
     }
 
     fn decode_git_line(bytes: &[u8], what: &str) -> Result<String, String> {
@@ -607,10 +548,6 @@ impl GitRepo {
             Some(1) => Ok(None),
             _ => Err(git_failure("git symbolic-ref HEAD failed", &out)),
         }
-    }
-
-    pub fn rev_parse(&self, rev: &str) -> Result<Oid, String> {
-        self.rev_parse_oid(rev)?.as_sha1()
     }
 
     pub fn config_get_checked(&self, key: &str) -> Result<Option<String>, String> {
@@ -632,11 +569,6 @@ impl GitRepo {
             return Err(git_failure("git hash-object failed", &out));
         }
         GitOid::from_hex(String::from_utf8_lossy(&out.stdout).trim(), self.object_format)
-    }
-
-    pub fn hash_object_write(&self, kind: ObjKind, bytes: &[u8]) -> Result<Oid, String> {
-        self.require_sha1("hash_object_write")?;
-        self.hash_object_write_oid(kind, bytes)?.as_sha1()
     }
 
     pub fn work_tree(&self) -> Option<PathBuf> {
@@ -711,11 +643,6 @@ impl GitRepo {
         Ok(refs)
     }
 
-    pub fn for_each_ref(&self, pattern: Option<&str>) -> Result<Vec<(String, Oid)>, String> {
-        self.require_sha1("for_each_ref")?;
-        self.for_each_ref_oid(pattern)?.into_iter().map(|(r, o)| Ok((r, o.as_sha1()?))).collect()
-    }
-
     fn is_partial_clone(&self) -> bool {
         if let Some(cached) = self.partial_clone.get() {
             return cached;
@@ -772,10 +699,6 @@ impl GitRepo {
         Ok((kind, size))
     }
 
-    pub fn object_info(&mut self, oid: &Oid) -> Result<(ObjKind, u64), StoreError> {
-        self.object_info_oid(&GitOid::Sha1(*oid))
-    }
-
     /// Read a complete metadata object (`Commit`, `Tree`, `Tag`, or bounded small `Blob`),
     /// checking `size <= MAX_METADATA_OBJECT_BYTES` BEFORE allocating.
     pub fn read_object_oid(&mut self, oid: &GitOid) -> Result<(ObjKind, Vec<u8>), StoreError> {
@@ -791,15 +714,10 @@ impl GitRepo {
         Ok((kind, buf))
     }
 
-    pub fn read_object(&mut self, oid: &Oid) -> Result<(ObjKind, Vec<u8>), StoreError> {
-        self.read_object_oid(&GitOid::Sha1(*oid))
-    }
-
     /// Stream an object of `expected_kind` to `consumer` with owned response framing.
     ///
-    /// Takes ownership of the `cat-file --batch-command` session during the call and restores it
-    /// ONLY if `consumer` succeeds, consumes all `size` bytes, and the trailing LF matches; any
-    /// error, early exit, or type mismatch kills and reaps the child so streams never desynchronize.
+    /// Delegates framing to [`Self::stream_any_object_oid`]: any error, early exit, or type
+    /// mismatch drops and reaps the child `cat-file` process so streams never desynchronize.
     pub(crate) fn stream_object_oid<T, E>(
         &mut self,
         oid: &GitOid,
@@ -808,18 +726,12 @@ impl GitRepo {
         map_mismatch: impl FnOnce(ObjKind) -> E,
         consumer: impl FnOnce(u64, &mut dyn Read) -> Result<T, E>,
     ) -> Result<T, E> {
-        let (mut proc, kind, size) = self.begin_batch("contents", oid).map_err(&map_store)?;
-        if kind != expected_kind {
-            return Err(map_mismatch(kind));
-        }
-        let mut limited = proc.stdout.by_ref().take(size);
-        let val = consumer(size, &mut limited)?;
-        if limited.limit() != 0 {
-            return Err(map_store(StoreError::failed("cat-file stream left unread bytes")));
-        }
-        proc.read_trailing_lf().map_err(&map_store)?;
-        self.batch = Some(proc);
-        Ok(val)
+        self.stream_any_object_oid(oid, map_store, |kind, size, reader| {
+            if kind != expected_kind {
+                return Err(map_mismatch(kind));
+            }
+            consumer(size, reader)
+        })
     }
 
     /// Stream an object of any [`ObjKind`] to `consumer`, passing the observed `(kind, size, reader)`.
@@ -839,6 +751,28 @@ impl GitRepo {
         self.batch = Some(proc);
         Ok(val)
     }
+}
+
+/// Run `cmd`, optionally feeding `stdin_bytes` on a scoped thread (avoiding OS argv limits and
+/// stdin/stdout pipe deadlocks while always reaping the child).
+pub(crate) fn run_cmd_with_input(mut cmd: Command, stdin_bytes: Option<&[u8]>) -> Result<Output, String> {
+    let prog = cmd.get_program().to_string_lossy().into_owned();
+    let Some(bytes) = stdin_bytes else {
+        return cmd.output().map_err(|e| format!("spawn {prog}: {e}"));
+    };
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("spawn {prog}: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| format!("{prog}: missing stdin pipe"))?;
+    let prog_ref = prog.as_str();
+    std::thread::scope(|s| {
+        let writer = s.spawn(move || stdin.write_all(bytes).map_err(|e| format!("write to {prog_ref} stdin: {e}")));
+        let wait_res = child.wait_with_output().map_err(|e| format!("wait for {prog_ref}: {e}"));
+        let write_res = writer.join().map_err(|_| format!("{prog_ref} stdin writer panicked"))?;
+        let out = wait_res?;
+        if out.status.success() {
+            write_res?;
+        }
+        Ok(out)
+    })
 }
 
 const MAX_BATCH_HEADER_BYTES: usize = 512;
@@ -873,17 +807,6 @@ fn parse_batch_header(header: &str, oid: &GitOid, hex: &str) -> Result<(ObjKind,
     let kind = ObjKind::from_bytes(kind_s.as_bytes()).map_err(StoreError::failed)?;
     let size = size_s.parse::<u64>().map_err(|e| StoreError::failed(format!("bad cat-file size: {e}")))?;
     Ok((kind, size))
-}
-
-/// A parsed entry inside a raw Git tree object (`<mode> <name>\0<oid-bytes>`).
-#[derive(Clone, Debug)]
-pub struct TreeEntry {
-    pub mode: Vec<u8>,
-    pub mode_val: u32,
-    pub name: Vec<u8>,
-    pub oid: Oid,
-    pub is_dir: bool,
-    pub is_gitlink: bool,
 }
 
 /// Format-aware parsed entry inside a raw Git tree object (`<mode> <name>\0<20|32-byte-oid>`).
@@ -927,14 +850,6 @@ pub fn parse_git_tree_oid(raw: &[u8], fmt: ObjectFormat) -> Result<Vec<GitTreeEn
     Ok(entries)
 }
 
-/// Strictly parse a raw SHA-1 Git tree object into canonicalized entries (1.x compatibility API).
-pub fn parse_git_tree(raw: &[u8]) -> Result<Vec<TreeEntry>, String> {
-    parse_git_tree_oid(raw, ObjectFormat::Sha1)?
-        .into_iter()
-        .map(|e| Ok(TreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, oid: e.oid.as_sha1()?, is_dir: e.is_dir, is_gitlink: e.is_gitlink }))
-        .collect()
-}
-
 /// Parse the canonical `tree <hex>` (first header line) and contiguous `parent <hex>`
 /// headers of a raw Git commit for `fmt`. Rejects duplicate `tree` or out-of-order `parent` lines.
 pub fn parse_commit_tree_and_parents_oid(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, Vec<GitOid>), String> {
@@ -964,12 +879,6 @@ pub fn parse_commit_tree_and_parents_oid(raw: &[u8], fmt: ObjectFormat) -> Resul
     Ok((tree, parents))
 }
 
-/// Parse the canonical `tree <40-hex>` and `parent <40-hex>` headers of a SHA-1 commit (1.x compatibility API).
-pub fn parse_commit_tree_and_parents(raw: &[u8]) -> Result<(Oid, Vec<Oid>), String> {
-    let (t, ps) = parse_commit_tree_and_parents_oid(raw, ObjectFormat::Sha1)?;
-    Ok((t.as_sha1()?, ps.into_iter().map(GitOid::as_sha1).collect::<Result<Vec<_>, _>>()?))
-}
-
 /// Parse the canonical positional `object <hex>`, `type <kind>`, and `tag <name>` headers
 /// of a raw Git annotated tag for `fmt`.
 pub fn parse_tag_target_oid(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, ObjKind), String> {
@@ -997,10 +906,4 @@ pub fn parse_tag_target_oid(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, Ob
         }
     }
     Ok((target, kind))
-}
-
-/// Parse the `object <40-hex>` and `type <kind>` headers of a SHA-1 annotated tag (1.x compatibility API).
-pub fn parse_tag_target(raw: &[u8]) -> Result<(Oid, ObjKind), String> {
-    let (o, k) = parse_tag_target_oid(raw, ObjectFormat::Sha1)?;
-    Ok((o.as_sha1()?, k))
 }

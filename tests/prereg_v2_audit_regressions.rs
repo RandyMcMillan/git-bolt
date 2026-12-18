@@ -1,14 +1,14 @@
 include!("../tools/require_nextest.rs");
 
-use git_bolt::anchor::{AnchorTagOptions, create_anchor_tag, parse_anchor_tag_object, verify_anchor_tag_with_options};
-use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
-use git_bolt::chain::{CommitmentStatus, insert_bolt_headers_oid, inspect_commit_chain_oid, parse_commit_oid};
+use git_bolt::anchor::{AnchorTagOptions, VerifyTagMode, VerifyTagOpts, create_anchor_tag, parse_anchor_tag_object, verify_anchor_tag};
+use git_bolt::canonical::{ContextKeys, H3Digest, sanitize_for_tty};
+use git_bolt::chain::{CommitmentStatus, H3GitlinkMap, LinkRecord, insert_link_record, inspect_commit_chain_oid, parse_commit_oid};
+use git_bolt::error::FailureKind;
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
 use git_bolt::hex::{extract_blake3_pin_from_refname, to_hex};
 use git_bolt::notebook::{Notebook, RecordOutcome};
 use git_bolt::pins::{
-    LockEntry, PinFailureKind, PinOptions, PinScope, PolicyLayer, UnlistedPolicy, collect_workflow_files, lock_pins, parse_lockfile, parse_workflow_file,
-    verify_pins,
+    LockEntry, PinOptions, PinScope, PolicyLayer, UnlistedPolicy, collect_workflow_files, lock_pins, parse_lockfile, parse_workflow_file, verify_pins,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -185,7 +185,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
         signed_tags: BTreeMap::new(),
         required_pins: BTreeMap::from([("org/act1".into(), PinScope::Tree)]),
     };
-    let (checked, added, pruned) = lock_pins(&[wf_path.clone()], &[tree_layer.clone()], &lock_path, false, &opts).unwrap();
+    let (checked, added, pruned) = lock_pins(&[wf_path.clone()], &[tree_layer.clone()], &lock_path, false, &opts, None).unwrap();
     assert_eq!((checked, added, pruned), (1, 1, 0));
 
     let mut act2_repo = GitRepo::open(Some(&act2)).unwrap();
@@ -197,7 +197,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
     fs::write(&lock_path, &raw_lock).unwrap();
 
     // P1-10: re-running `lock_pins` MUST preserve standalone entries.
-    let (_, _, pruned2) = lock_pins(&[wf_path.clone()], &[tree_layer.clone()], &lock_path, false, &opts).unwrap();
+    let (_, _, pruned2) = lock_pins(&[wf_path.clone()], &[tree_layer.clone()], &lock_path, false, &opts, None).unwrap();
     assert_eq!(pruned2, 0);
     let after = parse_lockfile(&lock_path).unwrap();
     assert!(after.contains_key(&("org/act2".into(), act2_oid)), "standalone lockfile entry must be preserved");
@@ -211,19 +211,19 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
         signed_tags: BTreeMap::new(),
         required_pins: BTreeMap::from([("org/act1".into(), PinScope::Commit)]),
     };
-    let col_err = lock_pins(&[wf_path.clone()], &[commit_layer.clone()], &lock_path, false, &opts).unwrap_err();
-    assert_eq!(col_err.kind, PinFailureKind::StatedDigest, "scope upgrade over mismatched digest must be Collision: {col_err:?}");
+    let col_err = lock_pins(&[wf_path.clone()], &[commit_layer.clone()], &lock_path, false, &opts, None).unwrap_err();
+    assert_eq!(col_err.kind(), FailureKind::StatedDigest, "scope upgrade over mismatched digest must be StatedDigest: {col_err:?}");
 
     fs::write(&lock_path, &raw_lock).unwrap();
-    let (_, upgraded, _) = lock_pins(&[wf_path.clone()], &[commit_layer], &lock_path, false, &opts).unwrap();
+    let (_, upgraded, _) = lock_pins(&[wf_path.clone()], &[commit_layer], &lock_path, false, &opts, None).unwrap();
     assert_eq!(upgraded, 1);
     let locks_commit = parse_lockfile(&lock_path).unwrap();
     assert_eq!(locks_commit.get(&("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap())).unwrap().scope, PinScope::Commit);
 
     // P1-04: attempting to downgrade commit -> tree MUST fail closed.
-    let down_err = lock_pins(&[wf_path.clone()], &[tree_layer], &lock_path, false, &opts).unwrap_err();
-    assert_eq!(down_err.kind, PinFailureKind::PolicyOrMissing);
-    assert!(down_err.message.contains("downgrade"), "err={}", down_err.message);
+    let down_err = lock_pins(&[wf_path.clone()], &[tree_layer], &lock_path, false, &opts, None).unwrap_err();
+    assert_eq!(down_err.kind(), FailureKind::PolicyOrInvalid);
+    assert!(down_err.message().contains("downgrade"), "err={}", down_err.message());
 
     // P1-12 / P1-F01: `signed-tag org/act1 commit` + `pin org/act1` agrees on Commit in lock_pins.
     let combined_layer = PolicyLayer {
@@ -233,7 +233,7 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
         required_pins: BTreeMap::from([("org/act1".into(), PinScope::Tree)]),
     };
     let lock_combined = dir.join("combined.lock");
-    lock_pins(&[wf_path], &[combined_layer], &lock_combined, false, &opts).unwrap();
+    lock_pins(&[wf_path], &[combined_layer], &lock_combined, false, &opts, None).unwrap();
     let combined_map = parse_lockfile(&lock_combined).unwrap();
     assert_eq!(combined_map.get(&("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap())).unwrap().scope, PinScope::Commit);
 
@@ -245,16 +245,16 @@ fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedenc
         required_pins: BTreeMap::new(),
     };
     let standalone_only = BTreeMap::from([(("org/act2".into(), act2_oid), LockEntry { scope: PinScope::Tree, digest: act2_tree })]);
-    let st_err = verify_pins(&[], &[st_layer], &standalone_only, &opts).unwrap_err();
-    assert_eq!(st_err.kind, PinFailureKind::PolicyOrMissing);
-    assert!(st_err.message.contains("signed"), "standalone entry must enforce signed-tag policy: {}", st_err.message);
+    let st_err = verify_pins(&[], &[st_layer], &standalone_only, &opts, None).unwrap_err();
+    assert_eq!(st_err.kind(), FailureKind::PolicyOrInvalid);
+    assert!(st_err.message().contains("signed"), "standalone entry must enforce signed-tag policy: {}", st_err.message());
 
-    // P1-05: Collision error MUST take precedence over an earlier PolicyOrMissing error in verify_pins.
+    // P1-05: StatedDigest error MUST take precedence over an earlier PolicyOrInvalid error in verify_pins.
     let two_pin_wf = dir.join("two.yml");
     fs::write(&two_pin_wf, format!("steps:\n  - uses: org/missing@main\n  - uses: org/act1@{sha1}\n")).unwrap();
     let bad_entry = BTreeMap::from([(("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap()), LockEntry { scope: PinScope::Tree, digest: [0x11; 32] })]);
-    let err = verify_pins(&[two_pin_wf], &[], &bad_entry, &opts).unwrap_err();
-    assert_eq!(err.kind, PinFailureKind::StatedDigest, "collision must not be masked by policy error: {err:?}");
+    let err = verify_pins(&[two_pin_wf], &[], &bad_entry, &opts, None).unwrap_err();
+    assert_eq!(err.kind(), FailureKind::StatedDigest, "stated-digest failure must not be masked by policy error: {err:?}");
 }
 
 #[test]
@@ -282,10 +282,18 @@ fn p1_anchor_tag_strictness_ref_prefix_and_case_pins() {
     let mut repo = GitRepo::open(Some(&dir)).unwrap();
     create_anchor_tag(&mut repo, "v1.0", "HEAD", &AnchorTagOptions { sign: false, digest_name: false, message: Some("rel".into()), allow_shallow: false })
         .unwrap();
-    let err = verify_anchor_tag_with_options(&mut repo, "v1.0", false, true, true, true).unwrap_err();
+    let cli_conflict = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["verify", "tag", "v1.0", "--allow-unsigned", "--tree-only", "--strict"])
+        .output()
+        .unwrap();
+    assert!(!cli_conflict.status.success());
+    let err = String::from_utf8_lossy(&cli_conflict.stderr);
     assert!(err.contains("--tree-only") && err.contains("--strict"), "err={err}");
 
-    let tree_v = verify_anchor_tag_with_options(&mut repo, "v1.0", false, true, false, true).unwrap();
+    let tree_v = verify_anchor_tag(&mut repo, "v1.0", VerifyTagOpts { verify_sig: false, mode: VerifyTagMode::TreeOnly, allow_shallow: true }).unwrap();
     assert!(tree_v.commit_digest.is_none());
 
     let head_oid = repo.rev_parse_oid("HEAD").unwrap();
@@ -294,7 +302,12 @@ fn p1_anchor_tag_strictness_ref_prefix_and_case_pins() {
     let head_commit = inspect_commit_chain_oid(&mut repo, &ctx, &head_oid, None, true, true).unwrap().digest.unwrap();
     let weird_msg = format!("Bolt-Tree: blake3:{}\nBolt-Commit: blake3:{}\n", to_hex(&head_tree), to_hex(&head_commit));
     git_ok(&dir, &home, &["tag", "-a", "refs/tags/weird", "-m", &weird_msg]);
-    let v_weird = verify_anchor_tag_with_options(&mut repo, "refs/tags/refs/tags/weird", false, false, false, true).unwrap();
+    let v_weird = verify_anchor_tag(
+        &mut repo,
+        "refs/tags/refs/tags/weird",
+        VerifyTagOpts { verify_sig: false, mode: VerifyTagMode::Commit { require_carrying: false }, allow_shallow: true },
+    )
+    .unwrap();
     assert_eq!(v_weird.tag, "refs/tags/weird");
 }
 
@@ -475,7 +488,8 @@ fn p3_p4_continuation_headers_companion_preservation_uppercase_loose_and_tty_san
         parsed.tree.to_hex(),
         "bb".repeat(32)
     );
-    let stamped = insert_bolt_headers_oid(with_companion.as_bytes(), &parsed.tree, &[0x11; 32], &[], &BTreeMap::new());
+    let rec = LinkRecord::new((parsed.tree, H3Digest::from_hex(&"11".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
+    let stamped = insert_link_record(with_companion.as_bytes(), &rec).unwrap();
     let stamped_s = String::from_utf8(stamped).unwrap();
     assert!(stamped_s.contains("bolt-tree sha3-512 "));
     assert!(stamped_s.contains("bolt-links blake3-v3 sha1 t="));

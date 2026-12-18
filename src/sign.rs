@@ -7,12 +7,11 @@
 //! while canonical commit digests remain invariant under `gpgsig`.
 
 use crate::canonical::{HeaderBlocks, join_header_body, split_header_body};
-use crate::git::{GitRepo, ObjectFormat, TempDirGuard};
+use crate::git::{GitRepo, ObjectFormat, TempDirGuard, run_cmd_with_input};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SigFormat {
@@ -186,7 +185,7 @@ fn ok_or_stderr(out: std::process::Output, what: &str) -> Result<std::process::O
 }
 
 /// Wire-structure check + cryptographic check; returns verified signer identity bytes.
-fn verify_sig_identity(fmt: SigFormat, program: &str, tmp_dir: &PrivateTempDir, label: &str, payload: &[u8], armor: &str) -> Result<Vec<u8>, String> {
+fn verify_sig_identity(fmt: SigFormat, program: &str, tmp_dir: &TempDirGuard, label: &str, payload: &[u8], armor: &str) -> Result<Vec<u8>, String> {
     match fmt {
         SigFormat::Ssh => {
             let pk = extract_ssh_sig_pubkey(armor)?;
@@ -214,7 +213,7 @@ pub(crate) fn resign_payload(repo: &GitRepo, stripped: &StrippedSig, unsigned_ca
         return Err(format!("commit uses {} signature but gpg.format is {}", fmt.as_str(), cfg_fmt.as_str()));
     }
     let program = fmt.program(repo)?;
-    let tmp_dir = PrivateTempDir::new(&repo.git_dir)?;
+    let tmp_dir = TempDirGuard::create_in(&repo.git_dir, "resign")?;
     let orig_id = verify_sig_identity(fmt, &program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)
         .map_err(|e| format!("original {} commit signature did not verify over unsigned commit payload ({e})", fmt.label()))?;
     let raw_sig = match fmt {
@@ -331,58 +330,12 @@ fn split_git_cmdline(s: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-/// RAII exclusive `0o700` temporary signing directory beneath `repo.git_dir`.
-struct PrivateTempDir(TempDirGuard);
-
-impl PrivateTempDir {
-    fn new(git_dir: &Path) -> Result<Self, String> {
-        TempDirGuard::create_in(git_dir, "resign").map(Self)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.path().join(name)
-    }
-
-    fn write_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-        let path = self.join(name);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
-        f.write_all(bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-        Ok(path)
-    }
-
-    fn write_sig(&self, label: &str, armor: &str) -> Result<PathBuf, String> {
-        self.write_file(&format!("{label}.sig"), format!("{}\n", normalize_armor(armor)).as_bytes())
-    }
+fn write_sig_file(tmp_dir: &TempDirGuard, label: &str, armor: &str) -> Result<PathBuf, String> {
+    tmp_dir.write_private_file(&format!("{label}.sig"), format!("{}\n", normalize_armor(armor)).as_bytes())
 }
 
-fn run_signer(mut cmd: Command, stdin_bytes: Option<&[u8]>, what: &str) -> Result<std::process::Output, String> {
-    let prog = cmd.get_program().to_string_lossy().into_owned();
-    let out = match stdin_bytes {
-        None => cmd.output().map_err(|e| format!("spawn {prog}: {e}"))?,
-        Some(bytes) => {
-            let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("spawn {prog}: {e}"))?;
-            let mut stdin = child.stdin.take().ok_or_else(|| format!("{prog}: missing stdin pipe"))?;
-            let prog_ref = prog.as_str();
-            std::thread::scope(|s| {
-                let writer = s.spawn(move || stdin.write_all(bytes).map_err(|e| format!("write to {prog_ref} stdin: {e}")));
-                let wait_res = child.wait_with_output().map_err(|e| format!("wait for {prog_ref}: {e}"));
-                let write_res = writer.join().map_err(|_| format!("{prog_ref} stdin writer panicked"))?;
-                let out = wait_res?;
-                if out.status.success() {
-                    write_res?;
-                }
-                Ok::<_, String>(out)
-            })?
-        }
-    };
-    ok_or_stderr(out, what)
+fn run_signer(cmd: Command, stdin_bytes: Option<&[u8]>, what: &str) -> Result<std::process::Output, String> {
+    ok_or_stderr(run_cmd_with_input(cmd, stdin_bytes)?, what)
 }
 
 fn resolve_ssh_key(repo: &GitRepo) -> Result<SshKey, String> {
@@ -412,8 +365,8 @@ fn resolve_ssh_key(repo: &GitRepo) -> Result<SshKey, String> {
     Err("no SSH signing key configured (user.signingkey / gpg.ssh.defaultKeyCommand)".into())
 }
 
-fn verify_ssh_sig(program: &str, tmp_dir: &PrivateTempDir, label: &str, payload: &[u8], armor: &str) -> Result<(), String> {
-    let sig_path = tmp_dir.write_sig(label, armor)?;
+fn verify_ssh_sig(program: &str, tmp_dir: &TempDirGuard, label: &str, payload: &[u8], armor: &str) -> Result<(), String> {
+    let sig_path = write_sig_file(tmp_dir, label, armor)?;
     let run_one = |prog: &str| -> Result<(), String> {
         let mut cmd = scrubbed_signer_cmd(prog);
         cmd.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(&sig_path);
@@ -425,15 +378,15 @@ fn verify_ssh_sig(program: &str, tmp_dir: &PrivateTempDir, label: &str, payload:
     run_one(program).or_else(|err| if program == "ssh-keygen" { Err(err) } else { run_one("ssh-keygen").map_err(|_| err) })
 }
 
-fn ssh_sign_raw(repo: &GitRepo, program: &str, tmp_dir: &PrivateTempDir, unsigned: &[u8]) -> Result<String, String> {
+fn ssh_sign_raw(repo: &GitRepo, program: &str, tmp_dir: &TempDirGuard, unsigned: &[u8]) -> Result<String, String> {
     let key = resolve_ssh_key(repo)?;
-    let payload_path = tmp_dir.write_file("payload", unsigned)?;
+    let payload_path = tmp_dir.write_private_file("payload", unsigned)?;
 
     let mut cmd = scrubbed_signer_cmd(program);
     cmd.args(["-Y", "sign", "-n", "git", "-f"]);
     match key {
         SshKey::Literal(pk) => {
-            let key_path = tmp_dir.write_file("key.pub", format!("{pk}\n").as_bytes())?;
+            let key_path = tmp_dir.write_private_file("key.pub", format!("{pk}\n").as_bytes())?;
             cmd.arg(&key_path).arg("-U");
         }
         SshKey::File(path) => {
@@ -462,8 +415,8 @@ fn gnupg_status_lines(raw: &str) -> impl Iterator<Item = &str> {
     raw.lines().filter_map(|l| l.strip_prefix("[GNUPG:] "))
 }
 
-fn verify_gpg_like_sig(program: &str, tmp_dir: &PrivateTempDir, label: &str, payload: &[u8], armor: &str) -> Result<String, String> {
-    let sig_path = tmp_dir.write_sig(label, armor)?;
+fn verify_gpg_like_sig(program: &str, tmp_dir: &TempDirGuard, label: &str, payload: &[u8], armor: &str) -> Result<String, String> {
+    let sig_path = write_sig_file(tmp_dir, label, armor)?;
     let mut cmd = scrubbed_signer_cmd(program);
     // Isolate machine-readable `[GNUPG:]` status records on stdout (`--status-fd=1`), separate
     // from free-form `gpg:` diagnostics on stderr (matching Git's own `gpg-interface.c`).

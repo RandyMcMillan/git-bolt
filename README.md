@@ -19,7 +19,7 @@ Every ordinary `git fetch`, `git pull`, and `git clone` now checks what arrives.
 - **It aborts the Git command** with a non-zero exit code. (`git-bolt`'s own commands exit `2`; see [Exit codes](#exit-codes).)
 - **It leaves your branches and tags untouched**, exactly where they were.
 
-`git bolt enable` is read-only by default. It installs one Git hook for all your repositories, and the hook only reads: your commits, your signatures, and your teammates' setups stay exactly as they are. If you would also like each new commit to carry its BLAKE3 digests inside the Git history, opt in with `git bolt enable --stamp-commits`; see [Put BLAKE3 hashes inside commits (opt-in)](#put-blake3-hashes-inside-commits-opt-in).
+`git bolt enable` is read-only toward your repository by default. It installs one Git hook for all your repositories, and the hook never rewrites commits or repository objects (it writes only to your local Notebook and `.git/bolt-frontier/` cache): your commits, your signatures, and your teammates' setups stay exactly as they are. If you would also like each new commit to carry its BLAKE3 digests inside the Git history, opt in with `git bolt enable --stamp-commits`; see [Put BLAKE3 hashes inside commits (opt-in)](#put-blake3-hashes-inside-commits-opt-in).
 
 The first run in a large repository reads the existing history once to fill your **Notebook** (`git-bolt`'s local record of what you have seen) and a cache of commits already verified. After that, the hooks behind routine `git branch`, `git commit`, and `git fetch` finish in single-digit milliseconds. To try it in one repository first, run `git bolt enable --local` there.
 
@@ -309,8 +309,8 @@ A commit's Git ID is computed from its contents, so the header inside it vouches
 
 On a plain, unstamped commit the two recipes give the same digest, and they go on agreeing through any history that holds only v1/v2 commits. They part once a commit, or any commit in its history, carries a `bolt-links blake3-v3` line. The original rules were written before `bolt-links` existed, so they hash that line like any other header. The v3 rules set it aside before hashing, so stamping a commit leaves its v3 digest unchanged. The difference is deliberate: when v3 changed how stamps are written, it took a new recipe under its own name and left the old one intact. `git-bolt` labels the two kinds of digest and stores them apart, so each is compared only with its own kind. The [v3 links specification](SPEC-v3.md) gives the exact differences.
 
-- **3.x reads everything older.** `git-bolt` 3.x reads and verifies all historical v1/v2 `bolt-tree` / `bolt-parent` / `bolt-gitlink` commits, `+blake3-` digest-bound tags, `Bolt-Tree:` / `Bolt-Commit:` tag anchors, `.bolt/pins.lock` files, and local Notebook entries. It applies their exact original rules (`git-bolt-blake3-v1`), even in histories that mix v1, v2, and v3.
-- **3.x writes only v3 stamps.** Opt-in stamping writes only `bolt-links blake3-v3`. v3 headers are new to 1.x and 2.x readers, so upgrade every verifier that must accept stamped commits before you turn on `--stamp-commits`. The default, `git bolt enable`, remains read-only.
+- **Current releases read everything older.** `git-bolt` 3.x and 4.x read and verify all historical v1/v2 `bolt-tree` / `bolt-parent` / `bolt-gitlink` commits, `+blake3-` digest-bound tags, `Bolt-Tree:` / `Bolt-Commit:` tag anchors, `.bolt/pins.lock` files, and local Notebook entries, and remain 100% wire-, tag-, and Notebook-compatible with 3.0.x. They apply the exact original rules (`git-bolt-blake3-v1`) to historical records, even in histories that mix v1, v2, and v3.
+- **Current releases write only v3 stamps.** Opt-in stamping writes only `bolt-links blake3-v3`. v3 headers are new to 1.x and 2.x readers, so upgrade every verifier that must accept stamped commits before you turn on `--stamp-commits`. The default, `git bolt enable`, remains read-only toward your commits.
 - **The two digests have separate names.** `git bolt id --v3 HEAD` prints the labeled v3 commit digest (`blake3-v3:<64-hex>`). Plain `git bolt id HEAD` keeps printing the frozen historical v1/v2 digest.
 
 See the [v3 links specification](SPEC-v3.md) for the exact line format and [Advanced use](ADVANCED.md) for per-commit workflows and strict policies.
@@ -329,7 +329,7 @@ Every commit, tree, and blob already has a Git ID: a SHA-1 or SHA-256 hash. `git
 | Tree (a folder) | The folder's entries, sorted in one fixed order, with each file's or subfolder's Git ID replaced by its BLAKE3 digest. |
 | Commit | The tree's BLAKE3 digest; the parent commits' BLAKE3 digests, in order, and theirs in turn, back to the first commits; and the commit's message and the metadata that is kept (see below). |
 
-Before hashing a commit, `git-bolt` sets aside its own header lines (those beginning `bolt-`) and Git's signature blocks (`gpgsig`, `gpgsig-sha256`). Adding or verifying a stamp or a signature therefore leaves the commit's digest unchanged.
+Before hashing a commit, `git-bolt` sets aside its own header lines (`bolt-tree`/`bolt-parent`/`bolt-gitlink` under H1, and `bolt-links` as well under H3) and Git's signature blocks (`gpgsig`, `gpgsig-sha256`). Adding or verifying a v3 stamp or a signature therefore leaves the commit's v3 digest unchanged.
 
 The digest depends on the raw Git objects alone, so every plain, unstamped commit already has one, and anyone can recompute it offline from the repository alone.
 
@@ -341,7 +341,7 @@ The Notebook records what you saw. **Checkpoints** record where the next check c
 
 Each checkpoint is tied to two things. One is the exact state of the files in which Git stores its objects; Git packs most objects into pack files and keeps the rest as individual "loose" files. The other is an unbroken Notebook. While both ties hold, routine `git branch`, `git commit`, and `git fetch` stay near constant time.
 
-Sometimes a copied `bolt-links` line arrives naming an object the hook cannot yet account for, one that could lie behind a checkpoint. The hook then repeats the check without checkpoints before accepting the update. The explicit audit commands (`verify`, `check`, `fsck`, `scan`, `id`) always bypass the cache and hash raw objects directly.
+Sometimes a copied `bolt-links` line arrives naming an object the hook cannot yet account for, one that could lie behind a checkpoint. The hook then repeats the check without checkpoints before accepting the update. The explicit audit commands (`verify`, `check`, `fsck`, `coverage`, `scan`, `id`) always bypass the cache and hash raw objects directly.
 
 ## Exit codes
 

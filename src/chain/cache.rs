@@ -5,7 +5,7 @@ use super::links::Evidence;
 use super::verify::{ClosedStamp, VerifiedCommitInfo};
 use crate::cache::{Fact, HookCache, MAX_CLAIM_SETS, Scope, SealedClaim};
 use crate::canonical::B3Digest;
-use crate::git::{GitOid, GitRepo, ObjKind, Oid};
+use crate::git::{GitOid, GitRepo, ObjKind};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -168,10 +168,11 @@ impl DigestCache {
     /// a run fills up. Digest-only, incomplete and restored entries stay out.
     pub(crate) fn into_hook(self) -> Option<(HookCache, Vec<(GitOid, Fact)>, Vec<Vec<SealedClaim>>)> {
         let backing = self.backing?;
-        let mut claim_sets: Vec<Vec<SealedClaim>> = match &backing {
-            HookCache::Frontier(f) => f.existing_claim_sets().to_vec(),
-            HookCache::Blobs { .. } => Vec::new(),
+        let HookCache::Frontier(f) = &backing else {
+            // Blob-only fallback persists directly from `BlobCache` without building frontier facts.
+            return Some((backing, Vec::new(), Vec::new()));
         };
+        let mut claim_sets: Vec<Vec<SealedClaim>> = f.existing_claim_sets().to_vec();
         let mut claim_index: HashMap<Vec<SealedClaim>, u32> = claim_sets.iter().enumerate().map(|(i, s)| (s.clone(), (i + 1) as u32)).collect();
 
         let mut facts = Vec::new();
@@ -242,10 +243,6 @@ impl DigestCache {
         self.blobs.get(oid).copied()
     }
 
-    pub fn get_blob(&self, oid: &Oid) -> Option<B3Digest> {
-        self.get_blob_oid(&GitOid::Sha1(*oid))
-    }
-
     pub(super) fn blob(&mut self, oid: &GitOid) -> Option<B3Digest> {
         if let Some(d) = self.get_blob_oid(oid) {
             return Some(d);
@@ -276,10 +273,6 @@ impl DigestCache {
         Some((m.digest?, m.height))
     }
 
-    pub fn get_tree_plain(&self, oid: &Oid) -> Option<(B3Digest, usize)> {
-        self.get_tree_plain_oid(&GitOid::Sha1(*oid))
-    }
-
     pub(super) fn get_plain_tree_memo(&mut self, oid: &GitOid) -> Option<PlainTreeMemo> {
         if let Some(hit) = self.trees.get(oid) {
             return Some(hit.memo());
@@ -301,10 +294,6 @@ impl DigestCache {
             Value::Known(d) => Some(d),
             _ => None,
         }
-    }
-
-    pub fn get_commit(&self, oid: &Oid) -> Option<B3Digest> {
-        self.get_commit_oid(&GitOid::Sha1(*oid))
     }
 
     pub(super) fn verified_count(&self) -> usize {
@@ -332,25 +321,13 @@ mod frontier_lean_conformance {
     use super::*;
     use crate::cache::SealedClaim;
     use crate::canonical::H3Digest;
-    use std::path::PathBuf;
+    use crate::git::TempDirGuard;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempDirGuard(PathBuf);
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn needs_replay_matches_lean_frontier_vectors() {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("git-bolt-lean-frontier-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let _guard = TempDirGuard(dir.clone());
+        let guard = TempDirGuard::create("lean-frontier").unwrap();
+        let dir = guard.path().to_path_buf();
 
         let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let st = Command::new("git")

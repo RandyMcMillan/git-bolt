@@ -327,3 +327,64 @@ fn status_json_does_not_assume_inherited_and_duplicate_hooks_are_local() {
     assert!(String::from_utf8_lossy(&out.stdout).contains(r#""hook_mode":"review""#));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn doctor_reports_damaged_and_conflicting_notebook_shards_and_honors_bolt_notebook_false() {
+    let root = temp_dir("doctor-notebook-integrity");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    let nb = root.join("notebook");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    assert!(git(&repo, &home, &["add", "a.txt"]).status.success());
+    assert!(git(&repo, &home, &["commit", "-m", "init"]).status.success());
+
+    let run_with_nb = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_BOLT_NOTEBOOK", &nb)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Healthy Notebook passes doctor.
+    assert!(run_with_nb(&["scan"]).status.success());
+    let ok = run_with_nb(&["doctor"]);
+    assert!(ok.status.success(), "healthy doctor failed: {}", String::from_utf8_lossy(&ok.stdout));
+
+    // 2. Damaged shard -> doctor fails with `doctor --repair` hint and JSON `notebook.integrity`.
+    let bad_shard = nb.join("ff.tsv");
+    fs::write(&bad_shard, "# git-bolt-notebook-v1\nnot-a-valid-line\n").unwrap();
+    let dmg = run_with_nb(&["doctor"]);
+    assert!(!dmg.status.success(), "doctor must fail on damaged Notebook shard");
+    let dmg_out = String::from_utf8_lossy(&dmg.stdout);
+    assert!(dmg_out.contains("FAIL notebook:") && dmg_out.contains("git bolt doctor --repair"), "{dmg_out}");
+    let dmg_json = run_with_nb(&["doctor", "--json"]);
+    assert!(!dmg_json.status.success());
+    let dmg_json_s = String::from_utf8_lossy(&dmg_json.stdout);
+    assert!(dmg_json_s.contains(r#""code":"notebook.integrity","level":"FAIL""#), "{dmg_json_s}");
+
+    // 3. Conflicting shard (two records for one Git ID) -> doctor fails with `--set-aside-conflicts` hint.
+    let oid = "ff".repeat(20);
+    let b3a = "aa".repeat(32);
+    let b3b = "bb".repeat(32);
+    fs::write(&bad_shard, format!("# git-bolt-notebook-v1\nblob\t{oid}\t{b3a}\nblob\t{oid}\t{b3b}\n")).unwrap();
+    let conf = run_with_nb(&["doctor"]);
+    assert!(!conf.status.success(), "doctor must fail on conflicting Notebook shard");
+    let conf_out = String::from_utf8_lossy(&conf.stdout);
+    assert!(conf_out.contains("FAIL notebook:") && conf_out.contains("--set-aside-conflicts"), "{conf_out}");
+
+    // 4. Explicit `bolt.notebook = false` reports disabled rather than checking the Notebook.
+    assert!(git(&repo, &home, &["config", "--local", "bolt.notebook", "false"]).status.success());
+    let dis = run_with_nb(&["doctor"]);
+    assert!(dis.status.success(), "doctor with bolt.notebook=false must succeed: {}", String::from_utf8_lossy(&dis.stdout));
+    assert!(String::from_utf8_lossy(&dis.stdout).contains("INFO notebook: disabled via bolt.notebook=false"));
+
+    fs::remove_dir_all(root).unwrap();
+}

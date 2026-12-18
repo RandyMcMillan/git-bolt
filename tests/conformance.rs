@@ -5,16 +5,14 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::canonical::{
-    CANONICAL_PROFILE_ID, CTX_COMMIT, CTX_DIR, CTX_FILE, CanonicalTreeEntry, CanonicalTreeTarget, ContextKeys, GitlinkTarget, HEADER_ALGO_TOKEN,
-    build_canonical_commit, encode_canonical_tree,
+    CANONICAL_PROFILE_ID, CTX_COMMIT, CTX_DIR, CTX_FILE, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, H3Digest,
+    HEADER_ALGO_TOKEN, build_canonical_commit, encode_canonical_tree_oid,
 };
-use git_bolt::canonical::{CanonicalTreeEntryOid, CanonicalTreeTargetOid, GitlinkTargetOid, encode_canonical_tree_oid};
 use git_bolt::chain::{
-    CommitClass, CommitClassOid, CommitmentStatus, DigestCache, GitlinkMap, GitlinkOidMap, compute_commit_digest, compute_commit_digest_oid,
-    compute_tree_digest, compute_tree_digest_oid, hash_blob_streaming, hash_blob_streaming_oid, parse_commit, parse_commit_oid, verify_commit_chain,
-    verify_commit_chain_oid,
+    CommitClassOid, CommitmentStatus, DigestCache, GitlinkOidMap, H3GitlinkMap, LinkRecord, compute_commit_digest_oid, compute_tree_digest_oid,
+    hash_blob_streaming_oid, insert_link_record, parse_commit_oid, verify_commit_chain_oid,
 };
-use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, parse_git_tree, parse_git_tree_oid, resolve_real_git};
+use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, parse_git_tree_oid, resolve_real_git};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use std::collections::BTreeMap;
 use std::fs;
@@ -315,7 +313,7 @@ fn v3_published_bytes_ids_and_coverage_in_both_object_formats() {
             let canon = build_canonical_commit_v3(&links.tree_digest().unwrap(), &parents, &raw);
             assert_eq!(to_hex(&canon), v.get("example_canonical_hex").as_str(), "{name}");
             assert_eq!(links.digest.unwrap().to_hex(), v.get("example_commit_digest").as_str(), "{name}");
-            assert_eq!(links.digest, Some(git_bolt::canonical::H3Digest::from_bytes(ctx.hash_commit(&canon))));
+            assert_eq!(links.digest.unwrap().to_hex(), to_hex(&ctx.hash_commit(&canon)));
             let record = v.get("record").as_str();
             if name == "plain" {
                 assert!(record.is_empty() && status == CommitmentStatus::Absent);
@@ -594,7 +592,16 @@ fn history_vectors_from_releases_1_0_0_to_2_0_0_verify_unchanged() {
                 let oid = write_object_literally_hex(&repo, kind_of(obj.get("kind").as_str()), &decode_hex_bytes(obj.get("raw_hex").as_str()));
                 assert_eq!(oid, obj.get("oid").as_str());
                 if let Some(name) = neg.get_opt("ref") {
-                    assert!(repo.cmd().args(["update-ref", name.as_str(), &oid]).output().unwrap().status.success());
+                    assert!(
+                        repo.cmd()
+                            .env("HOME", home)
+                            .env("GIT_CONFIG_NOSYSTEM", "1")
+                            .args(["update-ref", name.as_str(), &oid])
+                            .output()
+                            .unwrap()
+                            .status
+                            .success()
+                    );
                 }
                 let args: Vec<&str> = neg.get("command").as_arr().iter().map(Json::as_str).collect();
                 let out = run(dir, home, &args);
@@ -987,57 +994,59 @@ fn conformance_vectors_v1_match_profile_and_reject_invalid() {
             assert_eq!(to_hex(&written), obj.get("sha1").as_str(), "vector {id}: object SHA-1 mismatch");
         }
 
+        let target_git_oid = GitOid::Sha1(target_oid);
         let mut cache = DigestCache::memory_only();
         match target_kind {
             "blob" => {
-                let (k, raw) = repo.read_object(&target_oid).unwrap();
+                let (k, raw) = repo.read_object_oid(&target_git_oid).unwrap();
                 assert_eq!(k, ObjKind::Blob);
                 assert_eq!(raw, expected_canon, "vector {id}: canonical blob bytes mismatch");
-                let actual = hash_blob_streaming(&mut repo, &ctx, &target_oid, &mut cache).unwrap();
+                let actual = hash_blob_streaming_oid(&mut repo, &ctx, &target_git_oid, &mut cache).unwrap();
                 assert_eq!(actual, expected_digest, "vector {id}: blob digest mismatch");
             }
             "tree" => {
-                let (k, raw) = repo.read_object(&target_oid).unwrap();
+                let (k, raw) = repo.read_object_oid(&target_git_oid).unwrap();
                 assert_eq!(k, ObjKind::Tree);
-                let parsed = parse_git_tree(&raw).unwrap();
+                let parsed = parse_git_tree_oid(&raw, ObjectFormat::Sha1).unwrap();
                 let mut canon_entries = Vec::with_capacity(parsed.len());
-                let empty_gl = GitlinkMap::new();
+                let empty_gl = GitlinkOidMap::new();
                 for e in parsed {
                     let target = if e.mode_val == 0o040000 {
-                        CanonicalTreeTarget::Tree(compute_tree_digest(&mut repo, &ctx, &e.oid, &empty_gl, &mut cache).unwrap())
+                        CanonicalTreeTargetOid::Tree(compute_tree_digest_oid(&mut repo, &ctx, &e.oid, &empty_gl, &mut cache).unwrap())
                     } else if e.mode_val == 0o160000 {
-                        CanonicalTreeTarget::Gitlink(GitlinkTarget::LegacySha1(e.oid))
+                        let GitOid::Sha1(b) = e.oid else { unreachable!() };
+                        CanonicalTreeTargetOid::Gitlink(GitlinkTargetOid::LegacySha1(b))
                     } else {
-                        CanonicalTreeTarget::Blob(hash_blob_streaming(&mut repo, &ctx, &e.oid, &mut cache).unwrap())
+                        CanonicalTreeTargetOid::Blob(hash_blob_streaming_oid(&mut repo, &ctx, &e.oid, &mut cache).unwrap())
                     };
-                    canon_entries.push(CanonicalTreeEntry { mode: e.mode, mode_val: e.mode_val, name: e.name, target });
+                    canon_entries.push(CanonicalTreeEntryOid { mode: e.mode, mode_val: e.mode_val, name: e.name, target });
                 }
-                let actual_canon = encode_canonical_tree(&canon_entries).unwrap();
+                let actual_canon = encode_canonical_tree_oid(&canon_entries).unwrap();
                 assert_eq!(actual_canon, expected_canon, "vector {id}: canonical tree bytes mismatch");
-                let actual = compute_tree_digest(&mut repo, &ctx, &target_oid, &empty_gl, &mut cache).unwrap();
+                let actual = compute_tree_digest_oid(&mut repo, &ctx, &target_git_oid, &empty_gl, &mut cache).unwrap();
                 assert_eq!(actual, expected_digest, "vector {id}: tree digest mismatch");
             }
             "commit" => {
-                let (k, raw) = repo.read_object(&target_oid).unwrap();
+                let (k, raw) = repo.read_object_oid(&target_git_oid).unwrap();
                 assert_eq!(k, ObjKind::Commit);
-                let parsed = parse_commit(raw.clone()).unwrap();
-                let empty_gl = GitlinkMap::new();
+                let parsed = parse_commit_oid(raw.clone(), ObjectFormat::Sha1).unwrap();
+                let empty_gl = GitlinkOidMap::new();
                 let gl = match &parsed.class {
-                    CommitClass::Carrying { gitlinks, .. } => gitlinks,
-                    CommitClass::Plain | CommitClass::Stale | CommitClass::Unsupported => &empty_gl,
+                    CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
+                    CommitClassOid::Plain | CommitClassOid::Stale | CommitClassOid::Unsupported => &empty_gl,
                 };
-                let tree_dig = compute_tree_digest(&mut repo, &ctx, &parsed.tree, gl, &mut cache).unwrap();
+                let tree_dig = compute_tree_digest_oid(&mut repo, &ctx, &parsed.tree, gl, &mut cache).unwrap();
                 if let Some(exp_tree) = v.get_opt("expected_tree_digest") {
                     assert_eq!(to_hex(&tree_dig), exp_tree.as_str(), "vector {id}: tree digest mismatch");
                 }
                 let mut parent_digs = Vec::with_capacity(parsed.parents.len());
                 for p in &parsed.parents {
-                    parent_digs.push(compute_commit_digest(&mut repo, &ctx, p, &mut cache).unwrap());
+                    parent_digs.push(compute_commit_digest_oid(&mut repo, &ctx, p, &mut cache).unwrap());
                 }
                 let actual_canon = build_canonical_commit(&tree_dig, &parent_digs, &raw);
                 assert_eq!(actual_canon, expected_canon, "vector {id}: canonical commit bytes mismatch");
 
-                let rep = verify_commit_chain(&mut repo, &ctx, &target_oid, Some(&expected_digest), false, true).unwrap();
+                let rep = verify_commit_chain_oid(&mut repo, &ctx, &target_git_oid, Some(&expected_digest), false, true).unwrap();
                 assert_eq!(rep.digest.unwrap(), expected_digest, "vector {id}: commit digest mismatch");
             }
             other => panic!("unsupported target_kind {other:?}"),
@@ -1065,22 +1074,22 @@ fn conformance_vectors_v1_match_profile_and_reject_invalid() {
         let raw = decode_hex_bytes(rv.get("raw_hex").as_str());
         match rv.get("kind").as_str() {
             "tree" => {
-                let parsed_ok = parse_git_tree(&raw).and_then(|entries| {
-                    let canon: Vec<CanonicalTreeEntry> = entries
+                let parsed_ok = parse_git_tree_oid(&raw, ObjectFormat::Sha1).and_then(|entries| {
+                    let canon: Vec<CanonicalTreeEntryOid> = entries
                         .into_iter()
-                        .map(|e| CanonicalTreeEntry {
+                        .map(|e| CanonicalTreeEntryOid {
                             mode: e.mode,
                             mode_val: e.mode_val,
                             name: e.name,
-                            target: if e.mode_val == 0o040000 { CanonicalTreeTarget::Tree([0; 32]) } else { CanonicalTreeTarget::Blob([0; 32]) },
+                            target: if e.mode_val == 0o040000 { CanonicalTreeTargetOid::Tree([0; 32]) } else { CanonicalTreeTargetOid::Blob([0; 32]) },
                         })
                         .collect();
-                    encode_canonical_tree(&canon)
+                    encode_canonical_tree_oid(&canon)
                 });
                 assert!(parsed_ok.is_err(), "reject vector {id} unexpectedly succeeded");
             }
             "commit" => {
-                assert!(parse_commit(raw).is_err(), "reject vector {id} unexpectedly succeeded");
+                assert!(parse_commit_oid(raw, ObjectFormat::Sha1).is_err(), "reject vector {id} unexpectedly succeeded");
             }
             other => panic!("unexpected reject kind {other:?}"),
         }
@@ -1144,7 +1153,7 @@ fn audit_c10_blake3_servil_core_three_path_differential_and_official_derive_key(
 /// gitlink in its tree) MUST be rejected as `CommitmentStatus::Malformed`.
 #[test]
 fn audit_c4_unmatched_bolt_gitlink_is_rejected_as_malformed() {
-    use git_bolt::chain::{CommitmentStatus, GitlinkMap, add_blake3_headers_to_commit, insert_bolt_headers, inspect_commit_chain};
+    use git_bolt::chain::{CommitmentStatus, add_blake3_headers_to_commit, inspect_commit_chain_oid};
     use git_bolt::git::{GitRepo, ObjKind};
     use std::process::Command;
 
@@ -1171,52 +1180,55 @@ fn audit_c4_unmatched_bolt_gitlink_is_rejected_as_malformed() {
     run(&["commit", "-q", "-m", "c1"]);
 
     let mut repo = GitRepo::open(Some(&root)).unwrap();
-    let head = repo.rev_parse("HEAD").unwrap();
+    let head = repo.rev_parse_oid("HEAD").unwrap();
     let carrying = add_blake3_headers_to_commit(&mut repo, &head).unwrap();
-    let (_, raw) = repo.read_object(&carrying).unwrap();
-    let parsed = parse_commit(raw.clone()).unwrap();
-    let expected_tree = *git_bolt::chain::parse_link_records(&raw).unwrap()[0].tree().1.as_bytes();
-    let expected_parents = [];
-    let mut bogus_gl = GitlinkMap::new();
-    bogus_gl.insert([0xab; 20], [0xcd; 32]);
-    let forged_bytes = insert_bolt_headers(&raw, &parsed.tree, &expected_tree, &expected_parents, &bogus_gl);
-    let forged_oid = repo.hash_object_write(ObjKind::Commit, &forged_bytes).unwrap();
+    let (_, raw) = repo.read_object_oid(&carrying).unwrap();
+    let parsed = parse_commit_oid(raw.clone(), ObjectFormat::Sha1).unwrap();
+    let expected_tree = git_bolt::chain::parse_link_records(&raw).unwrap()[0].tree().1;
+    let mut bogus_gl = H3GitlinkMap::new();
+    bogus_gl.insert(GitOid::Sha1([0xab; 20]), H3Digest::from_hex(&"cd".repeat(32)).unwrap());
+    let forged_rec = LinkRecord::new((parsed.tree, expected_tree), vec![], bogus_gl).unwrap();
+    let forged_bytes = insert_link_record(&raw, &forged_rec).unwrap();
+    let forged_oid = repo.hash_object_write_oid(ObjKind::Commit, &forged_bytes).unwrap();
 
     let ctx = ContextKeys::new();
-    let rep = inspect_commit_chain(&mut repo, &ctx, &forged_oid, None, false, true).unwrap();
+    let rep = inspect_commit_chain_oid(&mut repo, &ctx, &forged_oid, None, false, true).unwrap();
     assert!(matches!(rep.status, CommitmentStatus::Malformed { .. }), "C4: unmatched bolt-gitlink must fail as Malformed, got {:?}", rep.status);
 
     // Positive control: a valid `bolt-gitlink` nested inside a later sibling subtree (`z-dir/sub`)
     // after an earlier sibling (`a-dir/file.txt`) completes MUST verify cleanly (proving the C4
     // unmatched-gitlink check runs only after the root tree finishes, not on intermediate subtrees).
-    let sub_oid: [u8; 20] = [0x42; 20];
+    let sub_oid = GitOid::Sha1([0x42; 20]);
     let sub_b3: [u8; 32] = [0x99; 32];
-    let blob_oid = repo.hash_object_write(ObjKind::Blob, b"sibling\n").unwrap();
+    let blob_oid = repo.hash_object_write_oid(ObjKind::Blob, b"sibling\n").unwrap();
     let mut a_tree = Vec::new();
     a_tree.extend_from_slice(b"100644 file.txt\0");
-    a_tree.extend_from_slice(&blob_oid);
-    let a_tree_oid = repo.hash_object_write(ObjKind::Tree, &a_tree).unwrap();
+    a_tree.extend_from_slice(blob_oid.as_bytes());
+    let a_tree_oid = repo.hash_object_write_oid(ObjKind::Tree, &a_tree).unwrap();
     let mut z_tree = Vec::new();
     z_tree.extend_from_slice(b"160000 sub\0");
-    z_tree.extend_from_slice(&sub_oid);
-    let z_tree_oid = repo.hash_object_write(ObjKind::Tree, &z_tree).unwrap();
+    z_tree.extend_from_slice(sub_oid.as_bytes());
+    let z_tree_oid = repo.hash_object_write_oid(ObjKind::Tree, &z_tree).unwrap();
     let mut root_tree = Vec::new();
     root_tree.extend_from_slice(b"40000 a-dir\0");
-    root_tree.extend_from_slice(&a_tree_oid);
+    root_tree.extend_from_slice(a_tree_oid.as_bytes());
     root_tree.extend_from_slice(b"40000 z-dir\0");
-    root_tree.extend_from_slice(&z_tree_oid);
-    let root_tree_oid = repo.hash_object_write(ObjKind::Tree, &root_tree).unwrap();
-    let mut valid_gl = GitlinkMap::new();
+    root_tree.extend_from_slice(z_tree_oid.as_bytes());
+    let root_tree_oid = repo.hash_object_write_oid(ObjKind::Tree, &root_tree).unwrap();
+    let mut valid_gl = GitlinkOidMap::new();
     valid_gl.insert(sub_oid, sub_b3);
     let mut cache = git_bolt::chain::DigestCache::memory_only();
-    let valid_tree_dig = git_bolt::chain::compute_tree_digest(&mut repo, &ctx, &root_tree_oid, &valid_gl, &mut cache).unwrap();
-    let plain_nested = format!("tree {}\nauthor T <t@e> 1700000000 +0000\ncommitter T <t@e> 1700000000 +0000\n\nnested gitlink\n", to_hex(&root_tree_oid));
-    let carrying_nested = insert_bolt_headers(plain_nested.as_bytes(), &root_tree_oid, &valid_tree_dig, &[], &valid_gl);
-    let nested_oid = repo.hash_object_write(ObjKind::Commit, &carrying_nested).unwrap();
-    let nested_rep = inspect_commit_chain(&mut repo, &ctx, &nested_oid, None, false, true).unwrap();
+    let valid_tree_dig = git_bolt::chain::compute_tree_digest_oid(&mut repo, &ctx, &root_tree_oid, &valid_gl, &mut cache).unwrap();
+    let plain_nested = format!("tree {}\nauthor T <t@e> 1700000000 +0000\ncommitter T <t@e> 1700000000 +0000\n\nnested gitlink\n", root_tree_oid.to_hex());
+    let mut h3_gl = H3GitlinkMap::new();
+    h3_gl.insert(sub_oid, H3Digest::from_hex(&to_hex(&sub_b3)).unwrap());
+    let nested_rec = LinkRecord::new((root_tree_oid, H3Digest::from_hex(&to_hex(&valid_tree_dig)).unwrap()), vec![], h3_gl).unwrap();
+    let carrying_nested = insert_link_record(plain_nested.as_bytes(), &nested_rec).unwrap();
+    let nested_oid = repo.hash_object_write_oid(ObjKind::Commit, &carrying_nested).unwrap();
+    let nested_rep = inspect_commit_chain_oid(&mut repo, &ctx, &nested_oid, None, false, true).unwrap();
     assert_eq!(nested_rep.status, CommitmentStatus::Verified, "C4: nested gitlink in later sibling must verify cleanly");
     assert_eq!(nested_rep.submodules.legacy_gitlinks(), 1);
-    let (_, coverage) = git_bolt::hooks::inspect_revision_links(&mut repo, &to_hex(&nested_oid), None, None, true, false).unwrap();
+    let (_, coverage) = git_bolt::hooks::inspect_revision_links(&mut repo, &nested_oid.to_hex(), None, None, true, false).unwrap();
     assert_eq!(coverage.unwrap().submodules().unwrap().asserted_blake3_gitlinks, 1);
 
     let _ = std::fs::remove_dir_all(&root);

@@ -1,10 +1,10 @@
-//! Read-only local SHA-1/SHA-256 -> BLAKE3 collision notebook (`git bolt scan`).
+//! Read-only local SHA-1/SHA-256 -> BLAKE3 observation Notebook (`git bolt scan`).
 //!
 //! Purely read-only toward Git: never modifies `.git/objects`, `.git/config`,
-//! commits, or signing keys. Records `(kind, git_oid) -> b3_digest` in an
-//! append-only local TSV file (`# git-bolt-notebook-v1`) and fails closed with
-//! an explicit collision report if any already-recorded Git object ID ever
-//! appears with a different canonical 256-bit BLAKE3 digest.
+//! commits, or signing keys. Records `GitOid -> (ObjKind, B3Digest)` in an
+//! append-only local TSV store (`# git-bolt-notebook-v1`) and fails closed with
+//! a typed disagreement report if any already-recorded Git object ID ever
+//! appears with a different kind or canonical 256-bit BLAKE3 digest.
 
 mod continuity;
 pub(crate) use continuity::HookMerge;
@@ -14,86 +14,24 @@ use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
 use crate::chain::{VerifySession, verify_ref_commit_in_session};
 use crate::error::{BoltError, FailureKind};
 use crate::evidence;
+use crate::fsutil::{
+    FileLock, LockError, atomic_write_new_file, create_unique_temp_file, open_bounded_regular_file_opt, parent_or_dot, private_open_options,
+    read_bounded_regular_bytes_opt, refuse_symlink, sync_dir,
+};
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind};
 use crate::hex::{decode_lower_hex, to_hex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
+use std::fs;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 const HEADER: &str = "# git-bolt-notebook-v1";
 const MAX_NOTEBOOK_BYTES: u64 = 256 * 1024 * 1024;
 const NOTEBOOK_RECOVERY_HINT: &str = " (hint: set GIT_BOLT_NOTEBOOK=<writable-dir>, set GIT_BOLT_NO_NOTEBOOK=1, or run `git bolt disable`)";
-static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn parent_or_dot(path: &Path) -> &Path {
-    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
-}
 
 fn with_notebook_hint(err: String) -> String {
     if err.contains("GIT_BOLT_NOTEBOOK") { err } else { format!("{err}{NOTEBOOK_RECOVERY_HINT}") }
-}
-
-fn private_open_options(private_mode: bool) -> OpenOptions {
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    #[cfg(unix)]
-    if private_mode {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = private_mode;
-    opts
-}
-
-pub(crate) fn create_unique_temp_file(dir: &Path, stem: &str, private_mode: bool) -> Result<(PathBuf, File), String> {
-    let mut opts = private_open_options(private_mode);
-    opts.create_new(true);
-    let mut last_err = None;
-    for _ in 0..8 {
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let cand = dir.join(format!(".{stem}.bolt.tmp.{}.{nanos}.{seq}", std::process::id()));
-        match opts.open(&cand) {
-            Ok(f) => return Ok((cand, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
-            Err(e) => return Err(format!("open temp file {}: {e}", cand.display())),
-        }
-    }
-    Err(format!("open temp file in {}: {}", dir.display(), last_err.unwrap()))
-}
-
-pub(crate) struct TempFileGuard(pub(crate) Option<PathBuf>);
-impl TempFileGuard {
-    pub(crate) fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.0.take() {
-            let _ = fs::remove_file(p);
-        }
-    }
-}
-
-/// Create `dir` (and parents). Only sets `0700` on Unix when `dir` did not already exist
-/// so passing `--notebook ./notebook.tsv` or `--alert-log /tmp/alerts.log` never alters
-/// permissions of an existing unrelated parent directory.
-pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    let existed = fs::symlink_metadata(dir).is_ok();
-    fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
-    #[cfg(unix)]
-    if !existed {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
 }
 
 /// Probe whether the notebook path (directory or flat `.tsv` file) can be written to
@@ -118,92 +56,6 @@ pub(crate) fn check_notebook_writable(path: &Path) -> Result<(), String> {
         create_unique_temp_file(cur, "git-bolt-doctor-probe", true).map_err(|e| with_notebook_hint(format!("{} is not writable ({e})", path.display())))?;
     drop(f);
     let _ = fs::remove_file(&probe);
-    Ok(())
-}
-
-/// Refuse to read or overwrite a symlinked path.
-pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing to read or overwrite symlinked path {}", path.display()));
-        }
-    }
-    Ok(())
-}
-
-/// Open a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` only on `NotFound`.
-pub(crate) fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<File>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("stat {label} {}: {e}", path.display())),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!("refusing to read symlinked {label} {}", path.display()));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!("refusing to read non-regular {label} {}", path.display()));
-    }
-    if meta.len() > max_bytes {
-        return Err(format!("{label} {} exceeds {max_bytes}-byte safety limit", path.display()));
-    }
-    let file = File::open(path).map_err(|e| format!("open {label} {}: {e}", path.display()))?;
-    let fmeta = file.metadata().map_err(|e| format!("fstat {label} {}: {e}", path.display()))?;
-    if !fmeta.file_type().is_file() {
-        return Err(format!("refusing to read non-regular {label} {}", path.display()));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
-            return Err(format!("refusing to read swapped {label} {}", path.display()));
-        }
-    }
-    Ok(Some(file))
-}
-
-/// Read raw bytes of a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` on `NotFound`.
-pub(crate) fn read_bounded_regular_bytes_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<Vec<u8>>, String> {
-    let Some(file) = open_bounded_regular_file_opt(path, max_bytes, label)? else {
-        return Ok(None);
-    };
-    let mut raw = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut raw).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
-    if raw.len() as u64 > max_bytes {
-        return Err(format!("{label} {} exceeds {max_bytes}-byte safety limit", path.display()));
-    }
-    Ok(Some(raw))
-}
-
-/// Read a regular (non-symlink) UTF-8 file bounded by `MAX_METADATA_OBJECT_BYTES`.
-pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<String, String> {
-    let raw =
-        read_bounded_regular_bytes_opt(path, MAX_METADATA_OBJECT_BYTES as u64, "file")?.ok_or_else(|| format!("stat {}: file not found", path.display()))?;
-    String::from_utf8(raw).map_err(|_| format!("file {} is not valid UTF-8", path.display()))
-}
-
-/// Atomically write `path` via a unique `create_new` sibling temp file + `sync_all` + rename,
-/// refusing symlink targets. When `private_mode` is true, creates the parent dir as `0700`
-/// and the file as `0600` on Unix.
-pub(crate) fn atomic_write_new_file<F>(path: &Path, private_mode: bool, write_fn: F) -> Result<(), String>
-where
-    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
-{
-    refuse_symlink(path)?;
-    let parent = parent_or_dot(path);
-    if private_mode {
-        ensure_private_dir(parent)?;
-    }
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let (tmp_path, file) = create_unique_temp_file(parent, file_name, private_mode)?;
-    let mut guard = TempFileGuard(Some(tmp_path.clone()));
-    let mut w = BufWriter::new(file);
-    write_fn(&mut w)?;
-    let file = w.into_inner().map_err(|e| format!("flush temp file {}: {}", tmp_path.display(), e.error()))?;
-    file.sync_all().map_err(|e| format!("sync temp file {}: {e}", tmp_path.display()))?;
-    drop(file);
-    fs::rename(&tmp_path, path).map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
-    guard.disarm();
     Ok(())
 }
 
@@ -302,11 +154,6 @@ fn save_conflict_evidence(
     Ok(ConflictEvidenceSaved { snapshot, evidence_dir: ev_dir })
 }
 
-/// Make a new name in `dir` durable. Windows has no way to sync a directory.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    if cfg!(unix) { File::open(dir)?.sync_all() } else { Ok(()) }
-}
-
 /// Copy a damaged Notebook file's bytes, unchanged, to a new file beside it: the first
 /// `<name>.damaged-N` that no earlier backup has. The copy and its name are synced before
 /// the caller rewrites the original, so a crash between the two leaves the damaged file in
@@ -345,6 +192,16 @@ fn owner_and_mode(file: &Path) -> String {
     String::new()
 }
 
+/// Policy for handling a Notebook shard that holds one Git ID under two distinct records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairMode {
+    /// Leave conflicting shards unchanged (`Repair::RefusedConflict`).
+    Strict,
+    /// Save the unchanged shard + watch notes into `evidence/` first, then rewrite the active
+    /// shard without the conflicting ID(s) (never guessing a winner).
+    SetAsideConflicts,
+}
+
 /// What `git bolt doctor --repair` did with one Notebook file that does not load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Repair {
@@ -362,42 +219,6 @@ pub enum Repair {
     Refused(String),
 }
 
-/// Cross-platform OS advisory file lock (kernel-released automatically on process exit,
-/// SIGINT, or SIGKILL — zero stale lockfiles).
-pub(crate) struct FileLock(File);
-
-impl FileLock {
-    pub(crate) fn acquire(target_path: &Path) -> Result<Self, String> {
-        let parent = parent_or_dot(target_path);
-        ensure_private_dir(parent)?;
-        let fname = target_path.file_name().and_then(|n| n.to_str()).unwrap_or("lock");
-        let lock_path = parent.join(format!(".{fname}.lock"));
-        refuse_symlink(&lock_path)?;
-        let mut opts = private_open_options(true);
-        opts.read(true).create(true);
-        let file = opts.open(&lock_path).map_err(|e| format!("open lock {}: {e}", lock_path.display()))?;
-        let fmeta = file.metadata().map_err(|e| format!("fstat lock {}: {e}", lock_path.display()))?;
-        if !fmeta.file_type().is_file() {
-            return Err(format!("refusing non-regular lock file {}", lock_path.display()));
-        }
-        refuse_symlink(&lock_path)?;
-        for _ in 0..200 {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self(file)),
-                Err(fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
-                Err(fs::TryLockError::Error(e)) => return Err(format!("acquire lock {}: {e}", lock_path.display())),
-            }
-        }
-        Err(format!("timed out waiting for lock {}", lock_path.display()))
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 /// Outcome of recording a single `(ObjKind, GitOid) -> B3Digest` observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordOutcome {
@@ -405,10 +226,11 @@ pub enum RecordOutcome {
     Matched,
 }
 
-/// Cryptographic collision alarm: the same Git object ID produced two distinct
-/// canonical 256-bit BLAKE3 digests.
+/// Disagreement between a previously recorded Notebook entry and newly observed bytes for
+/// the same Git object ID (either a different BLAKE3 digest or a different Git object kind).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordMismatch {
+    pub recorded_kind: ObjKind,
     pub kind: ObjKind,
     pub oid: GitOid,
     pub recorded: B3Digest,
@@ -417,15 +239,19 @@ pub struct RecordMismatch {
 
 impl std::fmt::Display for RecordMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} {} ({}): the Notebook recorded blake3:{}, these bytes have blake3:{}",
-            self.kind.as_str(),
-            self.oid.to_hex(),
-            self.oid.format().as_str(),
-            to_hex(&self.recorded),
-            to_hex(&self.observed),
-        )
+        if self.recorded_kind != self.kind {
+            write!(f, "Git ID {}: the Notebook recorded a {}, these bytes are a {}", self.oid.to_hex(), self.recorded_kind.as_str(), self.kind.as_str())
+        } else {
+            write!(
+                f,
+                "{} {} ({}): the Notebook recorded blake3:{}, these bytes have blake3:{}",
+                self.kind.as_str(),
+                self.oid.to_hex(),
+                self.oid.format().as_str(),
+                to_hex(&self.recorded),
+                to_hex(&self.observed),
+            )
+        }
     }
 }
 
@@ -441,11 +267,19 @@ pub struct ScanReport {
     pub total_entries: usize,
 }
 
-/// Append-only local `GitOid -> (ObjKind, B3Digest)` collision notebook.
+/// Append-only local `GitOid -> (ObjKind, B3Digest)` observation Notebook.
 /// Keyed by `GitOid` alone so cross-type OID reuse is unrepresentable by construction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Notebook {
     entries: BTreeMap<GitOid, (ObjKind, B3Digest)>,
+}
+
+struct Salvaged {
+    kept: Notebook,
+    dropped: usize,
+    conflicts: BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>>,
+    first_conflict: Option<String>,
+    cause: String,
 }
 
 /// Compared under the writer lock, but not written yet. A hook can still
@@ -500,41 +334,43 @@ impl Notebook {
     }
 
     /// Count total entries across a single-file notebook or a 256-way sharded directory.
-    /// Returns `Ok(0)` only when the path genuinely does not exist; permission, symlink, or parse errors fail closed.
-    pub fn count_entries_at(path: &Path) -> Result<usize, String> {
+    /// Returns `Ok(0)` only when the path genuinely does not exist; permission, symlink, or parse
+    /// errors fail closed with typed [`BoltError`] (`OwnFiles` exit 3 or `TwoRecords` exit 2).
+    pub fn count_entries_at(path: &Path) -> Result<usize, BoltError> {
         let mut total = 0usize;
-        for file in notebook_files(path)? {
-            total += Self::load(&file)?.len();
+        let mut errors = Vec::new();
+        for file in notebook_files(path).map_err(BoltError::own_files)? {
+            match Self::load(&file) {
+                Ok(nb) => total += nb.len(),
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(BoltError::join(errors));
         }
         Ok(total)
-    }
-
-    /// `git bolt doctor --repair`: under the writer lock, repair each Notebook file that
-    /// does not load, and say what was done with each. A file that loads is not touched.
-    pub fn repair_at(path: &Path) -> Result<Vec<(PathBuf, Repair)>, String> {
-        Self::repair_at_options(path, false)
     }
 
     /// `git bolt doctor --repair [--set-aside-conflicts]`: under the writer lock, repair each
     /// Notebook file that does not load.
     ///
-    /// With `set_aside_conflicts == false`, a file holding one Git ID under two records is
-    /// refused unchanged (`Repair::RefusedConflict`). With `set_aside_conflicts == true`, the
+    /// Under [`RepairMode::Strict`], a file holding one Git ID under two records is refused
+    /// unchanged (`Repair::RefusedConflict`). Under [`RepairMode::SetAsideConflicts`], the
     /// unchanged shard and watch notes for every conflicting Git ID are first written into
     /// `evidence/` (enforced in types by `ConflictEvidenceSaved`), and then the active file is
     /// rewritten with only the non-conflicting parseable records. Unreadable files are always
     /// refused unchanged.
-    pub fn repair_at_options(path: &Path, set_aside_conflicts: bool) -> Result<Vec<(PathBuf, Repair)>, String> {
+    pub fn repair_at(path: &Path, mode: RepairMode) -> Result<Vec<(PathBuf, Repair)>, String> {
         if notebook_files(path)?.is_empty() {
             return Ok(Vec::new());
         }
-        let _lock = Self::write_lock(path, Self::is_single_file_path(path))?;
-        Ok(notebook_files(path)?.into_iter().filter_map(|file| Self::repair_file(path, &file, set_aside_conflicts).map(|repair| (file, repair))).collect())
+        let _lock = Self::write_lock(path, Self::is_single_file_path(path)).map_err(LockError::into_message)?;
+        Ok(notebook_files(path)?.into_iter().filter_map(|file| Self::repair_file(path, &file, mode).map(|repair| (file, repair))).collect())
     }
 
     /// `None` for a file that loads. The file is read once, and that one snapshot is
     /// judged, backed up/saved, and salvaged: no file is rewritten on the word of an earlier read.
-    fn repair_file(notebook_root: &Path, file: &Path, set_aside_conflicts: bool) -> Option<Repair> {
+    fn repair_file(notebook_root: &Path, file: &Path, mode: RepairMode) -> Option<Repair> {
         let read = read_bounded_regular_bytes_opt(file, MAX_NOTEBOOK_BYTES, "notebook")
             .and_then(|raw| raw.ok_or_else(|| format!("notebook {} is gone", file.display())));
         let raw = match read {
@@ -544,28 +380,32 @@ impl Notebook {
         if Self::parse_reader_bounded(Cursor::new(&raw), MAX_NOTEBOOK_BYTES).is_ok() {
             return None;
         }
-        if !set_aside_conflicts {
-            let (kept, dropped, cause) = match Self::salvage(&raw) {
-                Ok(found) => found,
-                Err(conflict) => return Some(Repair::RefusedConflict(format!("notebook {}: {conflict}", file.display()))),
-            };
-            return Some(match backup_unchanged(file, &raw).and_then(|backup| kept.rewrite(file, backup)) {
-                Ok(backup) => Repair::Repaired { kept: kept.len(), dropped, cause, backup },
+        let salvaged = Self::salvage(&raw);
+        if salvaged.conflicts.is_empty() {
+            return Some(match backup_unchanged(file, &raw).and_then(|backup| salvaged.kept.rewrite(file, backup)) {
+                Ok(backup) => Repair::Repaired { kept: salvaged.kept.len(), dropped: salvaged.dropped, cause: salvaged.cause, backup },
                 Err(e) => Repair::Refused(e),
             });
         }
-        let (kept, dropped, conflicts, cause) = Self::salvage_setting_aside(&raw);
-        if conflicts.is_empty() {
-            return Some(match backup_unchanged(file, &raw).and_then(|backup| kept.rewrite(file, backup)) {
-                Ok(backup) => Repair::Repaired { kept: kept.len(), dropped, cause, backup },
-                Err(e) => Repair::Refused(e),
-            });
+        if mode == RepairMode::Strict {
+            let conflict = salvaged.first_conflict.expect("non-empty conflicts always records first_conflict");
+            return Some(Repair::RefusedConflict(format!("notebook {}: {conflict}", file.display())));
         }
-        let set_aside = conflicts.len();
-        Some(match save_conflict_evidence(notebook_root, file, &raw, &conflicts).and_then(|saved| kept.rewrite_without_conflicts(file, saved)) {
-            Ok((evidence_snapshot, evidence_dir)) => Repair::ConflictsSetAside { kept: kept.len(), dropped, set_aside, cause, evidence_snapshot, evidence_dir },
-            Err(e) => Repair::Refused(e),
-        })
+        let set_aside = salvaged.conflicts.len();
+        Some(
+            match save_conflict_evidence(notebook_root, file, &raw, &salvaged.conflicts).and_then(|saved| salvaged.kept.rewrite_without_conflicts(file, saved))
+            {
+                Ok((evidence_snapshot, evidence_dir)) => Repair::ConflictsSetAside {
+                    kept: salvaged.kept.len(),
+                    dropped: salvaged.dropped,
+                    set_aside,
+                    cause: salvaged.cause,
+                    evidence_snapshot,
+                    evidence_dir,
+                },
+                Err(e) => Repair::Refused(e),
+            },
+        )
     }
 
     /// Replace a damaged file with these records. It takes that file's backup, which only
@@ -593,49 +433,13 @@ impl Notebook {
         )
     }
 
-    /// Every record of a damaged file that parses, the number of lines that are no record,
-    /// and the damage as seen. `Err`, naming both records, where two share a Git ID.
-    fn salvage(raw: &[u8]) -> Result<(Self, usize, String), String> {
-        let mut nb = Self::default();
-        let (mut dropped, mut header, mut last_dropped) = (0usize, false, false);
-        for (i, bytes) in raw.split(|&b| b == b'\n').enumerate() {
-            let lineno = i + 1;
-            let line = std::str::from_utf8(bytes).map(|l| l.strip_suffix('\r').unwrap_or(l));
-            if lineno == 1 && line == Ok(HEADER) {
-                header = true;
-                continue;
-            }
-            last_dropped = false;
-            match line.map_err(|_| String::new()).and_then(|l| Self::parse_record(lineno, l)) {
-                Ok(None) => {}
-                Ok(Some((kind, oid, b3))) => nb.check_and_record(kind, oid, b3).map(drop).map_err(|_| nb.two_records(lineno, kind, oid, b3))?,
-                Err(_) => {
-                    dropped += 1;
-                    last_dropped = true;
-                }
-            }
-        }
-        let mut seen = Vec::new();
-        if raw.is_empty() {
-            seen.push("an empty file");
-        } else if !header {
-            seen.push("no header line");
-        }
-        if last_dropped {
-            seen.push("its last line cut short");
-        }
-        if dropped > usize::from(last_dropped) {
-            seen.push("lines that are no record");
-        }
-        Ok((nb, dropped, seen.join(", ")))
-    }
-
-    /// Like `salvage`, but sets aside every Git ID that appears under two or more distinct
-    /// `(kind, blake3)` records: removes that ID completely from the kept Notebook (never
-    /// guessing a winner) and returns all distinct records for each conflicting ID.
-    fn salvage_setting_aside(raw: &[u8]) -> (Self, usize, BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>>, String) {
+    /// Single-pass salvage of a damaged or conflicting Notebook file: keeps every non-conflicting
+    /// parseable record, collects all distinct records for any conflicting Git ID (never guessing a
+    /// winner) plus the exact first-conflict diagnostic, counts dropped lines, and describes damage.
+    fn salvage(raw: &[u8]) -> Salvaged {
         let mut nb = Self::default();
         let mut conflicts: BTreeMap<GitOid, BTreeSet<(ObjKind, B3Digest)>> = BTreeMap::new();
+        let mut first_conflict: Option<String> = None;
         let (mut dropped, mut header, mut last_dropped) = (0usize, false, false);
         for (i, bytes) in raw.split(|&b| b == b'\n').enumerate() {
             let lineno = i + 1;
@@ -652,6 +456,9 @@ impl Notebook {
                         pairs.insert((kind, b3));
                     } else if let Some(&(prev_kind, prev_b3)) = nb.entries.get(&oid) {
                         if (prev_kind, prev_b3) != (kind, b3) {
+                            if first_conflict.is_none() {
+                                first_conflict = Some(nb.two_records(lineno, kind, oid, b3));
+                            }
                             nb.entries.remove(&oid);
                             let mut set = BTreeSet::new();
                             set.insert((prev_kind, prev_b3));
@@ -685,7 +492,7 @@ impl Notebook {
         } else if conflicts.len() > 1 {
             seen.push("conflicting records for multiple Git IDs");
         }
-        (nb, dropped, conflicts, seen.join(", "))
+        Salvaged { kept: nb, dropped, conflicts, first_conflict, cause: seen.join(", ") }
     }
 
     pub fn len(&self) -> usize {
@@ -702,15 +509,9 @@ impl Notebook {
 
     /// Load a notebook from disk using a streaming line reader (capped at 256 MiB).
     /// A non-existent file yields an empty notebook; any symlink, non-regular file, truncated
-    /// 0-byte file, malformed line, or conflicting duplicate/cross-type entry fails closed.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        Self::load_typed(path).map_err(|e| e.message)
-    }
-
-    /// `load`, with the kind of each failure: a file that cannot be read or does not
-    /// parse is one of git-bolt's own files damaged; one Git ID under two records is
-    /// a finding of its own.
-    pub(crate) fn load_typed(path: &Path) -> Result<Self, BoltError> {
+    /// 0-byte file, or malformed line returns `FailureKind::OwnFiles` (exit 3), and one Git ID
+    /// under two records returns `FailureKind::TwoRecords` (exit 2).
+    pub fn load(path: &Path) -> Result<Self, BoltError> {
         let Some(file) = open_bounded_regular_file_opt(path, MAX_NOTEBOOK_BYTES, "notebook").map_err(BoltError::own_files)? else {
             return Ok(Self::default());
         };
@@ -778,17 +579,17 @@ impl Notebook {
 
     /// Parse strict `# git-bolt-notebook-v1` TSV text.
     /// Rejects truncated 0-byte files (`Notebook::load` handles `NotFound` separately).
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        Self::parse_reader_bounded(Cursor::new(raw.as_bytes()), MAX_NOTEBOOK_BYTES).map_err(|e| e.message)
+    pub fn parse(raw: &str) -> Result<Self, BoltError> {
+        Self::parse_reader_bounded(Cursor::new(raw.as_bytes()), MAX_NOTEBOOK_BYTES)
     }
 
     /// Check an observation against the notebook and record it if unseen.
-    /// Never overwrites an existing entry; returns `Err(Collision)` on same-kind digest
-    /// mismatch OR cross-type Git OID reuse (`blob`/`tree`/`commit` sharing one OID).
+    /// Never overwrites an existing entry; returns `Err(RecordMismatch)` on same-kind digest
+    /// disagreement OR cross-type Git OID reuse (`blob`/`tree`/`commit` sharing one OID).
     pub fn check_and_record(&mut self, kind: ObjKind, oid: GitOid, observed: B3Digest) -> Result<RecordOutcome, RecordMismatch> {
         match self.entries.get(&oid) {
             Some(&(k, recorded)) if k == kind && recorded == observed => Ok(RecordOutcome::Matched),
-            Some(&(_, recorded)) => Err(RecordMismatch { kind, oid, recorded, observed }),
+            Some(&(recorded_kind, recorded)) => Err(RecordMismatch { recorded_kind, kind, oid, recorded, observed }),
             None => {
                 self.entries.insert(oid, (kind, observed));
                 Ok(RecordOutcome::Added)
@@ -856,15 +657,8 @@ impl Notebook {
                             kind.as_str(),
                             to_hex(&dig)
                         ))
-                    } else if prev_kind != kind {
-                        BoltError::notebook_record(format!(
-                            "Git ID {}: the Notebook recorded a {}, these bytes are a {}",
-                            oid.to_hex(),
-                            prev_kind.as_str(),
-                            kind.as_str()
-                        ))
                     } else {
-                        BoltError::notebook_record(RecordMismatch { kind, oid, recorded: prev_dig, observed: dig }.to_string())
+                        BoltError::notebook_record(RecordMismatch { recorded_kind: prev_kind, kind, oid, recorded: prev_dig, observed: dig }.to_string())
                     });
                 }
                 None => {
@@ -881,28 +675,20 @@ impl Notebook {
     }
 
     /// Verify every entry in `observed` atomically against `self` (including intra-batch
-    /// conflicts and cross-type Git OID collisions); on any collision return `Err` without
+    /// disagreements and cross-type Git OID reuse); on any disagreement return `Err` without
     /// mutating `self`. Returns `(added, matched)` on success.
-    pub fn merge_observations(&mut self, observed: &[(ObjKind, GitOid, B3Digest)]) -> Result<(usize, usize), String> {
-        self.merge_iter(observed.iter().copied()).map_err(String::from)
+    pub fn merge_observations(&mut self, observed: &[(ObjKind, GitOid, B3Digest)]) -> Result<(usize, usize), BoltError> {
+        self.merge_iter(observed.iter().copied())
     }
 
     /// Reload the latest on-disk notebook (single `.tsv` file OR 256-way sharded
     /// `<dir>/<00..ff>.tsv` directory), re-verify every observation in `observed`
-    /// (failing atomically BEFORE writing any shard if any collision exists!), and
+    /// (failing atomically BEFORE writing any shard if any disagreement exists), and
     /// persist any newly seen entries atomically if `!read_only`.
     /// When `!read_only`, acquires a single kernel-released advisory lock (per file for flat
     /// `.tsv`, or `<dir>/.notebook.lock` for sharded directories — 1 FD max); when `read_only`
     /// is true, creates no lockfiles so verification works on read-only mounts.
-    pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), String> {
-        Self::merge_and_save_locked_typed(path, observed, read_only).map_err(String::from)
-    }
-
-    pub(crate) fn merge_and_save_locked_typed(
-        path: &Path,
-        observed: &[(ObjKind, GitOid, B3Digest)],
-        read_only: bool,
-    ) -> Result<(usize, usize, usize), BoltError> {
+    pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), BoltError> {
         Self::merge_and_save_locked_with_oids(path, observed, read_only).map_err(|f| f.err)
     }
 
@@ -912,14 +698,15 @@ impl Notebook {
         read_only: bool,
     ) -> Result<(usize, usize, usize), MergeFailure> {
         let single_file = Self::is_single_file_path(path);
-        let _lock = if read_only { None } else { Some(Self::write_lock(path, single_file).map_err(|e| MergeFailure::from_err(e.into()))?) };
+        let _lock = if read_only { None } else { Some(Self::write_lock(path, single_file).map_err(|e| MergeFailure::from_err(e.into_bolt_error()))?) };
         let prepared = Self::prepare_merge_with_oids(path, single_file, observed, read_only)?;
         if read_only { Ok(prepared.counts) } else { continuity::append(path, single_file, prepared).map_err(|e| MergeFailure::from_err(BoltError::policy(e))) }
     }
 
-    fn write_lock(path: &Path, single_file: bool) -> Result<FileLock, String> {
-        refuse_symlink(path)?;
-        if single_file { FileLock::acquire(path).map_err(with_notebook_hint) } else { FileLock::acquire(&path.join("notebook")).map_err(with_notebook_hint) }
+    fn write_lock(path: &Path, single_file: bool) -> Result<FileLock, LockError> {
+        refuse_symlink(path).map_err(LockError::OwnFile)?;
+        let target = if single_file { path.to_path_buf() } else { path.join("notebook") };
+        FileLock::acquire(&target).map_err(|e| e.map_message(with_notebook_hint))
     }
 
     fn prepare_merge_with_oids(
@@ -931,7 +718,7 @@ impl Notebook {
         let targets: Vec<(PathBuf, Vec<(ObjKind, GitOid, B3Digest)>)> = if single_file {
             vec![(path.to_path_buf(), observed.to_vec())]
         } else {
-            refuse_symlink(path).map_err(|e| MergeFailure::from_err(e.into()))?;
+            refuse_symlink(path).map_err(|e| MergeFailure::from_err(BoltError::own_files(e)))?;
             let mut by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest)>> = BTreeMap::new();
             for &(kind, oid, dig) in observed {
                 if kind != ObjKind::Tag {
@@ -947,7 +734,7 @@ impl Notebook {
         let mut all_oids: BTreeSet<GitOid> = BTreeSet::new();
 
         for (target_path, items) in targets {
-            let mut nb = match Self::load_typed(&target_path) {
+            let mut nb = match Self::load(&target_path) {
                 Ok(n) => n,
                 Err(e) => {
                     all_errors.push(e);
@@ -992,7 +779,7 @@ impl MergeFailure {
 
     fn with_oid_if_stated(err: BoltError, oid: GitOid) -> Self {
         let mut oids = BTreeSet::new();
-        if err.kind == FailureKind::StatedDigest {
+        if err.kind() == FailureKind::StatedDigest {
             oids.insert(oid);
         }
         Self { err, oids }
@@ -1022,8 +809,8 @@ fn collect_repo_digests_in_session(
     allow_shallow: bool,
     mut session: VerifySession,
 ) -> Result<(ScanReport, Vec<(ObjKind, GitOid, B3Digest)>), MergeFailure> {
-    let mut refs = repo.refs_with_detached_head(allow_shallow).map_err(|e| MergeFailure::from_err(e.into()))?;
-    for oid in read_fetch_head_oids(repo).map_err(|e| MergeFailure::from_err(e.into()))? {
+    let mut refs = repo.refs_with_detached_head(allow_shallow).map_err(|e| MergeFailure::from_err(BoltError::policy(e)))?;
+    for oid in read_fetch_head_oids(repo).map_err(|e| MergeFailure::from_err(BoltError::policy(e)))? {
         match repo.object_info_oid(&oid) {
             Ok(_) => refs.push(("FETCH_HEAD".to_owned(), oid)),
             Err(e) if e.kind == StoreErrorKind::Missing => continue,
@@ -1092,18 +879,14 @@ fn collect_repo_digests_in_session(
     Ok((report, observed))
 }
 
-fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(ScanReport, Vec<(ObjKind, GitOid, B3Digest)>), BoltError> {
-    collect_repo_digests_in_session(repo, allow_shallow, VerifySession::new(allow_shallow)).map_err(|f| f.err)
-}
-
 /// Scan every reachable commit, tree, and blob in `repo` (including `FETCH_HEAD` and
 /// non-commit blob/tree refs; 100% read-only toward Git) and verify every computed
 /// canonical BLAKE3 digest against `notebook`.
 ///
-/// On any collision, returns `Err` listing all colliding objects and leaves
+/// On any disagreement, returns `Err` listing all disagreeing objects and leaves
 /// `notebook` untouched (no conflicting or partial entries are added).
-pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: bool) -> Result<ScanReport, String> {
-    let (report, observed) = collect_repo_digests(repo, allow_shallow)?;
+pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: bool) -> Result<ScanReport, BoltError> {
+    let (report, observed) = collect_repo_digests_in_session(repo, allow_shallow, VerifySession::new(allow_shallow)).map_err(|f| f.err)?;
     let (added, matched) = notebook.merge_observations(&observed)?;
     Ok(ScanReport { added, matched, total_entries: notebook.len(), ..report })
 }
@@ -1125,7 +908,7 @@ pub fn scan_repo_to_path_in_session(
     let (report, observed) = match collect_repo_digests_in_session(repo, allow_shallow, session) {
         Ok(ok) => ok,
         Err(mut f) => {
-            if f.err.kind == FailureKind::StatedDigest {
+            if f.err.kind() == FailureKind::StatedDigest {
                 let extra: Vec<GitOid> = f.oids.iter().copied().flat_map(|o| evidence::commit_and_root_tree_oids(repo, o)).collect();
                 f.oids.extend(extra);
             }
@@ -1140,18 +923,12 @@ pub fn scan_repo_to_path_in_session(
     Ok(ScanReport { added, matched, total_entries, ..report })
 }
 
-/// Concurrency-safe scan + locked merge-and-persist against `notebook_path`,
-/// returning typed [`BoltError`] so callers distinguish collisions without string scraping.
-pub fn scan_repo_to_path_typed(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, BoltError> {
-    scan_repo_to_path_in_session(repo, notebook_path, allow_shallow, read_only, VerifySession::new(allow_shallow))
-}
-
 /// Concurrency-safe scan + locked merge-and-persist against `notebook_path`.
 /// Reloads the latest on-disk notebook under an exclusive lock before saving so
-/// concurrent `git bolt watch` / `fetch` / `scan` processes can never lose updates
-/// or miss a collision race.
-pub fn scan_repo_to_path(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, String> {
-    scan_repo_to_path_typed(repo, notebook_path, allow_shallow, read_only).map_err(String::from)
+/// concurrent `git bolt watch` / `fetch` / `scan` processes never lose updates
+/// or miss a disagreement race.
+pub fn scan_repo_to_path(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, BoltError> {
+    scan_repo_to_path_in_session(repo, notebook_path, allow_shallow, read_only, VerifySession::new(allow_shallow))
 }
 
 #[cfg(test)]
@@ -1159,12 +936,16 @@ mod tests {
     use super::*;
 
     /// `doctor --repair` keeps every record that parses, counts the lines that are none,
-    /// names the damage as seen, and refuses a file that holds a Git ID under two records.
+    /// names the damage as seen, and records a first-conflict diagnostic when two records
+    /// share a Git ID.
     #[test]
     fn salvage_keeps_what_parses_and_refuses_a_conflicting_pair() {
         let (one, two) = ("1".repeat(40), "2".repeat(40));
         let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let found = |raw: &[u8]| Notebook::salvage(raw).map(|(nb, dropped, cause)| (nb.len(), dropped, cause));
+        let found = |raw: &[u8]| {
+            let s = Notebook::salvage(raw);
+            if let Some(c) = s.first_conflict { Err(c) } else { Ok((s.kept.len(), s.dropped, s.cause)) }
+        };
         let whole = format!("{HEADER}\ncommit\t{one}\t{a}\nblob\t{two}\t{b}\n");
         assert_eq!(found(whole.as_bytes()), Ok((2, 0, String::new())), "a sound file loses nothing");
         assert_eq!(found(b""), Ok((0, 0, "an empty file".into())));
@@ -1184,15 +965,11 @@ mod tests {
             (format!("blob\t{one}\t{a}"), format!("commit {one} blake3:{a} and blob {one} blake3:{a}")),
         ] {
             // A line that is no record, before the pair, does not turn the pair into damage.
-            let err = Notebook::salvage(format!("{HEADER}\ncommit\t{one}\t{a}\nnot a record\n{second}\n").as_bytes()).unwrap_err();
+            let err = found(format!("{HEADER}\ncommit\t{one}\t{a}\nnot a record\n{second}\n").as_bytes()).unwrap_err();
             assert_eq!(err, format!("line 4: one Git ID under two records: {named}"));
         }
     }
 
-    /// The state a crash between the backup and the rewrite leaves: the damaged file in
-    /// place, unchanged and still refused. (`rewrite` takes the `BackedUp` that only the
-    /// backup makes, so the other order does not compile.) A later run backs the file up
-    /// again under a new name, overwrites no earlier backup, and touches no file that loads.
     #[test]
     fn a_backup_alone_leaves_the_damaged_file_refused_and_no_backup_is_overwritten() {
         let dir = env::temp_dir().join(format!("git-bolt-repair-order-{}", std::process::id()));
@@ -1206,14 +983,13 @@ mod tests {
         assert_eq!(fs::read(&first).unwrap(), damaged.as_bytes());
         assert_eq!(fs::read(&file).unwrap(), damaged.as_bytes(), "the damaged file is as it was");
         assert!(Notebook::load(&file).is_err(), "and still refused");
-        // The whole repair, run after that crash: a second backup, and the file loads.
-        let done = Notebook::repair_at(&dir).unwrap();
+        let done = Notebook::repair_at(&dir, RepairMode::Strict).unwrap();
         let second = dir.join("04.tsv.damaged-2");
         assert_eq!(done, [(file.clone(), Repair::Repaired { kept: 0, dropped: 1, cause: "its last line cut short".into(), backup: second.clone() })]);
         assert_eq!(fs::read(&first).unwrap(), damaged.as_bytes());
         assert_eq!(fs::read(&second).unwrap(), damaged.as_bytes());
         assert_eq!(Notebook::load(&file).unwrap().len(), 0);
-        assert!(Notebook::repair_at(&dir).unwrap().is_empty(), "a Notebook that loads is not touched");
+        assert!(Notebook::repair_at(&dir, RepairMode::Strict).unwrap().is_empty(), "a Notebook that loads is not touched");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1221,33 +997,29 @@ mod tests {
     fn salvage_setting_aside_drops_all_conflicting_records_and_fails_closed_when_evidence_unwritable() {
         let (one, two, three) = ("1".repeat(40), "2".repeat(40), "3".repeat(40));
         let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
-        // `one` has THREE conflicting records (two digests + second kind); `two` has identical duplicate (not a conflict);
-        // `three` is normal; plus one malformed line.
         let raw = format!(
             "{HEADER}\ncommit\t{one}\t{a}\nblob\t{two}\t{b}\nblob\t{two}\t{b}\ncommit\t{one}\t{b}\nblob\t{one}\t{c}\nnot a record\nblob\t{three}\t{c}\n"
         );
-        let (kept, dropped, conflicts, cause) = Notebook::salvage_setting_aside(raw.as_bytes());
-        assert_eq!(kept.len(), 2, "only non-conflicting IDs two and three stay kept");
-        assert_eq!(dropped, 1);
-        assert!(cause.contains("conflicting records for one Git ID"), "{cause}");
+        let s = Notebook::salvage(raw.as_bytes());
+        assert_eq!(s.kept.len(), 2, "only non-conflicting IDs two and three stay kept");
+        assert_eq!(s.dropped, 1);
+        assert!(s.cause.contains("conflicting records for one Git ID"), "{}", s.cause);
         let oid_one = GitOid::from_hex(&one, crate::git::ObjectFormat::Sha1).unwrap();
-        assert!(!kept.entries.contains_key(&oid_one), "conflicting ID must never stay in kept");
-        assert_eq!(conflicts[&oid_one].len(), 3, "all three distinct records captured");
+        assert!(!s.kept.entries.contains_key(&oid_one), "conflicting ID must never stay in kept");
+        assert_eq!(s.conflicts[&oid_one].len(), 3, "all three distinct records captured");
 
-        // Fail closed when `evidence/` is a regular file (unwritable evidence dir): shard MUST stay untouched.
         let dir = env::temp_dir().join(format!("git-bolt-setaside-failclosed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let shard = dir.join("11.tsv");
         fs::write(&shard, &raw).unwrap();
         fs::write(dir.join("evidence"), b"blocking file").unwrap();
-        let done = Notebook::repair_at_options(&dir, true).unwrap();
+        let done = Notebook::repair_at(&dir, RepairMode::SetAsideConflicts).unwrap();
         assert_eq!(done.len(), 1);
         assert!(matches!(&done[0].1, Repair::Refused(msg) if msg.contains("not a directory")), "{done:?}");
         assert_eq!(fs::read_to_string(&shard).unwrap(), raw, "shard must remain unchanged when evidence save fails");
         let _ = fs::remove_dir_all(&dir);
 
-        // Multi-ID + 3-way conflict persistence, partial-failure retry idempotency, and oversized watch-note chunking.
         let dir2 = env::temp_dir().join(format!("git-bolt-setaside-multi-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir2);
         fs::create_dir_all(&dir2).unwrap();
@@ -1258,20 +1030,20 @@ mod tests {
         fs::write(&shard2, &multi).unwrap();
 
         let ev2 = crate::evidence::evidence_dir_for_notebook(&dir2);
-        let (_, _, multi_conflicts, multi_cause) = Notebook::salvage_setting_aside(multi.as_bytes());
-        assert!(multi_cause.contains("multiple Git IDs"), "{multi_cause}");
+        let multi_s = Notebook::salvage(multi.as_bytes());
+        assert!(multi_s.cause.contains("multiple Git IDs"), "{}", multi_s.cause);
         let snap = crate::evidence::save_notebook_snapshot(&ev2, "11.tsv", multi.as_bytes()).unwrap().into_inner();
         let snap_lbl = snap.file_name().unwrap().to_str().unwrap();
-        let four_notes = format_conflict_watch_notes("11.tsv", snap_lbl, oid_four, &multi_conflicts[&oid_four]);
+        let four_notes = format_conflict_watch_notes("11.tsv", snap_lbl, oid_four, &multi_s.conflicts[&oid_four]);
         let bad_note = crate::evidence::save_watch_note(&ev2, oid_four, &four_notes[0]).unwrap().into_inner();
         fs::write(&bad_note, b"corrupted partial watch note").unwrap();
 
-        let first_try = Notebook::repair_at_options(&dir2, true).unwrap();
+        let first_try = Notebook::repair_at(&dir2, RepairMode::SetAsideConflicts).unwrap();
         assert!(matches!(&first_try[0].1, Repair::Refused(m) if m.contains("does not match expected digest")), "{first_try:?}");
         assert_eq!(fs::read_to_string(&shard2).unwrap(), multi, "partial evidence failure must leave active shard untouched");
 
         fs::remove_file(&bad_note).unwrap();
-        let retry = Notebook::repair_at_options(&dir2, true).unwrap();
+        let retry = Notebook::repair_at(&dir2, RepairMode::SetAsideConflicts).unwrap();
         assert!(matches!(&retry[0].1, Repair::ConflictsSetAside { kept: 1, dropped: 0, set_aside: 2, .. }), "{retry:?}");
         let watch_txt: String = fs::read_dir(&ev2)
             .unwrap()
@@ -1290,7 +1062,6 @@ mod tests {
             assert!(watch_txt.contains(&needle), "missing {needle} in persisted watch notes:\n{watch_txt}");
         }
 
-        // Oversized watch-note chunking: 650 distinct digests (> 64 KiB single note) split cleanly into multiple chunks.
         let mut huge_pairs = BTreeSet::new();
         for i in 0..650u16 {
             let mut b3 = [0u8; 32];
@@ -1307,8 +1078,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir2);
     }
 
-    /// Whose word a disagreement is against decides its kind: the Notebook's record, or
-    /// an earlier read of the same Git ID in the same run, which is no record at all.
     #[test]
     fn a_merge_tells_the_notebooks_record_from_a_second_read_in_one_run() {
         use crate::error::FailureKind;
@@ -1316,23 +1085,25 @@ mod tests {
         let mut nb = Notebook::default();
         nb.merge_iter([(ObjKind::Commit, one, [0xaa; 32])]).unwrap();
         let recorded = nb.merge_iter([(ObjKind::Commit, one, [0xbb; 32])]).unwrap_err();
-        assert_eq!(recorded.kind, FailureKind::NotebookRecord);
-        assert!(recorded.message.contains("the Notebook recorded blake3:aaaa"), "{recorded}");
+        assert_eq!(recorded.kind(), FailureKind::NotebookRecord);
+        assert!(recorded.message().contains("the Notebook recorded blake3:aaaa"), "{recorded}");
         let kind = nb.merge_iter([(ObjKind::Blob, one, [0xaa; 32])]).unwrap_err();
-        assert_eq!((kind.kind, kind.message.contains("the Notebook recorded a commit, these bytes are a blob")), (FailureKind::NotebookRecord, true), "{kind}");
-        // The same ID twice in one batch, never recorded: by digest, and by kind.
+        assert_eq!(
+            (kind.kind(), kind.message().contains("the Notebook recorded a commit, these bytes are a blob")),
+            (FailureKind::NotebookRecord, true),
+            "{kind}"
+        );
         for second in [(ObjKind::Tree, two, [0xdd; 32]), (ObjKind::Blob, two, [0xcc; 32])] {
             let twice = nb.merge_iter([(ObjKind::Tree, two, [0xcc; 32]), second]).unwrap_err();
-            assert_eq!(twice.kind, FailureKind::SeenTwice, "{twice}");
+            assert_eq!(twice.kind(), FailureKind::SeenTwice, "{twice}");
             assert!(
-                twice.message.starts_with(&format!("Git ID {}: read as a tree with blake3:cccc", two.to_hex())) && !twice.message.contains("Notebook"),
+                twice.message().starts_with(&format!("Git ID {}: read as a tree with blake3:cccc", two.to_hex())) && !twice.message().contains("Notebook"),
                 "{twice}"
             );
         }
-        // Both in one batch: the second read leads, and the record's finding keeps its own line.
         let both = nb.merge_iter([(ObjKind::Commit, one, [0xbb; 32]), (ObjKind::Tree, two, [0xcc; 32]), (ObjKind::Tree, two, [0xdd; 32])]).unwrap_err();
-        assert_eq!(both.kind, FailureKind::SeenTwice);
-        assert!(both.message.contains("\nalso, YOUR NOTEBOOK AND THESE BYTES DISAGREE: commit "), "{both}");
+        assert_eq!(both.kind(), FailureKind::SeenTwice);
+        assert!(both.message().contains("\nalso, YOUR NOTEBOOK AND THESE BYTES DISAGREE: commit "), "{both}");
         assert_eq!(nb.len(), 1, "a refused batch records nothing");
     }
 
@@ -1348,13 +1119,14 @@ mod tests {
 
         let conflict = format!("{HEADER}\ncommit\t{sha1}\t{b1}\ncommit\t{sha1}\t{b2}\n");
         let err = Notebook::parse(&conflict).unwrap_err();
-        assert!(err.contains("line 3: one Git ID under two records: commit "), "err={err}");
+        assert_eq!(err.kind(), FailureKind::TwoRecords);
+        assert!(err.message().contains("line 3: one Git ID under two records: commit "), "err={err}");
 
         let bad_kind = format!("{HEADER}\ntag\t{sha1}\t{b1}\n");
-        assert!(Notebook::parse(&bad_kind).is_err());
+        assert_eq!(Notebook::parse(&bad_kind).unwrap_err().kind(), FailureKind::OwnFiles);
 
         let bad_len = format!("{HEADER}\nblob\tabcd\t{b1}\n");
-        assert!(Notebook::parse(&bad_len).is_err());
+        assert_eq!(Notebook::parse(&bad_len).unwrap_err().kind(), FailureKind::OwnFiles);
     }
 
     #[test]
@@ -1366,7 +1138,8 @@ mod tests {
         let oid = GitOid::Sha1([0x42; 20]);
         Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xaa; 32])], false).unwrap();
         let err = Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xbb; 32])], false).unwrap_err();
-        assert!(err.contains("the Notebook recorded blake3:") && err.contains(", these bytes have blake3:"), "err={err}");
+        assert_eq!(err.kind(), FailureKind::NotebookRecord);
+        assert!(err.message().contains("the Notebook recorded blake3:") && err.message().contains(", these bytes have blake3:"), "err={err}");
 
         #[cfg(unix)]
         {

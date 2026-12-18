@@ -8,7 +8,7 @@
 //! - `sign` (internal): re-signing support (`bolt.resign`) for locally created signed commits.
 //! - [`chain`]: v3 `bolt-links` observations, legacy header readers, and the two-profile BLAKE3 verifier.
 //! - [`anchor`]: signed `Bolt-Tree` / `Bolt-Commit` anchor tags and tag-prefix validation.
-//! - [`notebook`]: local append-only 256-way sharded collision Notebook.
+//! - [`notebook`]: local append-only 256-way sharded observation Notebook.
 //! - [`evidence`]: append-only raw-object evidence store and Git-backed collision proof.
 //! - [`pins`]: read-only workflow pin policy (`.bolt/policy`) and lockfile (`.bolt/pins.lock`).
 //! - [`hooks`]: Git 2.54+ native `[hook]` configuration, hook handlers, `check`, `fsck`, and `coverage`.
@@ -21,6 +21,7 @@ pub mod canonical;
 pub mod chain;
 pub mod error;
 pub mod evidence;
+pub(crate) mod fsutil;
 pub mod git;
 pub mod hex;
 pub mod hooks;

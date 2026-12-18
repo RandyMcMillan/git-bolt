@@ -2,11 +2,18 @@
 
 include!("../tools/require_nextest.rs");
 
-use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{AncestryCoverage, CommitmentStatus, add_blake3_headers_to_commit, inspect_commit_chain, parse_commit, verify_commit_chain};
-use git_bolt::git::{GitRepo, ObjKind};
-use git_bolt::hex::{decode_lower_hex, to_hex};
+use git_bolt::canonical::{ContextKeys, H3Digest};
+use git_bolt::chain::{
+    AncestryCoverageOid, CommitmentStatus, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, insert_link_record, inspect_commit_chain_oid,
+    parse_commit_oid, verify_commit_chain_oid,
+};
+use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
+use git_bolt::hex::to_hex;
 use git_bolt::hooks::{RefTarget, RefUpdate, verify_ref_batch};
+
+fn upd(refname: impl Into<String>, target: RefTarget) -> RefUpdate {
+    RefUpdate { refname: refname.into(), old_target: RefTarget::Delete, target }
+}
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -81,29 +88,29 @@ fn m3_tampered_carrying_commit_on_local_branch_is_rejected_under_ignore() {
     run_git(&repo_dir, &home, &["commit", "-m", "good"]);
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let head = repo.rev_parse("HEAD").unwrap();
+    let head = repo.rev_parse_oid("HEAD").unwrap();
     let good_carrying = add_blake3_headers_to_commit(&mut repo, &head).unwrap();
-    let (_, good_raw) = repo.read_object(&good_carrying).unwrap();
-    let good_parsed = parse_commit(good_raw.clone()).unwrap();
+    let (_, good_raw) = repo.read_object_oid(&good_carrying).unwrap();
+    let good_parsed = parse_commit_oid(good_raw.clone(), ObjectFormat::Sha1).unwrap();
 
     // Forge a different tree and splice it into `good_carrying`, updating `tree` AND the
-    // `bolt-tree`'s SHA-1 slot while keeping the old `bolt-tree` BLAKE3 digest (a true carrying forgery)!
-    let evil_blob = repo.hash_object_write(ObjKind::Blob, b"EVIL\n").unwrap();
+    // `bolt-links` tree OID slot while keeping the old tree BLAKE3 digest (a true carrying forgery)!
+    let evil_blob = repo.hash_object_write_oid(ObjKind::Blob, b"EVIL\n").unwrap();
     let mut evil_tree = Vec::new();
     evil_tree.extend_from_slice(b"100644 f.txt\0");
-    evil_tree.extend_from_slice(&evil_blob);
-    let evil_tree_oid = repo.hash_object_write(ObjKind::Tree, &evil_tree).unwrap();
+    evil_tree.extend_from_slice(evil_blob.as_bytes());
+    let evil_tree_oid = repo.hash_object_write_oid(ObjKind::Tree, &evil_tree).unwrap();
 
-    let forged_raw = String::from_utf8(good_raw).unwrap().replace(&to_hex(&good_parsed.tree), &to_hex(&evil_tree_oid));
-    let forged_oid = repo.hash_object_write(ObjKind::Commit, forged_raw.as_bytes()).unwrap();
+    let forged_raw = String::from_utf8(good_raw).unwrap().replace(&good_parsed.tree.to_hex(), &evil_tree_oid.to_hex());
+    let forged_oid = repo.hash_object_write_oid(ObjKind::Commit, forged_raw.as_bytes()).unwrap();
 
     // Under default `bolt.missing = ignore`, updating local branch `refs/heads/tampered`
     // to `forged_oid` MUST fail closed, while updating `refs/heads/plain` to plain `head` succeeds!
-    let bad_updates = vec![RefUpdate { refname: "refs/heads/tampered".into(), target: RefTarget::Object(forged_oid) }];
+    let bad_updates = vec![upd("refs/heads/tampered", RefTarget::Object(forged_oid))];
     let err = verify_ref_batch(&mut repo, &bad_updates).expect_err("M3: tampered carrying commit on local branch MUST fail under bolt.missing=ignore");
-    assert!(err.contains("bolt-links t mismatch"), "unexpected error: {err}");
+    assert!(err.message().contains("bolt-links t mismatch"), "unexpected error: {err}");
 
-    let plain_updates = vec![RefUpdate { refname: "refs/heads/plain".into(), target: RefTarget::Object(head) }];
+    let plain_updates = vec![upd("refs/heads/plain", RefTarget::Object(head))];
     verify_ref_batch(&mut repo, &plain_updates).expect("plain local branch update must stay fast/accepted under bolt.missing=ignore");
 
     let _ = fs::remove_dir_all(&root);
@@ -130,7 +137,7 @@ fn m6_mixed_shallow_history_verifies_with_shallow_boundary_and_rejects_no_shallo
     run_git(&mixed, &home, &["add", "f.txt"]);
     run_git(&mixed, &home, &["commit", "-m", "sam 2"]);
     let sam2_hex = String::from_utf8_lossy(&run_git(&mixed, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
-    let sam2_oid = decode_lower_hex::<20>(&sam2_hex).unwrap();
+    let sam2_oid = GitOid::from_hex_auto(&sam2_hex).unwrap();
 
     // Commit 3 ("maya 3") carries valid `bolt-*` headers on top of plain `sam 2`.
     fs::write(mixed.join("f.txt"), "maya 3\n").unwrap();
@@ -138,16 +145,16 @@ fn m6_mixed_shallow_history_verifies_with_shallow_boundary_and_rejects_no_shallo
     run_git(&mixed, &home, &["commit", "-m", "maya 3"]);
     {
         let mut r = GitRepo::open(Some(&mixed)).unwrap();
-        let h = r.rev_parse("HEAD").unwrap();
+        let h = r.rev_parse_oid("HEAD").unwrap();
         // Exercise the original v1 graft semantics even after the writer changes.
         let ctx = ContextKeys::new();
-        let raw = String::from_utf8(r.read_object(&h).unwrap().1).unwrap();
-        let tree = parse_commit(raw.as_bytes().to_vec()).unwrap().tree;
-        let td = git_bolt::chain::compute_commit_tree_digest_oid(&mut r, &ctx, &git_bolt::git::GitOid::Sha1(h)).unwrap();
-        let pd = verify_commit_chain(&mut r, &ctx, &sam2_oid, None, false, true).unwrap().digest.unwrap();
-        let wire = raw.replacen("\n\n", &format!("\nbolt-tree blake3 {} {}\nbolt-parent blake3 {}\n\n", to_hex(&tree), to_hex(&td), to_hex(&pd)), 1);
-        let stamped = r.hash_object_write(ObjKind::Commit, wire.as_bytes()).unwrap();
-        run_git(&mixed, &home, &["update-ref", "refs/heads/main", &to_hex(&stamped)]);
+        let raw = String::from_utf8(r.read_object_oid(&h).unwrap().1).unwrap();
+        let tree = parse_commit_oid(raw.as_bytes().to_vec(), ObjectFormat::Sha1).unwrap().tree;
+        let td = git_bolt::chain::compute_commit_tree_digest_oid(&mut r, &ctx, &h).unwrap();
+        let pd = verify_commit_chain_oid(&mut r, &ctx, &sam2_oid, None, false, true).unwrap().digest.unwrap();
+        let wire = raw.replacen("\n\n", &format!("\nbolt-tree blake3 {} {}\nbolt-parent blake3 {}\n\n", tree.to_hex(), to_hex(&td), to_hex(&pd)), 1);
+        let stamped = r.hash_object_write_oid(ObjKind::Commit, wire.as_bytes()).unwrap();
+        run_git(&mixed, &home, &["update-ref", "refs/heads/main", &stamped.to_hex()]);
     }
 
     // Fetch `--depth=2` so `maya 3` (carrying) and `sam 2` (plain shallow graft) are present,
@@ -158,15 +165,15 @@ fn m6_mixed_shallow_history_verifies_with_shallow_boundary_and_rejects_no_shallo
 
     let mut sh_repo = GitRepo::open(Some(&shallow)).unwrap();
     let ctx = ContextKeys::new();
-    let tip = sh_repo.rev_parse("refs/remotes/origin/main").unwrap();
+    let tip = sh_repo.rev_parse_oid("refs/remotes/origin/main").unwrap();
 
-    let rep = inspect_commit_chain(&mut sh_repo, &ctx, &tip, None, true, true).expect("M6: shallow inspection must not fail with StoreError");
+    let rep = inspect_commit_chain_oid(&mut sh_repo, &ctx, &tip, None, true, true).expect("M6: shallow inspection must not fail with StoreError");
     assert_eq!(rep.status, CommitmentStatus::Verified, "maya 3 itself must verify cleanly");
-    assert!(rep.shallow_boundary_hit, "M6: shallow_boundary_hit must be true");
-    assert_eq!(rep.ancestry, AncestryCoverage::ShallowBoundary { grafts: vec![sam2_oid] }, "M6: ancestry must report sam2 shallow graft");
+    assert!(rep.shallow_boundary_hit(), "M6: shallow_boundary_hit must be true");
+    assert_eq!(rep.ancestry, AncestryCoverageOid::ShallowBoundary { grafts: vec![sam2_oid] }, "M6: ancestry must report sam2 shallow graft");
 
     // `--no-shallow` (`allow_shallow = false`) MUST still fail closed!
-    let strict_res = inspect_commit_chain(&mut sh_repo, &ctx, &tip, None, false, true);
+    let strict_res = inspect_commit_chain_oid(&mut sh_repo, &ctx, &tip, None, false, true);
     assert!(strict_res.is_err(), "M6: allow_shallow=false must still reject truncated plain ancestor");
 
     // CLI `git bolt check` (default shallow-allowed) and `git bolt fsck` must pass,
@@ -247,60 +254,60 @@ fn m9_ancestor_carrying_tree_tamper_and_bare_repo_refs_heads_enforcement() {
 
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let ctx = ContextKeys::new();
-    let c1_plain = repo.rev_parse("HEAD").unwrap();
+    let c1_plain = repo.rev_parse_oid("HEAD").unwrap();
     let c1_carrying = add_blake3_headers_to_commit(&mut repo, &c1_plain).unwrap();
-    let (_, c1_raw) = repo.read_object(&c1_carrying).unwrap();
-    let c1_parsed = parse_commit(c1_raw.clone()).unwrap();
+    let (_, c1_raw) = repo.read_object_oid(&c1_carrying).unwrap();
+    let c1_parsed = parse_commit_oid(c1_raw.clone(), ObjectFormat::Sha1).unwrap();
 
-    // Fault A: Forge `c1_forged` by swapping its tree (and updating `bolt-tree`'s SHA-1 slot so
-    // it remains `CommitClass::Carrying`, keeping the same claimed `bolt-tree` BLAKE3 digest!).
+    // Fault A: Forge `c1_forged` by swapping its tree (and updating `bolt-links`'s tree OID slot so
+    // it remains carrying, keeping the same claimed tree BLAKE3 digest!).
     // Then build carrying `c2` whose `bolt-parent` honestly matches `c1_forged`'s claimed digest —
     // ONLY walking into `c1_forged` catches the forgery!
-    let evil_blob = repo.hash_object_write(ObjKind::Blob, b"TAMPERED_ANCESTOR\n").unwrap();
+    let evil_blob = repo.hash_object_write_oid(ObjKind::Blob, b"TAMPERED_ANCESTOR\n").unwrap();
     let mut evil_tree = Vec::new();
     evil_tree.extend_from_slice(b"100644 a.txt\0");
-    evil_tree.extend_from_slice(&evil_blob);
-    let evil_tree_oid = repo.hash_object_write(ObjKind::Tree, &evil_tree).unwrap();
-    let c1_forged_raw = String::from_utf8(c1_raw).unwrap().replace(&to_hex(&c1_parsed.tree), &to_hex(&evil_tree_oid));
-    let c1_forged = repo.hash_object_write(ObjKind::Commit, c1_forged_raw.as_bytes()).unwrap();
+    evil_tree.extend_from_slice(evil_blob.as_bytes());
+    let evil_tree_oid = repo.hash_object_write_oid(ObjKind::Tree, &evil_tree).unwrap();
+    let c1_forged_raw = String::from_utf8(c1_raw).unwrap().replace(&c1_parsed.tree.to_hex(), &evil_tree_oid.to_hex());
+    let c1_forged = repo.hash_object_write_oid(ObjKind::Commit, c1_forged_raw.as_bytes()).unwrap();
 
     let c2_plain_raw = format!(
         "tree {}\nparent {}\nauthor Test <test@example.com> 1700000010 +0000\ncommitter Test <test@example.com> 1700000010 +0000\n\nc2 child\n",
-        to_hex(&c1_parsed.tree),
-        to_hex(&c1_forged)
+        c1_parsed.tree.to_hex(),
+        c1_forged.to_hex()
     );
-    let c2_plain = repo.hash_object_write(ObjKind::Commit, c2_plain_raw.as_bytes()).unwrap();
+    let c2_plain = repo.hash_object_write_oid(ObjKind::Commit, c2_plain_raw.as_bytes()).unwrap();
     // Stamping must refuse to propagate a forged carrying parent's digest.
     let stamp_err = add_blake3_headers_to_commit(&mut repo, &c2_plain).expect_err("stamping over forged carrying parent must fail");
-    assert!(stamp_err.contains("bolt-links t mismatch"), "expected tree mismatch during stamp, got: {stamp_err}");
+    assert!(stamp_err.message.contains("bolt-links t mismatch"), "expected tree mismatch during stamp, got: {}", stamp_err.message);
 
     // Also craft carrying `c2` directly (as an external attacker would) whose
-    // `bolt-parent` matches `c1_forged`'s claimed digest — verify_commit_chain MUST
+    // `bolt-parent` matches `c1_forged`'s claimed digest — verify_commit_chain_oid MUST
     // still walk into `c1_forged` and catch the ancestor forgery!
-    let c1_forged_dig = git_bolt::chain::compute_commit_digest(&mut repo, &ctx, &c1_forged, &mut git_bolt::chain::DigestCache::memory_only()).unwrap();
+    let c1_forged_dig = git_bolt::chain::compute_commit_digest_oid(&mut repo, &ctx, &c1_forged, &mut git_bolt::chain::DigestCache::memory_only()).unwrap();
     let c1_tree_dig = git_bolt::chain::parse_link_records(&c1_parsed.raw).unwrap()[0].tree().1;
     let c2_carrying_raw = format!(
         "tree {}\nparent {}\nauthor Test <test@example.com> 1700000010 +0000\ncommitter Test <test@example.com> 1700000010 +0000\nbolt-tree blake3 {} {}\nbolt-parent blake3 {}\n\nc2 child\n",
-        to_hex(&c1_parsed.tree),
-        to_hex(&c1_forged),
-        to_hex(&c1_parsed.tree),
+        c1_parsed.tree.to_hex(),
+        c1_forged.to_hex(),
+        c1_parsed.tree.to_hex(),
         c1_tree_dig.to_hex(),
         to_hex(&c1_forged_dig),
     );
-    let c2_carrying = repo.hash_object_write(ObjKind::Commit, c2_carrying_raw.as_bytes()).unwrap();
+    let c2_carrying = repo.hash_object_write_oid(ObjKind::Commit, c2_carrying_raw.as_bytes()).unwrap();
 
-    let err = verify_commit_chain(&mut repo, &ctx, &c2_carrying, None, true, true).expect_err("Fault A: tampered tree on carrying ancestor MUST be caught");
+    let err = verify_commit_chain_oid(&mut repo, &ctx, &c2_carrying, None, true, true).expect_err("Fault A: tampered tree on carrying ancestor MUST be caught");
     assert!(err.message.contains("bolt-links t mismatch"), "expected ancestor tree mismatch, got: {}", err.message);
 
     // Fault E: In a bare repository with `bolt.missing = error`, updating `refs/heads/main` to a
     // plain commit MUST be rejected (bare `refs/heads/*` is NOT a local operational ref!).
     run_git(&bare_dir, &home, &["init", "--bare", "-b", "main"]);
     run_git(&bare_dir, &home, &["config", "bolt.missing", "error"]);
-    run_git(&repo_dir, &home, &["push", "-q", bare_dir.to_str().unwrap(), &format!("{}:refs/heads/tmp", to_hex(&c1_plain))]);
+    run_git(&repo_dir, &home, &["push", "-q", bare_dir.to_str().unwrap(), &format!("{}:refs/heads/tmp", c1_plain.to_hex())]);
     let mut bare_repo = GitRepo::open(Some(&bare_dir)).unwrap();
-    let bare_updates = vec![RefUpdate { refname: "refs/heads/main".into(), target: RefTarget::Object(c1_plain) }];
+    let bare_updates = vec![upd("refs/heads/main", RefTarget::Object(c1_plain))];
     let bare_err = verify_ref_batch(&mut bare_repo, &bare_updates).expect_err("Fault E: bare repo refs/heads/* must enforce bolt.missing=error");
-    assert!(bare_err.contains("bolt.missing=error"), "unexpected bare repo error: {bare_err}");
+    assert!(bare_err.message().contains("bolt.missing=error"), "unexpected bare repo error: {bare_err}");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -387,9 +394,9 @@ fn audit_i1_shallow_never_swallows_missing_blob_and_fsck_no_shallow() {
     run_git(&repo_dir, &home, &["add", "d.txt"]);
     run_git(&repo_dir, &home, &["commit", "-m", "c4-tip"]);
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let c4_plain = repo.rev_parse("HEAD").unwrap();
+    let c4_plain = repo.rev_parse_oid("HEAD").unwrap();
     let c4_carrying = add_blake3_headers_to_commit(&mut repo, &c4_plain).unwrap();
-    run_git(&repo_dir, &home, &["reset", "--hard", "-q", &to_hex(&c4_carrying)]);
+    run_git(&repo_dir, &home, &["reset", "--hard", "-q", &c4_carrying.to_hex()]);
 
     // Mark c2 as a shallow graft and delete c3's loose blob: I1 MUST fail (never swallow missing blob!).
     fs::write(repo_dir.join(".git/shallow"), format!("{c2_hex}\n")).unwrap();
@@ -399,7 +406,7 @@ fn audit_i1_shallow_never_swallows_missing_blob_and_fsck_no_shallow() {
 
     let mut shallow_repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let ctx = ContextKeys::new();
-    let res = inspect_commit_chain(&mut shallow_repo, &ctx, &c4_carrying, None, true, true);
+    let res = inspect_commit_chain_oid(&mut shallow_repo, &ctx, &c4_carrying, None, true, true);
     assert!(res.is_err(), "I1: missing blob in plain ancestor above shallow graft must fail closed");
 
     // Restore blob: now shallow fsck passes, while `fsck --no-shallow` MUST fail.
@@ -493,7 +500,7 @@ fn audit_i3_i6_i8_hook_phase_env_and_branch_name() {
     run_git(&other_dir, &home, &["commit", "-m", "other"]);
     let expected_other_head = String::from_utf8_lossy(&run_git(&other_dir, &home, &["rev-parse", "HEAD"]).stdout).trim().to_owned();
     let other_repo = GitRepo::open(Some(&other_dir)).unwrap();
-    let opened_head = to_hex(&other_repo.rev_parse("HEAD").unwrap());
+    let opened_head = other_repo.rev_parse_oid("HEAD").unwrap().to_hex();
     assert_eq!(opened_head, expected_other_head, "I6: GitRepo::open(Some(dir)) must resolve the target repo");
 
     let _ = fs::remove_dir_all(&root);
@@ -596,25 +603,25 @@ fn audit_a14_submodule_dotgit_steering_outside_repo_is_rejected() {
     run_git(&external, &home, &["add", "ext.txt"]);
     run_git(&external, &home, &["commit", "-m", "ext-c1"]);
     let mut ext_repo = GitRepo::open(Some(&external)).unwrap();
-    let ext_plain = ext_repo.rev_parse("HEAD").unwrap();
+    let ext_plain = ext_repo.rev_parse_oid("HEAD").unwrap();
     let ext_carrying = add_blake3_headers_to_commit(&mut ext_repo, &ext_plain).unwrap();
-    run_git(&external, &home, &["reset", "--hard", "-q", &to_hex(&ext_carrying)]);
+    run_git(&external, &home, &["reset", "--hard", "-q", &ext_carrying.to_hex()]);
 
     // Create superproject with a gitlink entry pointing to `ext_carrying`, and place a `.git`
     // file in `sub/` steering `gitdir:` to the outside `external/.git`.
     run_git(&super_repo_dir, &home, &["init", "-b", "main"]);
-    run_git(&super_repo_dir, &home, &["update-index", "--add", "--cacheinfo", &format!("160000,{},sub", to_hex(&ext_carrying))]);
+    run_git(&super_repo_dir, &home, &["update-index", "--add", "--cacheinfo", &format!("160000,{},sub", ext_carrying.to_hex())]);
     run_git(&super_repo_dir, &home, &["commit", "-m", "add-gitlink"]);
     let sub_dir = super_repo_dir.join("sub");
     fs::create_dir_all(&sub_dir).unwrap();
     fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", external.join(".git").display())).unwrap();
 
     let mut super_repo = GitRepo::open(Some(&super_repo_dir)).unwrap();
-    let tip = super_repo.rev_parse("HEAD").unwrap();
-    let (_, raw) = super_repo.read_object(&tip).unwrap();
-    let parsed = git_bolt::chain::parse_commit(raw).unwrap();
+    let tip = super_repo.rev_parse_oid("HEAD").unwrap();
+    let (_, raw) = super_repo.read_object_oid(&tip).unwrap();
+    let parsed = parse_commit_oid(raw, ObjectFormat::Sha1).unwrap();
     let ctx = ContextKeys::new();
-    let map = git_bolt::chain::resolve_local_gitlinks(&mut super_repo, &ctx, &parsed.tree).unwrap();
+    let map = git_bolt::chain::resolve_v3_gitlinks_oid(&mut super_repo, &ctx, &parsed.tree).unwrap();
     assert!(map.is_empty(), "A14: .git file steering outside child_path and common_dir/modules must be ignored, got: {map:?}");
 
     // Control: when the submodule's `.git` lives inside `<super_common_dir>/modules/sub`, it resolves.
@@ -622,15 +629,15 @@ fn audit_a14_submodule_dotgit_steering_outside_repo_is_rejected() {
     fs::create_dir_all(modules_sub.parent().unwrap()).unwrap();
     run_git(&root, &home, &["clone", "--bare", external.to_str().unwrap(), modules_sub.to_str().unwrap()]);
     fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", modules_sub.display())).unwrap();
-    let map_ok = git_bolt::chain::resolve_local_gitlinks(&mut super_repo, &ctx, &parsed.tree).unwrap();
+    let map_ok = git_bolt::chain::resolve_v3_gitlinks_oid(&mut super_repo, &ctx, &parsed.tree).unwrap();
     assert!(map_ok.contains_key(&ext_carrying), "control: legitimate <common_dir>/modules/sub gitdir must resolve");
 
     // Verify-side A14 check: stamp the superproject while `sub/.git` points inside modules/,
-    // then steer `sub/.git` back outside to `external/.git`. `verify_checked_out_submodules`
+    // then steer `sub/.git` back outside to `external/.git`. `verify_link_submodules_oid`
     // MUST refuse to follow the outside `.git` file (leaving the gitlink unverified), and MUST
     // verify once `sub/.git` points back inside `<super_common_dir>/modules/sub`.
     let stamped_super = add_blake3_headers_to_commit(&mut super_repo, &tip).unwrap();
-    run_git(&super_repo_dir, &home, &["reset", "--hard", "-q", &to_hex(&stamped_super)]);
+    run_git(&super_repo_dir, &home, &["reset", "--hard", "-q", &stamped_super.to_hex()]);
     fs::write(sub_dir.join(".git"), format!("gitdir: {}\n", external.join(".git").display())).unwrap();
     let coverage =
         |repo: &mut GitRepo, check| git_bolt::hooks::inspect_revision_links(repo, "HEAD", None, None, true, check).unwrap().1.unwrap().submodules().unwrap();
@@ -665,9 +672,9 @@ fn audit_poisoned_git_object_directory_cannot_steer_batch_reads() {
     run_git(&repo_dir, &home, &["add", "a.txt"]);
     run_git(&repo_dir, &home, &["commit", "-m", "c1"]);
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let plain = repo.rev_parse("HEAD").unwrap();
+    let plain = repo.rev_parse_oid("HEAD").unwrap();
     let carrying = add_blake3_headers_to_commit(&mut repo, &plain).unwrap();
-    run_git(&repo_dir, &home, &["reset", "--hard", "-q", &to_hex(&carrying)]);
+    run_git(&repo_dir, &home, &["reset", "--hard", "-q", &carrying.to_hex()]);
 
     let out = Command::new(git_bolt_bin())
         .args(["check", "HEAD", "--strict"])
@@ -767,8 +774,8 @@ fn audit_post_commit_honors_git_dir_for_sha256_and_bare_worktree_without_touchin
 /// 7. `fsck` checks detached `HEAD` commits not reachable from `refs/*`.
 #[test]
 fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
-    use git_bolt::canonical::{CanonicalTreeEntry, CanonicalTreeTarget, encode_canonical_tree};
-    use git_bolt::chain::{GitlinkMap, VerifySession, insert_bolt_headers, inspect_commit_chain_in_session};
+    use git_bolt::canonical::{CanonicalTreeEntryOid, CanonicalTreeTargetOid, encode_canonical_tree_oid};
+    use git_bolt::chain::{VerifySession, inspect_commit_chain_in_session_oid};
     use git_bolt::hex::extract_blake3_pin_from_refname;
 
     // 1. Long non-hex malformed pins fail closed per SPEC §4.
@@ -781,33 +788,36 @@ fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
     assert_eq!(extract_blake3_pin_from_refname("refs/heads/blake3-v2").unwrap(), None);
 
     // 4. Body-less commit without `committer` ending in single LF stays in header block.
-    let tree_oid = [0x11u8; 20];
-    let tree_dig = [0x22u8; 32];
-    let raw_no_committer = format!("tree {}\nauthor A <a@b> 0 +0000\n", to_hex(&tree_oid));
-    let stamped = insert_bolt_headers(raw_no_committer.as_bytes(), &tree_oid, &tree_dig, &[], &GitlinkMap::new());
+    let tree_oid = GitOid::Sha1([0x11u8; 20]);
+    let tree_dig = H3Digest::from_hex(&"22".repeat(32)).unwrap();
+    let raw_no_committer = format!("tree {}\nauthor A <a@b> 0 +0000\n", tree_oid.to_hex());
+    let rec = LinkRecord::new((tree_oid, tree_dig), vec![], H3GitlinkMap::new()).unwrap();
+    let stamped = insert_link_record(raw_no_committer.as_bytes(), &rec).unwrap();
     let stamped_s = String::from_utf8(stamped).unwrap();
     assert!(!stamped_s.contains("\n\n"), "headers must not spill into body: {stamped_s:?}");
     assert!(stamped_s.ends_with('\n'));
-    assert!(parse_commit(stamped_s.into_bytes()).is_ok());
+    assert!(parse_commit_oid(stamped_s.into_bytes(), ObjectFormat::Sha1).is_ok());
 
     // 5. `bolt-parent <unknown>` without any `bolt-tree` header and duplicate `bolt-tree blake3` headers are `Malformed`.
-    let bad_unknown = format!("tree {}\nauthor A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\nbolt-parent future payload\n\nhi\n", to_hex(&tree_oid));
-    assert!(parse_commit(bad_unknown.into_bytes()).is_err(), "bolt-parent without bolt-tree must fail as malformed");
+    let bad_unknown = format!("tree {}\nauthor A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\nbolt-parent future payload\n\nhi\n", tree_oid.to_hex());
+    assert!(parse_commit_oid(bad_unknown.into_bytes(), ObjectFormat::Sha1).is_err(), "bolt-parent without bolt-tree must fail as malformed");
     let dup_tree = format!(
         "tree {}\nauthor A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\nbolt-tree blake3 {} {}\nbolt-tree blake3 {} {}\n\nhi\n",
-        to_hex(&tree_oid),
-        to_hex(&tree_oid),
-        to_hex(&tree_dig),
-        to_hex(&tree_oid),
-        to_hex(&tree_dig),
+        tree_oid.to_hex(),
+        tree_oid.to_hex(),
+        tree_dig.to_hex(),
+        tree_oid.to_hex(),
+        tree_dig.to_hex(),
     );
-    assert!(parse_commit(dup_tree.into_bytes()).is_err(), "duplicate bolt-tree blake3 headers must fail as malformed");
+    assert!(parse_commit_oid(dup_tree.into_bytes(), ObjectFormat::Sha1).is_err(), "duplicate bolt-tree blake3 headers must fail as malformed");
 
-    // 6. `encode_canonical_tree` rejects mode/target mismatch and non-canonical leading zero.
-    let bad_entry = CanonicalTreeEntry { mode: b"160000".to_vec(), mode_val: 0o160000, name: b"sub".to_vec(), target: CanonicalTreeTarget::Blob([0u8; 32]) };
-    assert!(encode_canonical_tree(&[bad_entry]).is_err(), "160000 with Blob target must be rejected");
-    let bad_mode = CanonicalTreeEntry { mode: b"040000".to_vec(), mode_val: 0o040000, name: b"dir".to_vec(), target: CanonicalTreeTarget::Tree([0u8; 32]) };
-    assert!(encode_canonical_tree(&[bad_mode]).is_err(), "leading-zero mode 040000 must be rejected");
+    // 6. `encode_canonical_tree_oid` rejects mode/target mismatch and non-canonical leading zero.
+    let bad_entry =
+        CanonicalTreeEntryOid { mode: b"160000".to_vec(), mode_val: 0o160000, name: b"sub".to_vec(), target: CanonicalTreeTargetOid::Blob([0u8; 32]) };
+    assert!(encode_canonical_tree_oid(&[bad_entry]).is_err(), "160000 with Blob target must be rejected");
+    let bad_mode =
+        CanonicalTreeEntryOid { mode: b"040000".to_vec(), mode_val: 0o040000, name: b"dir".to_vec(), target: CanonicalTreeTargetOid::Tree([0u8; 32]) };
+    assert!(encode_canonical_tree_oid(&[bad_mode]).is_err(), "leading-zero mode 040000 must be rejected");
 
     // 2, 3, 7: Cross-repo VerifySession isolation, conflicting --expect, and detached HEAD fsck.
     let root = temp_dir("audit-r4");
@@ -823,9 +833,9 @@ fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
     run_git(&repo_a, &home, &["add", "f.txt"]);
     run_git(&repo_a, &home, &["commit", "-m", "a1"]);
     let mut ra = GitRepo::open(Some(&repo_a)).unwrap();
-    let a1 = ra.rev_parse("HEAD").unwrap();
+    let a1 = ra.rev_parse_oid("HEAD").unwrap();
     let sa1 = add_blake3_headers_to_commit(&mut ra, &a1).unwrap();
-    run_git(&repo_a, &home, &["update-ref", "refs/heads/main", &to_hex(&sa1)]);
+    run_git(&repo_a, &home, &["update-ref", "refs/heads/main", &sa1.to_hex()]);
 
     run_git(&repo_b, &home, &["init", "-b", "main"]);
     fs::write(repo_b.join("g.txt"), "repo b\n").unwrap();
@@ -835,10 +845,10 @@ fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
 
     let ctx = ContextKeys::new();
     let mut session = VerifySession::new(true);
-    let rep_a = inspect_commit_chain_in_session(&mut ra, &ctx, &sa1, None, true, &mut session).unwrap();
+    let rep_a = inspect_commit_chain_in_session_oid(&mut ra, &ctx, &sa1, None, true, &mut session).unwrap();
     assert_eq!(rep_a.status, CommitmentStatus::Verified);
     // Asking the SAME session about `sa1` inside `repo_b` (which does NOT contain `sa1`) MUST fail!
-    let rep_b = inspect_commit_chain_in_session(&mut rb, &ctx, &sa1, None, true, &mut session);
+    let rep_b = inspect_commit_chain_in_session_oid(&mut rb, &ctx, &sa1, None, true, &mut session);
     assert!(rep_b.is_err(), "VerifySession must NOT return repo A's cached Verified commit for repo B");
 
     // 3. Conflicting repeated `--expect` flags must fail closed.
@@ -878,10 +888,10 @@ fn audit_r4_pins_session_isolation_headers_canonical_and_detached_fsck() {
 #[test]
 fn audit_rc110_descriptive_branch_pin_symref_and_shallow_merge_sibling_blob() {
     use git_bolt::canonical::ContextKeys;
-    use git_bolt::chain::{add_blake3_headers_to_commit, inspect_commit_chain};
+    use git_bolt::chain::{add_blake3_headers_to_commit, inspect_commit_chain_oid};
     use git_bolt::git::GitRepo;
-    use git_bolt::hex::{extract_blake3_pin_from_refname, to_hex};
-    use git_bolt::hooks::{RefTarget, RefUpdate, verify_ref_batch};
+    use git_bolt::hex::extract_blake3_pin_from_refname;
+    use git_bolt::hooks::{RefTarget, verify_ref_batch};
 
     // 1. Descriptive hyphenated branch names with `blake3-` >= 40 chars are NOT pins!
     assert_eq!(extract_blake3_pin_from_refname("refs/heads/blake3-migrate-hashing-subsystem-to-new-streaming-api").unwrap(), None);
@@ -901,7 +911,7 @@ fn audit_rc110_descriptive_branch_pin_symref_and_shallow_merge_sibling_blob() {
     run_git(&repo_dir, &home, &["commit", "-m", "root"]);
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let pinned_ref = format!("refs/tags/v1+blake3-{}", "a".repeat(64));
-    let sym_err = verify_ref_batch(&mut repo, &[RefUpdate { refname: pinned_ref.clone(), target: RefTarget::Symbolic("refs/heads/main".to_owned()) }]);
+    let sym_err = verify_ref_batch(&mut repo, &[upd(pinned_ref.clone(), RefTarget::Symbolic(b"refs/heads/main".to_vec()))]);
     assert!(sym_err.is_err(), "pinned ref targeting a symref must be rejected");
     let tx_line = format!("{} ref:refs/heads/main {pinned_ref}\n", "0".repeat(40));
     let mut hook = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
@@ -957,9 +967,9 @@ fn audit_rc110_descriptive_branch_pin_symref_and_shallow_merge_sibling_blob() {
         run_git(&mdir, &home, &["add", "tip.txt"]);
         run_git(&mdir, &home, &["commit", "-m", "carrying tip"]);
         let mut mr = GitRepo::open(Some(&mdir)).unwrap();
-        let raw_tip = mr.rev_parse("HEAD").unwrap();
+        let raw_tip = mr.rev_parse_oid("HEAD").unwrap();
         let carrying_tip = add_blake3_headers_to_commit(&mut mr, &raw_tip).unwrap();
-        run_git(&mdir, &home, &["update-ref", "HEAD", &to_hex(&carrying_tip)]);
+        run_git(&mdir, &home, &["update-ref", "HEAD", &carrying_tip.to_hex()]);
 
         // Now mark `arm-graft` as a `.git/shallow` graft AND delete the loose blob from `arm-missing`!
         fs::write(mdir.join(".git/shallow"), format!("{graft_sha}\n")).unwrap();
@@ -967,7 +977,7 @@ fn audit_rc110_descriptive_branch_pin_symref_and_shallow_merge_sibling_blob() {
         fs::remove_file(&blob_path).expect("remove loose sibling blob");
 
         let mut mr2 = GitRepo::open(Some(&mdir)).unwrap();
-        let res = inspect_commit_chain(&mut mr2, &ContextKeys::new(), &carrying_tip, None, true, true);
+        let res = inspect_commit_chain_oid(&mut mr2, &ContextKeys::new(), &carrying_tip, None, true, true);
         assert!(res.is_err(), "graft_first={graft_first}: shallow graft on one merge arm MUST NOT mask missing blob on sibling arm (got {res:?})");
     }
 

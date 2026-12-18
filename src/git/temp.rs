@@ -58,6 +58,25 @@ impl TempDirGuard {
     pub(crate) fn path(&self) -> &Path {
         &self.0
     }
+
+    pub(crate) fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    pub(crate) fn write_private_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        use std::io::Write;
+        let path = self.join(name);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        f.write_all(bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok(path)
+    }
 }
 
 impl Drop for TempDirGuard {

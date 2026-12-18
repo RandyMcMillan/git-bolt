@@ -5,9 +5,9 @@
 //! comments into `.github/workflows/*.yml`, keeping Dependabot bumps clean.
 
 use crate::canonical::{B3Digest, sanitize_for_tty};
+use crate::fsutil::read_bounded_regular_file;
 use crate::git::GitOid;
 use crate::hex::{decode_lower_hex, to_hex};
-use crate::notebook::read_bounded_regular_file;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};

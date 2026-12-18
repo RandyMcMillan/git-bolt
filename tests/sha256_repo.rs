@@ -1,7 +1,7 @@
 //! End-to-end tests for native Git SHA-256 repository support and SHA-1 -> SHA-256 migration.
 
-use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{GitlinkOidMap, insert_bolt_headers_oid, parse_commit_oid, verify_commit_chain_oid};
+use git_bolt::canonical::{ContextKeys, H3Digest};
+use git_bolt::chain::{H3GitlinkMap, LinkRecord, insert_link_record, parse_commit_oid, verify_commit_chain_oid};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
 use std::fs;
 use std::io::Write;
@@ -183,7 +183,13 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
     let head_oid = grepo.rev_parse_oid("HEAD").unwrap();
     let (_, raw_head) = grepo.read_object_oid(&head_oid).unwrap();
     let parsed = parse_commit_oid(raw_head.clone(), ObjectFormat::Sha256).unwrap();
-    let forged = insert_bolt_headers_oid(&raw_head, &parsed.tree, &[0xde; 32], &[[0xaa; 32]], &GitlinkOidMap::new());
+    let forged_rec = LinkRecord::new(
+        (parsed.tree, H3Digest::from_hex(&"de".repeat(32)).unwrap()),
+        vec![(parsed.parents[0], H3Digest::from_hex(&"aa".repeat(32)).unwrap())],
+        H3GitlinkMap::new(),
+    )
+    .unwrap();
+    let forged = insert_link_record(&raw_head, &forged_rec).unwrap();
     let forged_oid = grepo.hash_object_write_oid(ObjKind::Commit, &forged).unwrap();
     let plant = Command::new("git")
         .args(["update-ref", "refs/heads/forged", &forged_oid.to_hex()])
@@ -311,34 +317,32 @@ fn sha1_to_sha256_migration_preserves_canonical_blake3_id_and_continues_stamping
     let mut grepo = GitRepo::open(Some(&sha256_repo)).unwrap();
     let tip = grepo.rev_parse_oid("HEAD").unwrap();
     let rep = verify_commit_chain_oid(&mut grepo, &ContextKeys::new(), &tip, None, false, true).unwrap();
-    assert!(rep.tip_carries_lines);
+    assert!(rep.tip_carries_lines());
     let (_, raw_tip) = grepo.read_object_oid(&tip).unwrap();
     let (parsed_tip, records) = git_bolt::chain::parse_commit_links_oid(raw_tip, ObjectFormat::Sha256).unwrap();
     assert!(matches!(records.as_slice(), [record] if record.matches(&parsed_tip)));
     assert!(matches!(tip, GitOid::Sha256(_)));
 
     // Audit RC regression checks:
-    // 1. Legacy 1.x `hash_object_write` must fail closed on SHA-256 without writing an object.
-    assert!(grepo.hash_object_write(git_bolt::git::ObjKind::Blob, b"should-not-write").is_err());
-    // 2. Foreign-format OID lookup must fail closed even when a DigestCache holds a SHA-1 entry
+    // 1. Foreign-format OID lookup must fail closed even when a DigestCache holds a SHA-1 entry
     //    warmed from the SHA-1 repository.
     let mut sha1_grepo = GitRepo::open(Some(&sha1_repo)).unwrap();
     let sha1_tip = sha1_grepo.rev_parse_oid("HEAD").unwrap();
     let mut foreign_cache = git_bolt::chain::DigestCache::memory_only();
     let _ = git_bolt::chain::compute_commit_digest_oid(&mut sha1_grepo, &ContextKeys::new(), &sha1_tip, &mut foreign_cache).unwrap();
     assert!(git_bolt::chain::compute_commit_digest_oid(&mut grepo, &ContextKeys::new(), &sha1_tip, &mut foreign_cache).is_err());
-    // 3. 1.x `parse_ref_transaction_lines` rejects 64-hex old IDs and 64-zero new IDs.
+    // 2. `parse_ref_transaction_lines` rejects mixed 64-hex and 40-hex OIDs.
     let zero64 = "0".repeat(64);
     let one40 = "1".repeat(40);
-    assert!(git_bolt::hooks::parse_ref_transaction_lines(format!("{zero64} {one40} refs/heads/main\n").as_bytes()).is_err());
-    assert!(git_bolt::hooks::parse_ref_transaction_lines(format!("{one40} {zero64} refs/heads/main\n").as_bytes()).is_err());
-    // 4. SHA-256 VerifyReportOid JSON & human formatters report `legacy_sha256_gitlinks` / `legacy-sha256`.
+    assert!(git_bolt::hooks::parse_ref_transaction_lines(format!("{zero64} {one40} refs/heads/main\n").as_bytes(), Some(ObjectFormat::Sha1)).is_err());
+    assert!(git_bolt::hooks::parse_ref_transaction_lines(format!("{one40} {zero64} refs/heads/main\n").as_bytes(), Some(ObjectFormat::Sha1)).is_err());
+    // 3. SHA-256 VerifyReportOid JSON & human formatters report `legacy_sha256_gitlinks` / `legacy-sha256`.
     let mut rep_with_gl = rep.clone();
-    rep_with_gl.submodules.legacy_sha1_gitlinks = 1;
-    let json_gl = git_bolt::hooks::format_verify_report_oid_json(&rep_with_gl);
+    rep_with_gl.submodules.legacy_gitlinks = 1;
+    let json_gl = git_bolt::hooks::format_inspection_json(&rep_with_gl, None);
     assert!(json_gl.contains("\"legacy_sha256_gitlinks\": 1"), "expected legacy_sha256_gitlinks:\n{json_gl}");
     assert!(!json_gl.contains("legacy_sha1_gitlinks"), "must not emit legacy_sha1_gitlinks for sha256:\n{json_gl}");
-    let human_gl = git_bolt::hooks::format_verify_report_oid_human("HEAD", &rep_with_gl).unwrap();
+    let human_gl = git_bolt::hooks::format_inspection_human("HEAD", &rep_with_gl, None);
     assert!(human_gl.contains("1 legacy-sha256"), "expected legacy-sha256:\n{human_gl}");
 
     let _ = fs::remove_dir_all(&root);

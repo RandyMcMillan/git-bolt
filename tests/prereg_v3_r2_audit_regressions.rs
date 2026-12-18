@@ -1,13 +1,12 @@
 //! Regression tests for the pre-registered v3.0.0-r2 3-family security & correctness audit.
 include!("../tools/require_nextest.rs");
 
+use git_bolt::anchor::format_digest_bound_tag;
 use git_bolt::canonical::{ContextKeys, H3Digest};
-use git_bolt::chain::{
-    CommitClassOid, CommitmentStatus, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit_oid_typed, insert_link_record, parse_commit_links_oid,
-};
+use git_bolt::chain::{CommitClassOid, CommitmentStatus, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, insert_link_record, parse_commit_links_oid};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, resolve_real_git, resolve_real_git_with};
 use git_bolt::hex::to_hex;
-use git_bolt::hooks::{doctor_report, format_bolt_tag_typed, inspect_revision_links_typed};
+use git_bolt::hooks::{doctor_report, inspect_revision_links};
 use git_bolt::notebook::Notebook;
 use git_bolt::pins::{PinOptions, PinScope, PolicyLayer, UnlistedPolicy, parse_workflow_file, verify_pins};
 use std::collections::BTreeMap;
@@ -120,7 +119,7 @@ fn r2_cross_cut_open_claims_trigger_replay_and_catch_contradiction() {
     let b0 = commit_file(&dir, &home, "b.txt", "b0\n", "b0");
     let b1_plain = commit_file(&dir, &home, "b.txt", "b1\n", "b1");
     let mut repo_b = GitRepo::open(Some(&dir)).unwrap();
-    let b1 = add_blake3_headers_to_commit_oid_typed(&mut repo_b, &b1_plain).unwrap();
+    let b1 = add_blake3_headers_to_commit(&mut repo_b, &b1_plain).unwrap();
     git_ok(&dir, &home, &["branch", "branch-b", &b1.to_hex()]);
 
     // Orphan Branch A carrying a forged detached observation `p=B0:<wrong>` sealed into Cut A.
@@ -133,14 +132,19 @@ fn r2_cross_cut_open_claims_trigger_replay_and_catch_contradiction() {
     let ctx = ContextKeys::new();
     let a0_tree_b3 = git_bolt::chain::compute_commit_tree_digest_oid(&mut repo, &ctx, &a0_plain).unwrap();
     // Detached record on A0 names B0 with a forged digest.
-    let forged = LinkRecord::new((a0_tree, H3Digest::from_bytes(a0_tree_b3)), vec![(b0, H3Digest::from_bytes([0xde; 32]))], H3GitlinkMap::new()).unwrap();
+    let forged = LinkRecord::new(
+        (a0_tree, H3Digest::from_hex(&to_hex(&a0_tree_b3)).unwrap()),
+        vec![(b0, H3Digest::from_hex(&"de".repeat(32)).unwrap())],
+        H3GitlinkMap::new(),
+    )
+    .unwrap();
     let a0_forged_raw = inject_link_line(&a0_raw, &forged);
     let a0_forged = repo.hash_object_write_oid(ObjKind::Commit, &a0_forged_raw).unwrap();
     git_ok(&dir, &home, &["update-ref", "refs/heads/branch-a", &a0_forged.to_hex()]);
     // Add a stamped child commit `a1` on top of `a0_forged` so `a1` is sealed as a real GBFR v4
     // Cut carrying `open_claims = { p=B0:<forged> }` (stale commits themselves are never sealed).
     let a1_plain = commit_file(&dir, &home, "a.txt", "a1\n", "a1");
-    let a1 = add_blake3_headers_to_commit_oid_typed(&mut repo, &a1_plain).unwrap();
+    let a1 = add_blake3_headers_to_commit(&mut repo, &a1_plain).unwrap();
     git_ok(&dir, &home, &["update-ref", "refs/heads/branch-a", &a1.to_hex()]);
     git_ok(&dir, &home, &["gc", "--quiet"]);
 
@@ -187,13 +191,13 @@ fn r2_standalone_tree_ref_reconciles_against_prior_claims() {
     let target_tree = repo.hash_object_write_oid(ObjKind::Tree, b"").unwrap();
     let mut repo = repo;
     let (_, c0_raw) = repo.read_object_oid(&c0).unwrap();
-    let forged = LinkRecord::new((target_tree, H3Digest::from_bytes([0xaa; 32])), vec![], H3GitlinkMap::new()).unwrap();
+    let forged = LinkRecord::new((target_tree, H3Digest::from_hex(&"aa".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
     let c0_forged_raw = inject_link_line(&c0_raw, &forged);
     let c0_forged = repo.hash_object_write_oid(ObjKind::Commit, &c0_forged_raw).unwrap();
     git_ok(&dir, &home, &["update-ref", "refs/heads/main", &c0_forged.to_hex()]);
     // Add a stamped child `c1` so `c1` is sealed as a real GBFR v4 Cut carrying `t=target_tree:<forged>`.
     let c1_plain = commit_file(&dir, &home, "x.txt", "world\n", "c1");
-    let c1 = add_blake3_headers_to_commit_oid_typed(&mut repo, &c1_plain).unwrap();
+    let c1 = add_blake3_headers_to_commit(&mut repo, &c1_plain).unwrap();
     git_ok(&dir, &home, &["update-ref", "refs/heads/main", &c1.to_hex()]);
     git_ok(&dir, &home, &["update-ref", "refs/tags/keep-tree", &target_tree.to_hex()]);
     git_ok(&dir, &home, &["gc", "--quiet"]);
@@ -231,12 +235,12 @@ fn r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors() {
 
     let c0 = commit_file(&dir, &home, "a.txt", "hello\n", "c0");
     let mut repo = GitRepo::open(Some(&dir)).unwrap();
-    let stamped = add_blake3_headers_to_commit_oid_typed(&mut repo, &c0).unwrap();
+    let stamped = add_blake3_headers_to_commit(&mut repo, &c0).unwrap();
     git_ok(&dir, &home, &["update-ref", "refs/heads/main", &stamped.to_hex()]);
 
     let bad = "f".repeat(64);
     git_ok(&dir, &home, &["tag", "-a", "bad-tree", "-m", &format!("Release\n\nBolt-Tree: blake3:{bad}"), "HEAD"]);
-    let (rep_tree, _) = inspect_revision_links_typed(&mut repo, "refs/tags/bad-tree", None, None, false, false).unwrap();
+    let (rep_tree, _) = inspect_revision_links(&mut repo, "refs/tags/bad-tree", None, None, false, false).unwrap();
     assert!(
         matches!(rep_tree.status, CommitmentStatus::DigestMismatch { .. }),
         "expected DigestMismatch for tampered Bolt-Tree anchor, got {:?}",
@@ -244,7 +248,7 @@ fn r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors() {
     );
 
     git_ok(&dir, &home, &["tag", "-a", "bad-commit", "-m", &format!("Release\n\nBolt-Commit: blake3:{bad}"), "HEAD"]);
-    let (rep_commit, _) = inspect_revision_links_typed(&mut repo, "refs/tags/bad-commit", None, None, false, false).unwrap();
+    let (rep_commit, _) = inspect_revision_links(&mut repo, "refs/tags/bad-commit", None, None, false, false).unwrap();
     assert!(
         matches!(rep_commit.status, CommitmentStatus::DigestMismatch { .. }),
         "expected DigestMismatch for tampered Bolt-Commit anchor, got {:?}",
@@ -269,13 +273,13 @@ fn r2_bolt_tag_typed_preserves_collision_exit_code() {
     let mut repo = GitRepo::open(Some(&dir)).unwrap();
     let (_, raw) = repo.read_object_oid(&c0).unwrap();
     let tree_oid = GitOid::from_hex_auto(&git_ok(&dir, &home, &["rev-parse", "HEAD^{tree}"])).unwrap();
-    let bad = LinkRecord::new((tree_oid, H3Digest::from_bytes([0xee; 32])), vec![], H3GitlinkMap::new()).unwrap();
+    let bad = LinkRecord::new((tree_oid, H3Digest::from_hex(&"ee".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
     let forged_raw = insert_link_record(&raw, &bad).unwrap();
     let forged = repo.hash_object_write_oid(ObjKind::Commit, &forged_raw).unwrap();
     git_ok(&dir, &home, &["update-ref", "refs/heads/main", &forged.to_hex()]);
 
-    let err = format_bolt_tag_typed(&mut repo, "v1.0", "HEAD").expect_err("forged commit must fail");
-    assert_eq!(err.kind, git_bolt::error::FailureKind::StatedDigest, "format_bolt_tag_typed must report a stated digest against the bytes, got: {err}");
+    let err = format_digest_bound_tag(&mut repo, "v1.0", "HEAD", true).expect_err("forged commit must fail");
+    assert_eq!(err.kind(), git_bolt::error::FailureKind::StatedDigest, "format_digest_bound_tag must report a stated digest against the bytes, got: {err}");
 
     let out_fmt = bolt(&dir, &home, &["tag", "v1.0", "--format", "--strict"]);
     assert_eq!(out_fmt.status.code(), Some(2), "tag --format --strict must exit 2 on collision");
@@ -336,9 +340,9 @@ fn r2_personal_signed_tag_cannot_waive_repo_lockfile_requirement() {
     let personal_layer =
         PolicyLayer { label: "user-personal".into(), unlisted: UnlistedPolicy::Ignore, signed_tags: personal_signed, required_pins: BTreeMap::new() };
 
-    let err = verify_pins(&[wf], &[repo_layer, personal_layer], &BTreeMap::new(), &PinOptions::default())
+    let err = verify_pins(&[wf], &[repo_layer, personal_layer], &BTreeMap::new(), &PinOptions::default(), None)
         .expect_err("personal signed-tag must not waive repo unlisted=error lockfile requirement");
-    assert!(err.message.contains("MISSING PIN"), "expected MISSING PIN error, got: {}", err.message);
+    assert!(err.message().contains("MISSING PIN"), "expected MISSING PIN error, got: {}", err.message());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -406,8 +410,8 @@ fn r2_yaml_sequence_hash_link_record_parse_view_and_doctor_invalid_head() {
 
     let t = GitOid::Sha1([0x11; 20]);
     let p = GitOid::Sha1([0x22; 20]);
-    let d1 = H3Digest::from_bytes([0xaa; 32]);
-    let d2 = H3Digest::from_bytes([0xbb; 32]);
+    let d1 = H3Digest::from_hex(&"aa".repeat(32)).unwrap();
+    let d2 = H3Digest::from_hex(&"bb".repeat(32)).unwrap();
     assert!(LinkRecord::new((t, d1), vec![(t, d1)], H3GitlinkMap::new()).is_err(), "tree ID cannot also be a parent");
     assert!(LinkRecord::new((t, d1), vec![(p, d1), (p, d2)], H3GitlinkMap::new()).is_err(), "conflicting duplicate parents must fail");
     let mut g = H3GitlinkMap::new();

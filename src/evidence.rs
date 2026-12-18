@@ -15,9 +15,10 @@
 
 use crate::canonical::{B3Digest, sanitize_for_tty};
 use crate::error::{BoltError, FailureKind};
+use crate::fsutil::{TempFileGuard, create_unique_temp_file, ensure_private_dir, open_bounded_regular_file_opt, refuse_symlink, sync_dir};
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreErrorKind, TempDirGuard, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{decode_lower_hex, to_hex};
-use crate::notebook::{Notebook, TempFileGuard, create_unique_temp_file, ensure_private_dir, open_bounded_regular_file_opt, refuse_symlink};
+use crate::notebook::Notebook;
 use blake3_servil_core::{Mode, convenience, convenience::Hasher, initialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -123,9 +124,10 @@ impl fmt::Display for SaveError {
 }
 
 /// Snapshot of watched Git IDs and saved raw objects read from one listing of an evidence dir.
+///
+/// Every key in `objects` is watched; an empty `Vec` means watched without saved raw bytes yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EvidenceIndex {
-    watched: BTreeSet<GitOid>,
     objects: BTreeMap<GitOid, Vec<SavedObject>>,
 }
 
@@ -168,11 +170,10 @@ impl EvidenceIndex {
             }
             match parsed {
                 ParsedEvidenceName::Object { oid, kind, raw_blake3 } => {
-                    index.watched.insert(oid);
                     index.objects.entry(oid).or_default().push(SavedObject { path, oid, kind, raw_blake3 });
                 }
                 ParsedEvidenceName::Watch { oid } => {
-                    index.watched.insert(oid);
+                    index.objects.entry(oid).or_default();
                 }
             }
         }
@@ -183,15 +184,15 @@ impl EvidenceIndex {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.watched.is_empty()
+        self.objects.is_empty()
     }
 
     pub fn is_watched(&self, oid: &GitOid) -> bool {
-        self.watched.contains(oid)
+        self.objects.contains_key(oid)
     }
 
-    pub fn watched_oids(&self) -> &BTreeSet<GitOid> {
-        &self.watched
+    pub fn watched_oids(&self) -> impl ExactSizeIterator<Item = &GitOid> + '_ {
+        self.objects.keys()
     }
 
     pub fn objects_for(&self, oid: &GitOid) -> &[SavedObject] {
@@ -238,15 +239,6 @@ fn prepare_evidence_dir(evidence_dir: &Path) -> Result<(), String> {
     ensure_private_dir(evidence_dir)
 }
 
-fn sync_dir_best_effort(dir: &Path) {
-    #[cfg(unix)]
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-}
-
 /// Verify an already-present regular non-symlink file at `path` has exact length `expected_len`
 /// and exact plain BLAKE3 digest `expected_b3`. Fails closed on any mismatch or damage.
 fn verify_existing_matches(path: &Path, expected_len: u64, expected_b3: &B3Digest, max_bytes: u64) -> Result<(), String> {
@@ -287,7 +279,7 @@ fn place_without_overwrite(
     refuse_symlink(dest)?;
     match fs::hard_link(tmp_path, dest) {
         Ok(()) => {
-            sync_dir_best_effort(evidence_dir);
+            let _ = sync_dir(evidence_dir);
             Ok(true)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -385,23 +377,35 @@ pub(crate) fn save_object_from_reader_with_limit<R: Read>(
     stage_object_from_reader(evidence_dir, oid, kind, reader, max_bytes, None)?.publish()
 }
 
+/// Publish a bounded in-memory byte slice into `evidence_dir` without ever overwriting.
+fn save_immutable_bytes(
+    evidence_dir: &Path,
+    stem: &str,
+    label: &str,
+    bytes: &[u8],
+    max_bytes: u64,
+    make_name: impl FnOnce(&B3Digest) -> String,
+) -> Result<SaveOutcome<PathBuf>, String> {
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{label} exceeds {max_bytes}-byte limit"));
+    }
+    prepare_evidence_dir(evidence_dir)?;
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(evidence_dir, stem, true)?;
+    let _guard = TempFileGuard(Some(tmp_path.clone()));
+    tmp_file.write_all(bytes).map_err(|e| format!("write {label} {}: {e}", tmp_path.display()))?;
+    tmp_file.flush().and_then(|()| tmp_file.sync_all()).map_err(|e| format!("sync {label} {}: {e}", tmp_path.display()))?;
+    drop(tmp_file);
+
+    let b3 = raw_b3_hash(bytes);
+    let dest = evidence_dir.join(make_name(&b3));
+    let is_new = place_without_overwrite(evidence_dir, &tmp_path, &dest, bytes.len() as u64, &b3, max_bytes)?;
+    Ok(if is_new { SaveOutcome::Saved(dest) } else { SaveOutcome::AlreadySaved(dest) })
+}
+
 /// Record a watch-only entry for `oid` (e.g. when a Notebook shard's conflicting pair is set
 /// aside before bytes are in hand, or when an object could not be saved whole).
 pub fn save_watch_note(evidence_dir: &Path, oid: GitOid, note: &str) -> Result<SaveOutcome<PathBuf>, String> {
-    if note.len() as u64 > MAX_WATCH_NOTE_BYTES {
-        return Err(format!("watch note exceeds {MAX_WATCH_NOTE_BYTES}-byte limit"));
-    }
-    prepare_evidence_dir(evidence_dir)?;
-    let (tmp_path, mut tmp_file) = create_unique_temp_file(evidence_dir, "watch", true)?;
-    let _guard = TempFileGuard(Some(tmp_path.clone()));
-    tmp_file.write_all(note.as_bytes()).map_err(|e| format!("write watch note {}: {e}", tmp_path.display()))?;
-    tmp_file.flush().and_then(|()| tmp_file.sync_all()).map_err(|e| format!("sync watch note {}: {e}", tmp_path.display()))?;
-    drop(tmp_file);
-
-    let note_b3 = raw_b3_hash(note.as_bytes());
-    let dest = evidence_dir.join(watch_filename(oid, &note_b3));
-    let is_new = place_without_overwrite(evidence_dir, &tmp_path, &dest, note.len() as u64, &note_b3, MAX_WATCH_NOTE_BYTES)?;
-    Ok(if is_new { SaveOutcome::Saved(dest) } else { SaveOutcome::AlreadySaved(dest) })
+    save_immutable_bytes(evidence_dir, "watch", "watch note", note.as_bytes(), MAX_WATCH_NOTE_BYTES, |b3| watch_filename(oid, b3))
 }
 
 /// Sanitize a Notebook file name for inclusion in an `evidence/` snapshot filename.
@@ -425,21 +429,8 @@ fn sanitize_snapshot_label(shard_name: &str) -> String {
 /// overwriting an existing file. Content-addressed by BLAKE3 so repeat snapshots with identical
 /// bytes are idempotent and distinct snapshots coexist safely.
 pub fn save_notebook_snapshot(evidence_dir: &Path, shard_name: &str, raw: &[u8]) -> Result<SaveOutcome<PathBuf>, String> {
-    if raw.len() as u64 > MAX_EVIDENCE_OBJECT_BYTES {
-        return Err(format!("notebook snapshot exceeds {MAX_EVIDENCE_OBJECT_BYTES}-byte evidence size limit"));
-    }
-    prepare_evidence_dir(evidence_dir)?;
-    let (tmp_path, mut tmp_file) = create_unique_temp_file(evidence_dir, "notebook", true)?;
-    let _guard = TempFileGuard(Some(tmp_path.clone()));
-    tmp_file.write_all(raw).map_err(|e| format!("write notebook snapshot {}: {e}", tmp_path.display()))?;
-    tmp_file.flush().and_then(|()| tmp_file.sync_all()).map_err(|e| format!("sync notebook snapshot {}: {e}", tmp_path.display()))?;
-    drop(tmp_file);
-
-    let raw_b3 = raw_b3_hash(raw);
     let label = sanitize_snapshot_label(shard_name);
-    let dest = evidence_dir.join(format!("notebook-{label}-{}", to_hex(&raw_b3)));
-    let is_new = place_without_overwrite(evidence_dir, &tmp_path, &dest, raw.len() as u64, &raw_b3, MAX_EVIDENCE_OBJECT_BYTES)?;
-    Ok(if is_new { SaveOutcome::Saved(dest) } else { SaveOutcome::AlreadySaved(dest) })
+    save_immutable_bytes(evidence_dir, "notebook", "notebook snapshot", raw, MAX_EVIDENCE_OBJECT_BYTES, |b3| format!("notebook-{label}-{}", to_hex(b3)))
 }
 
 /// Git version and hash backend summary included in collision proof and detector reports.
@@ -488,7 +479,11 @@ impl GitHasher {
         Ok(Self { real_git: resolve_real_git()?, git_dir: None })
     }
 
-    pub fn new(real_git: PathBuf, git_dir: Option<(PathBuf, ObjectFormat)>) -> Self {
+    pub fn for_repo(repo: &GitRepo) -> Self {
+        Self { real_git: repo.real_git.clone(), git_dir: Some((repo.git_dir.clone(), repo.object_format)) }
+    }
+
+    pub(crate) fn new(real_git: PathBuf, git_dir: Option<(PathBuf, ObjectFormat)>) -> Self {
         Self { real_git, git_dir }
     }
 }
@@ -1021,23 +1016,128 @@ pub fn save_repo_object(repo: &mut GitRepo, evidence_dir: &Path, oid: GitOid) ->
     staged.publish()
 }
 
+/// Typed handle for best-effort evidence capture, eliminating `notebook_path` vs
+/// `evidence_dir` path-confusion bugs and carrying `--read-only` automatically.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceSink {
+    evidence_dir: PathBuf,
+    read_only: bool,
+}
+
+impl EvidenceSink {
+    pub fn from_notebook(notebook_path: &Path, read_only: bool) -> Self {
+        Self { evidence_dir: evidence_dir_for_notebook(notebook_path), read_only }
+    }
+
+    pub fn from_dir(evidence_dir: PathBuf, read_only: bool) -> Self {
+        Self { evidence_dir, read_only }
+    }
+
+    /// Default CLI evidence sink (`None` when `GIT_BOLT_NO_NOTEBOOK=1` or default path unavailable).
+    pub fn default_for_cli(read_only: bool) -> Option<Self> {
+        if std::env::var_os("GIT_BOLT_NO_NOTEBOOK").is_some_and(|v| v == "1" || v == "true") {
+            return None;
+        }
+        Notebook::default_path().ok().map(|p| Self::from_notebook(&p, read_only))
+    }
+
+    pub fn evidence_dir(&self) -> &Path {
+        &self.evidence_dir
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn capture_disagreeing_objects(&self, repo: &mut GitRepo, err: BoltError, oids: &[GitOid]) -> BoltError {
+        capture_disagreeing_objects_in_dir(repo, &self.evidence_dir, err, oids, self.read_only)
+    }
+
+    /// If `err` is a stated-digest disagreement, capture `oid` (plus its root tree when a commit).
+    pub fn capture_stated_oid(&self, repo: &mut GitRepo, oid: GitOid, err: BoltError) -> BoltError {
+        if err.kind() != FailureKind::StatedDigest {
+            return err;
+        }
+        let oids = commit_and_root_tree_oids(repo, oid);
+        self.capture_disagreeing_objects(repo, err, &oids)
+    }
+
+    /// If `err` is a stated-digest disagreement, resolve `rev` and capture its commit + root tree.
+    pub fn capture_stated_rev(&self, repo: &mut GitRepo, rev: &str, err: BoltError) -> BoltError {
+        if err.kind() != FailureKind::StatedDigest {
+            return err;
+        }
+        let raw_oid = match repo.rev_parse_oid(rev) {
+            Ok(oid) => oid,
+            Err(reason) => {
+                return err.with_note(format!(
+                    "evidence NOT saved for {}: {reason}\nDo NOT prune `.git/objects` until you have copied the disagreeing object(s) elsewhere.",
+                    sanitize_for_tty(rev)
+                ));
+            }
+        };
+        let target = crate::chain::peel_to_commit_oid(repo, &raw_oid).unwrap_or(raw_oid);
+        self.capture_stated_oid(repo, target, err)
+    }
+
+    /// If `err` is a stated-digest disagreement, resolve `tag` and capture its commit + root tree.
+    pub fn capture_stated_tag(&self, repo: &mut GitRepo, tag: &str, err: BoltError) -> BoltError {
+        if err.kind() != FailureKind::StatedDigest {
+            return err;
+        }
+        let full = if tag.starts_with("refs/tags/") { tag.to_owned() } else { format!("refs/tags/{tag}") };
+        let raw_oid = match repo.rev_parse_oid(&full).or_else(|_| repo.rev_parse_oid(tag)) {
+            Ok(oid) => oid,
+            Err(reason) => {
+                return err.with_note(format!(
+                    "evidence NOT saved for {}: {reason}\nDo NOT prune `.git/objects` until you have copied the disagreeing object(s) elsewhere.",
+                    sanitize_for_tty(tag)
+                ));
+            }
+        };
+        let target = crate::chain::peel_to_commit_oid(repo, &raw_oid).unwrap_or(raw_oid);
+        self.capture_stated_oid(repo, target, err)
+    }
+
+    pub fn capture_raw_object_bytes(&self, real_git: &Path, oid: GitOid, kind: ObjKind, raw: &[u8]) -> Result<String, BoltError> {
+        capture_raw_object_bytes(&self.evidence_dir, real_git, oid, kind, raw, self.read_only)
+    }
+}
+
+struct Candidate<'a> {
+    kind: ObjKind,
+    path: &'a Path,
+    raw_blake3: &'a B3Digest,
+    location: ObjectLocation,
+}
+
+impl SavedObject {
+    fn as_saved_candidate(&self) -> Candidate<'_> {
+        Candidate { kind: self.kind, path: &self.path, raw_blake3: &self.raw_blake3, location: ObjectLocation::SavedFile(self.path.clone()) }
+    }
+}
+
 /// Compare `current` against every distinct entry in `existing`, collecting the highest-ranked
 /// collision proof or detector refusal (never stopping at a detector refusal if a proof exists).
-fn compare_against_saved(
+fn compare_against_saved_inner(
     hasher: &dyn ObjectHasher,
     existing: &[SavedObject],
-    current: (ObjKind, &Path, &B3Digest, ObjectLocation),
+    current: Candidate<'_>,
     oid: GitOid,
     strict_errors: bool,
 ) -> Result<Option<BoltError>, BoltError> {
     let format = oid.format();
     let mut findings: Vec<BoltError> = Vec::new();
     for prev in existing {
-        if prev.kind == current.0 && &prev.raw_blake3 == current.2 {
+        if prev.kind == current.kind && &prev.raw_blake3 == current.raw_blake3 {
             continue;
         }
-        match prove_files_with(hasher, format, (prev.kind, &prev.path, ObjectLocation::SavedFile(prev.path.clone())), (current.0, current.1, current.3.clone()))
-        {
+        match prove_files_with(
+            hasher,
+            format,
+            (prev.kind, &prev.path, ObjectLocation::SavedFile(prev.path.clone())),
+            (current.kind, current.path, current.location.clone()),
+        ) {
             Ok(ProveOutcome::Proved(proof)) => findings.push(BoltError::from(proof)),
             Ok(ProveOutcome::DetectorRefused(refusal)) => findings.push(BoltError::from(refusal)),
             Ok(ProveOutcome::Identical | ProveOutcome::DifferentIds { .. }) => {}
@@ -1052,11 +1152,30 @@ fn compare_against_saved(
     Ok(if findings.is_empty() { None } else { Some(BoltError::join(findings)) })
 }
 
+fn compare_against_saved_strict(
+    hasher: &dyn ObjectHasher,
+    existing: &[SavedObject],
+    current: Candidate<'_>,
+    oid: GitOid,
+) -> Result<Option<BoltError>, BoltError> {
+    compare_against_saved_inner(hasher, existing, current, oid, true)
+}
+
+fn compare_against_saved_best_effort(hasher: &dyn ObjectHasher, existing: &[SavedObject], current: Candidate<'_>, oid: GitOid) -> Option<BoltError> {
+    compare_against_saved_inner(hasher, existing, current, oid, false).ok().flatten()
+}
+
 /// Fallback when saving to `evidence_dir` failed (e.g. a read-only mount on `--read-only` runs
 /// or a full disk) while `evidence_dir` already holds another object for `oid`: stage into a
-/// private scratch file and run `prove_files_with` with [`ObjectLocation::UnsavedInRepo`] so the
-/// report never references a deleted temp path.
-fn prove_repo_object_via_scratch(repo: &mut GitRepo, existing: &[SavedObject], oid: GitOid, save_reason: &str) -> Option<BoltError> {
+/// private scratch file and run `prove_files_with` with a truthful `location` so the report
+/// never references a deleted temp path.
+fn compare_via_scratch(
+    hasher: &dyn ObjectHasher,
+    existing: &[SavedObject],
+    oid: GitOid,
+    location: ObjectLocation,
+    stage: impl FnOnce(&Path) -> Result<SaveOutcome<SavedObject>, SaveError>,
+) -> Option<BoltError> {
     if existing.is_empty() {
         return None;
     }
@@ -1067,39 +1186,27 @@ fn prove_repo_object_via_scratch(repo: &mut GitRepo, existing: &[SavedObject], o
             return None;
         }
     };
-    let saved = match save_repo_object(repo, tmp.path(), oid) {
+    let saved = match stage(tmp.path()) {
         Ok(o) => o.into_inner(),
         Err(e) => {
             eprintln!("git-bolt: warning: could not stage {} in scratch to compare against saved evidence: {e}", oid.to_hex());
             return None;
         }
     };
-    let hasher = GitHasher::new(repo.real_git.clone(), Some((repo.git_dir.clone(), repo.object_format)));
+    let cand = Candidate { kind: saved.kind, path: &saved.path, raw_blake3: &saved.raw_blake3, location };
+    compare_against_saved_best_effort(hasher, existing, cand, oid)
+}
+
+fn prove_repo_object_via_scratch(repo: &mut GitRepo, existing: &[SavedObject], oid: GitOid, save_reason: &str) -> Option<BoltError> {
+    let hasher = GitHasher::for_repo(repo);
     let loc = ObjectLocation::UnsavedInRepo { git_dir: repo.git_dir.clone(), oid, reason: save_reason.to_owned() };
-    compare_against_saved(&hasher, existing, (saved.kind, &saved.path, &saved.raw_blake3, loc), oid, false).ok().flatten()
+    compare_via_scratch(&hasher, existing, oid, loc, |dir| save_repo_object(repo, dir, oid))
 }
 
 fn prove_raw_bytes_via_scratch(real_git: &Path, existing: &[SavedObject], oid: GitOid, kind: ObjKind, raw: &[u8], save_reason: &str) -> Option<BoltError> {
-    if existing.is_empty() {
-        return None;
-    }
-    let tmp = match TempDirGuard::create("evidence-scratch") {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("git-bolt: warning: could not create scratch dir to compare {}: {e}", oid.to_hex());
-            return None;
-        }
-    };
-    let saved = match save_object_bytes(tmp.path(), oid, kind, raw) {
-        Ok(o) => o.into_inner(),
-        Err(e) => {
-            eprintln!("git-bolt: warning: could not stage {} in scratch to compare against saved evidence: {e}", oid.to_hex());
-            return None;
-        }
-    };
     let hasher = GitHasher::new(real_git.to_path_buf(), None);
     let loc = ObjectLocation::UnsavedEphemeral { oid, reason: save_reason.to_owned() };
-    compare_against_saved(&hasher, existing, (saved.kind, &saved.path, &saved.raw_blake3, loc), oid, false).ok().flatten()
+    compare_via_scratch(&hasher, existing, oid, loc, |dir| save_object_bytes(dir, oid, kind, raw))
 }
 
 /// Return `[oid, root_tree_oid]` when `oid` is a commit readable from `repo`, else `[oid]`.
@@ -1129,7 +1236,7 @@ pub fn check_watched_in_repo(repo: &mut GitRepo, notebook_path: &Path, read_only
     if index.is_empty() {
         return Ok(());
     }
-    let hasher = GitHasher::new(repo.real_git.clone(), Some((repo.git_dir.clone(), repo.object_format)));
+    let hasher = GitHasher::for_repo(repo);
     let mut findings: Vec<BoltError> = Vec::new();
     for &oid in index.watched_oids() {
         if oid.format() != repo.object_format {
@@ -1159,13 +1266,7 @@ pub fn check_watched_in_repo(repo: &mut GitRepo, notebook_path: &Path, read_only
                 }
                 // Reload after publication so concurrent first captures always see each other.
                 let fresh = EvidenceIndex::load(&ev_dir).unwrap_or_else(|_| index.clone());
-                if let Some(f) = compare_against_saved(
-                    &hasher,
-                    fresh.objects_for(&oid),
-                    (saved.kind, &saved.path, &saved.raw_blake3, ObjectLocation::SavedFile(saved.path.clone())),
-                    oid,
-                    false,
-                )? {
+                if let Some(f) = compare_against_saved_best_effort(&hasher, fresh.objects_for(&oid), saved.as_saved_candidate(), oid) {
                     findings.push(f);
                 }
             }
@@ -1189,20 +1290,20 @@ pub fn check_watched_in_repo(repo: &mut GitRepo, notebook_path: &Path, read_only
 /// ALL saved and scratch-staged objects against existing evidence without abandoning remaining
 /// candidates, and return either the highest-ranked proved/detector finding (retaining any unsaved
 /// warnings) or the original error with saved paths (and clear note ONLY when every object saved).
-pub fn capture_disagreeing_objects(repo: &mut GitRepo, notebook_path: &Path, mut err: BoltError, oids: &[GitOid], read_only: bool) -> BoltError {
+pub fn capture_disagreeing_objects(repo: &mut GitRepo, notebook_path: &Path, err: BoltError, oids: &[GitOid], read_only: bool) -> BoltError {
+    EvidenceSink::from_notebook(notebook_path, read_only).capture_disagreeing_objects(repo, err, oids)
+}
+
+fn capture_disagreeing_objects_in_dir(repo: &mut GitRepo, ev_dir: &Path, err: BoltError, oids: &[GitOid], read_only: bool) -> BoltError {
     if oids.is_empty() || err.is_proof() {
         return err;
     }
     let unique: BTreeSet<GitOid> = oids.iter().copied().collect();
-    let ev_dir = evidence_dir_for_notebook(notebook_path);
-    let initial_index = match EvidenceIndex::load(&ev_dir) {
+    let initial_index = match EvidenceIndex::load(ev_dir) {
         Ok(idx) => idx,
         Err(load_err) => {
-            err.message = format!(
-                "{}\nevidence NOT saved ({load_err})\nDo NOT prune `.git/objects` until you have copied the disagreeing object(s) elsewhere.",
-                err.message
-            );
-            return err;
+            return err
+                .with_note(format!("evidence NOT saved ({load_err})\nDo NOT prune `.git/objects` until you have copied the disagreeing object(s) elsewhere."));
         }
     };
 
@@ -1220,7 +1321,7 @@ pub fn capture_disagreeing_objects(repo: &mut GitRepo, notebook_path: &Path, mut
             unsaved_now.push((oid, reason));
             continue;
         }
-        match save_repo_object(repo, &ev_dir, oid) {
+        match save_repo_object(repo, ev_dir, oid) {
             Ok(outcome) => {
                 let saved = outcome.into_inner();
                 lines.push(format!("saved evidence: {} {} -> {}", saved.kind.as_str(), oid.to_hex(), saved.path.display()));
@@ -1229,24 +1330,18 @@ pub fn capture_disagreeing_objects(repo: &mut GitRepo, notebook_path: &Path, mut
             Err(save_err) => {
                 let reason = save_err.to_string();
                 lines.push(format!("evidence NOT saved for {}: {reason}", oid.to_hex()));
-                let _ = save_watch_note(&ev_dir, oid, &format!("disagreement (object not saved: {reason})\n"));
+                let _ = save_watch_note(ev_dir, oid, &format!("disagreement (object not saved: {reason})\n"));
                 unsaved_now.push((oid, reason));
             }
         }
     }
 
     // Phase 2: reload index after publication (catching concurrent captures) and compare ALL sides.
-    let fresh_index = EvidenceIndex::load(&ev_dir).unwrap_or(initial_index);
-    let hasher = GitHasher::new(repo.real_git.clone(), Some((repo.git_dir.clone(), repo.object_format)));
+    let fresh_index = EvidenceIndex::load(ev_dir).unwrap_or(initial_index);
+    let hasher = GitHasher::for_repo(repo);
     let mut upgraded: Vec<BoltError> = Vec::new();
     for saved in &saved_now {
-        if let Ok(Some(f)) = compare_against_saved(
-            &hasher,
-            fresh_index.objects_for(&saved.oid),
-            (saved.kind, &saved.path, &saved.raw_blake3, ObjectLocation::SavedFile(saved.path.clone())),
-            saved.oid,
-            false,
-        ) {
+        if let Some(f) = compare_against_saved_best_effort(&hasher, fresh_index.objects_for(&saved.oid), saved.as_saved_candidate(), saved.oid) {
             upgraded.push(f);
         }
     }
@@ -1262,8 +1357,7 @@ pub fn capture_disagreeing_objects(repo: &mut GitRepo, notebook_path: &Path, mut
         let mut best = BoltError::join(upgraded);
         if any_unsaved {
             let unsaved_notes: Vec<String> = unsaved_now.iter().map(|(o, r)| format!("evidence NOT saved for {}: {r}", o.to_hex())).collect();
-            best.message =
-                format!("{}\n{}\nDo NOT prune `.git/objects` until you have copied the unsaved object(s) elsewhere.", best.message, unsaved_notes.join("\n"));
+            best = best.with_note(format!("{}\nDo NOT prune `.git/objects` until you have copied the unsaved object(s) elsewhere.", unsaved_notes.join("\n")));
         }
         return best;
     }
@@ -1273,8 +1367,7 @@ pub fn capture_disagreeing_objects(repo: &mut GitRepo, notebook_path: &Path, mut
     } else {
         lines.push("Do NOT prune `.git/objects` until you have copied the unsaved object(s) elsewhere.".to_owned());
     }
-    err.message = format!("{}\n{}", err.message, lines.join("\n"));
-    err
+    err.with_note(lines.join("\n"))
 }
 
 /// Capture raw bytes already held in memory (used by CLI workflow pin verification before the
@@ -1296,13 +1389,7 @@ pub fn capture_raw_object_bytes(evidence_dir: &Path, real_git: &Path, oid: GitOi
         Ok(outcome) => {
             let saved = outcome.into_inner();
             let fresh = EvidenceIndex::load(evidence_dir).unwrap_or(initial_index);
-            if let Some(f) = compare_against_saved(
-                &hasher,
-                fresh.objects_for(&oid),
-                (saved.kind, &saved.path, &saved.raw_blake3, ObjectLocation::SavedFile(saved.path.clone())),
-                oid,
-                false,
-            )? {
+            if let Some(f) = compare_against_saved_best_effort(&hasher, fresh.objects_for(&oid), saved.as_saved_candidate(), oid) {
                 return Err(f);
             }
             Ok(format!("saved evidence: {} {} -> {}", kind.as_str(), oid.to_hex(), saved.path.display()))
@@ -1333,13 +1420,7 @@ fn compare_preexisting_pairs(hasher: &dyn ObjectHasher, index: &EvidenceIndex) -
     for &oid in index.watched_oids() {
         let objs = index.objects_for(&oid);
         for i in 0..objs.len() {
-            if let Some(f) = compare_against_saved(
-                hasher,
-                &objs[i + 1..],
-                (objs[i].kind, &objs[i].path, &objs[i].raw_blake3, ObjectLocation::SavedFile(objs[i].path.clone())),
-                oid,
-                true,
-            )? {
+            if let Some(f) = compare_against_saved_strict(hasher, &objs[i + 1..], objs[i].as_saved_candidate(), oid)? {
                 findings.push(f);
             }
         }
@@ -1363,16 +1444,22 @@ pub fn find_in_repos(notebook_path: &Path, repo_paths: &[PathBuf]) -> Result<Evi
     let mut newly_saved = 0usize;
     let mut repos_searched = 0usize;
     let mut findings: Vec<BoltError> = Vec::new();
-    if index.watched_oids().iter().any(|oid| index.objects_for(oid).len() >= 2) {
+    if index.watched_oids().any(|oid| index.objects_for(oid).len() >= 2) {
         let sys_hasher = GitHasher::from_system().map_err(BoltError::policy)?;
         if let Some(f) = compare_preexisting_pairs(&sys_hasher, &index)? {
             findings.push(f);
         }
     }
     for repo_path in repo_paths {
-        let mut repo = GitRepo::open(Some(repo_path))?;
+        let mut repo = match GitRepo::open(Some(repo_path)) {
+            Ok(r) => r,
+            Err(e) => {
+                findings.push(BoltError::policy(e));
+                continue;
+            }
+        };
         repos_searched += 1;
-        let hasher = GitHasher::new(repo.real_git.clone(), Some((repo.git_dir.clone(), repo.object_format)));
+        let hasher = GitHasher::for_repo(&repo);
         for &oid in index.watched_oids() {
             if oid.format() != repo.object_format {
                 continue;
@@ -1380,22 +1467,33 @@ pub fn find_in_repos(notebook_path: &Path, repo_paths: &[PathBuf]) -> Result<Evi
             match repo.object_info_oid(&oid) {
                 Ok(_) => {}
                 Err(e) if e.kind == StoreErrorKind::Missing => continue,
-                Err(e) => return Err(BoltError::policy(format!("inspect {} in {}: {}", oid.to_hex(), repo_path.display(), e.message))),
+                Err(e) => {
+                    findings.push(BoltError::policy(format!("inspect {} in {}: {}", oid.to_hex(), repo_path.display(), e.message)));
+                    continue;
+                }
             }
-            let outcome = save_repo_object(&mut repo, &ev_dir, oid).map_err(|e| BoltError::own_files(format!("save evidence for {}: {e}", oid.to_hex())))?;
+            let outcome = match save_repo_object(&mut repo, &ev_dir, oid) {
+                Ok(o) => o,
+                Err(e) => {
+                    findings.push(BoltError::own_files(format!("save evidence for {}: {e}", oid.to_hex())));
+                    continue;
+                }
+            };
             if outcome.is_new() {
                 newly_saved += 1;
             }
             let saved = outcome.into_inner();
-            let fresh = EvidenceIndex::load(&ev_dir).map_err(BoltError::own_files)?;
-            if let Some(f) = compare_against_saved(
-                &hasher,
-                fresh.objects_for(&oid),
-                (saved.kind, &saved.path, &saved.raw_blake3, ObjectLocation::SavedFile(saved.path.clone())),
-                oid,
-                true,
-            )? {
-                findings.push(f);
+            let fresh = match EvidenceIndex::load(&ev_dir) {
+                Ok(idx) => idx,
+                Err(e) => {
+                    findings.push(BoltError::own_files(e));
+                    continue;
+                }
+            };
+            match compare_against_saved_strict(&hasher, fresh.objects_for(&oid), saved.as_saved_candidate(), oid) {
+                Ok(Some(f)) => findings.push(f),
+                Ok(None) => {}
+                Err(e) => findings.push(e),
             }
         }
     }
@@ -1694,7 +1792,7 @@ mod tests {
             fs::write(ev.join(&extra), b"kept").unwrap();
         }
         let index = EvidenceIndex::load(&ev).unwrap();
-        assert_eq!(index.watched_oids().iter().copied().collect::<Vec<_>>(), vec![oid]);
+        assert_eq!(index.watched_oids().copied().collect::<Vec<_>>(), vec![oid]);
         assert_eq!(index.objects_for(&oid).len(), 1);
     }
 
@@ -1868,9 +1966,7 @@ mod tests {
                 Ok(HashOutcome::Id { oid: shared_sha1, len, raw_blake3 })
             }
         });
-        let best = compare_against_saved(&mixed, &[s_det, s_prf], (s_cur.kind, &s_cur.path, &s_cur.raw_blake3, saved_loc(&s_cur.path)), shared_sha1, true)
-            .unwrap()
-            .unwrap();
+        let best = compare_against_saved_strict(&mixed, &[s_det, s_prf], s_cur.as_saved_candidate(), shared_sha1).unwrap().unwrap();
         assert_eq!(best.exit_code(), 4, "CollisionProof must outrank earlier DetectorRefused: {best:?}");
         assert!(best.is_proof());
 

@@ -9,7 +9,6 @@
 use crate::chain::{ChainError, ChainErrorKind};
 use crate::evidence::{DetectorWitness, ProofWitness};
 use crate::git::StoreError;
-use crate::pins::{PinError, PinFailureKind};
 use std::fmt;
 
 /// What kind of finding a failure is.
@@ -98,15 +97,26 @@ impl FailureKind {
 }
 
 /// Failure value carrying both its kind and its details.
+///
+/// Fields are private so witness-gated findings (`CollisionProof`, `DetectorRefused`)
+/// cannot have their verified details overwritten after construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoltError {
-    pub kind: FailureKind,
-    pub message: String,
+    kind: FailureKind,
+    message: String,
 }
 
 impl BoltError {
     pub fn of(kind: FailureKind, msg: impl Into<String>) -> Self {
         Self { kind, message: msg.into() }
+    }
+
+    pub const fn kind(&self) -> FailureKind {
+        self.kind
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
     }
 
     pub fn policy(msg: impl Into<String>) -> Self {
@@ -166,6 +176,14 @@ impl BoltError {
         self
     }
 
+    pub fn with_note(mut self, note: impl fmt::Display) -> Self {
+        if !self.message.is_empty() {
+            self.message.push('\n');
+        }
+        self.message.push_str(&note.to_string());
+        self
+    }
+
     pub const fn exit_code(&self) -> u8 {
         self.kind.exit_code()
     }
@@ -194,36 +212,9 @@ impl From<ChainError> for BoltError {
     }
 }
 
-impl From<PinError> for BoltError {
-    fn from(e: PinError) -> Self {
-        match e.kind {
-            PinFailureKind::StatedDigest => Self::stated_digest(e.message),
-            PinFailureKind::PolicyOrMissing => Self::policy(e.message),
-        }
-    }
-}
-
 impl From<StoreError> for BoltError {
     fn from(e: StoreError) -> Self {
         Self::policy(e.message)
-    }
-}
-
-impl From<String> for BoltError {
-    fn from(message: String) -> Self {
-        Self::policy(message)
-    }
-}
-
-impl From<&str> for BoltError {
-    fn from(message: &str) -> Self {
-        Self::policy(message)
-    }
-}
-
-impl From<BoltError> for String {
-    fn from(e: BoltError) -> Self {
-        e.message
     }
 }
 
@@ -277,14 +268,14 @@ mod tests {
             BoltError::notebook_record("n1"),
             BoltError::notebook_record("n1"),
         ]);
-        assert_eq!(joined.kind, NotebookRecord);
-        assert_eq!(joined.message, "n1\nn2\nalso, ONE OF GIT-BOLT'S OWN FILES IS DAMAGED OR CANNOT BE READ: o\nalso: p");
+        assert_eq!(joined.kind(), NotebookRecord);
+        assert_eq!(joined.message(), "n1\nn2\nalso, ONE OF GIT-BOLT'S OWN FILES IS DAMAGED OR CANNOT BE READ: o\nalso: p");
     }
 
     /// Only the proof module (`src/evidence.rs`) and the two witness-gated variants in
-    /// `src/error.rs` may say "collision" outside comments. No other file in `src/` can
-    /// name or print the word (neither in a literal, single- or multi-line, nor in an
-    /// identifier).
+    /// `src/error.rs` (plus `src/lib.rs`'s module summary of `evidence`) may say "collision"
+    /// in code or published rustdoc (`///`, `//!`). No other file in `src/` can name, document,
+    /// or print the word for unproved disagreements.
     #[test]
     fn nothing_in_src_outside_comments_says_collision() {
         fn visit(root: &std::path::Path, dir: &std::path::Path, found: &mut Vec<String>) {
@@ -299,14 +290,18 @@ mod tests {
                     }
                     let text = std::fs::read_to_string(&path).unwrap();
                     for (n, line) in text.split("#[cfg(test)]").next().unwrap().lines().enumerate() {
-                        let code = line.split("//").next().unwrap();
-                        if code.to_lowercase().contains("collision") {
+                        let trimmed = line.trim();
+                        let is_doc = trimmed.starts_with("///") || trimmed.starts_with("//!");
+                        let checked = if is_doc { trimmed } else { line.split("//").next().unwrap() };
+                        if checked.to_lowercase().contains("collision") {
                             let allowed_in_error = rel == std::path::Path::new("error.rs")
-                                && (code.contains("CollisionProof")
-                                    || code.contains("PROOF OF A HASH COLLISION")
-                                    || code.contains("GIT'S COLLISION DETECTOR REFUSED THESE BYTES"));
-                            if !allowed_in_error {
-                                found.push(format!("{}:{}: {}", rel.display(), n + 1, line.trim()));
+                                && (is_doc
+                                    || checked.contains("CollisionProof")
+                                    || checked.contains("PROOF OF A HASH COLLISION")
+                                    || checked.contains("GIT'S COLLISION DETECTOR REFUSED THESE BYTES"));
+                            let allowed_in_lib = rel == std::path::Path::new("lib.rs") && is_doc && trimmed.contains("[`evidence`]");
+                            if !allowed_in_error && !allowed_in_lib {
+                                found.push(format!("{}:{}: {}", rel.display(), n + 1, trimmed));
                             }
                         }
                     }

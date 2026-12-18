@@ -1,25 +1,20 @@
 //! Canonical BLAKE3 blob, tree, submodule gitlink, and commit digest computation.
 
+use super::GitlinkOidMap;
 use super::cache::{DigestCache, PlainTreeMemo};
 use super::links::H3GitlinkMap;
 use super::parse::{ChainError, ChainErrorKind, parse_historical};
 use super::verify::{SubmoduleCoverage, verify_commit_v3_with_pin};
-use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map, gitlinks_to_sha1_map};
 use crate::canonical::{
     B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, H3Digest, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD,
     encode_canonical_tree_oid, validate_sorted_unique, validate_tree_entry_name,
 };
-use crate::git::{GitOid, GitRepo, GitTreeEntry, ObjKind, Oid, parse_git_tree_oid, parse_tag_target_oid};
+use crate::git::{GitOid, GitRepo, GitTreeEntry, ObjKind, parse_git_tree_oid, parse_tag_target_oid};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::vec::IntoIter;
 
 static EMPTY_GITLINKS: GitlinkOidMap = BTreeMap::new();
-
-/// Stream a SHA-1 blob into single-threaded BLAKE3 (`CTX_FILE`) (1.x compatibility API).
-pub fn hash_blob_streaming(repo: &mut GitRepo, ctx: &ContextKeys, oid: &Oid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
-    hash_blob_streaming_oid(repo, ctx, &GitOid::Sha1(*oid), cache)
-}
 
 pub(super) fn ensure_oid_matches_repo(repo: &GitRepo, oid: &GitOid) -> Result<(), ChainError> {
     if oid.format() != repo.object_format {
@@ -138,7 +133,7 @@ fn open_contained_submodule(
 /// Memoized object-only check for whether `oid` or any of its subtrees contains at
 /// least one `160000` gitlink entry (zero blob I/O).
 fn tree_has_gitlink(repo: &mut GitRepo, oid: &GitOid, cache: &mut DigestCache) -> Result<bool, ChainError> {
-    Ok(scan_tree_gitlink_coverage(repo, oid, cache)?.legacy_sha1_gitlinks > 0)
+    Ok(scan_tree_gitlink_coverage(repo, oid, cache)?.legacy_gitlinks > 0)
 }
 
 /// Walk `root_tree` and invoke `visit(gitlink_oid, &child_path, open_sub)` for every gitlink
@@ -212,43 +207,9 @@ pub(super) fn walk_checked_out_gitlinks(
     Ok(())
 }
 
-/// Historical API: H1 values for legacy `bolt-gitlink` statements.
-/// Use [`resolve_v3_gitlinks_oid`] for new `g=` fields.
-pub fn resolve_local_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<GitlinkOidMap, ChainError> {
-    let mut cache = DigestCache::memory_only();
-    let mut out = BTreeMap::new();
-    walk_checked_out_gitlinks(repo, root_tree, &mut cache, |gitlink_oid, _child_path, open_sub| {
-        if let Some(mut sub_repo) = open_sub().map_err(ChainError::store_failure)?
-            && sub_repo.object_format == gitlink_oid.format()
-        {
-            match super::verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, None, true, true)
-                .and_then(|r| r.digest.filter(|_| !r.shallow_boundary_hit).ok_or_else(|| ChainError::incomplete("incomplete H1 submodule")))
-            {
-                Ok(digest) => {
-                    if let Some(prior) = out.insert(gitlink_oid, digest)
-                        && prior != digest
-                    {
-                        return Err(ChainError::mismatch("different submodule measurements for the same gitlink ID"));
-                    }
-                }
-                Err(e) if matches!(e.kind, ChainErrorKind::Incomplete | ChainErrorKind::ShallowBoundary) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    })?;
-    Ok(out)
-}
-
 /// Checked H3 values for the `g=` fields of a v3 record.
 pub fn resolve_v3_gitlinks_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &GitOid) -> Result<H3GitlinkMap, ChainError> {
     resolve_v3_gitlinks_cached(repo, ctx, root_tree, &mut DigestCache::memory_only(), &EMPTY_GITLINKS)
-}
-
-/// Resolve locally checked-out SHA-1 submodule gitlinks (1.x compatibility API).
-pub fn resolve_local_gitlinks(repo: &mut GitRepo, ctx: &ContextKeys, root_tree: &Oid) -> Result<GitlinkMap, ChainError> {
-    let gl = resolve_local_gitlinks_oid(repo, ctx, &GitOid::Sha1(*root_tree))?;
-    gitlinks_to_sha1_map(&gl).map_err(ChainError::malformed)
 }
 
 pub(super) fn resolve_v3_gitlinks_cached(
@@ -383,18 +344,6 @@ pub(super) fn compute_commit_tree_cached(repo: &mut GitRepo, ctx: &ContextKeys, 
     compute_tree_digest_oid(repo, ctx, &parsed.tree, gl, cache)
 }
 
-/// Compute the canonical BLAKE3 directory digest for a SHA-1 tree (1.x compatibility API).
-pub fn compute_tree_digest(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    root_oid: &Oid,
-    gitlinks: &GitlinkMap,
-    cache: &mut DigestCache,
-) -> Result<B3Digest, ChainError> {
-    let gl = gitlinks_to_oid_map(gitlinks);
-    compute_tree_digest_oid(repo, ctx, &GitOid::Sha1(*root_oid), &gl, cache)
-}
-
 pub(super) fn scan_tree_gitlink_coverage(repo: &mut GitRepo, root_oid: &GitOid, cache: &mut DigestCache) -> Result<SubmoduleCoverage, ChainError> {
     Ok(walk_tree(repo, TreeWalkMode::ScanGitlinks, root_oid, cache)?.coverage())
 }
@@ -479,7 +428,7 @@ impl TreeChildResult {
     }
 
     const fn coverage(&self) -> SubmoduleCoverage {
-        SubmoduleCoverage { legacy_sha1_gitlinks: self.legacy_gl, asserted_blake3_gitlinks: self.asserted_gl, verified_submodules: 0 }
+        SubmoduleCoverage { legacy_gitlinks: self.legacy_gl, asserted_blake3_gitlinks: self.asserted_gl, verified_submodules: 0 }
     }
 }
 
@@ -628,11 +577,6 @@ pub fn compute_commit_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, root_oid
     super::verify::digest_only(repo, ctx, root_oid, cache)
 }
 
-/// Compute the canonical BLAKE3 commit ID for a SHA-1 commit (1.x compatibility API).
-pub fn compute_commit_digest(repo: &mut GitRepo, ctx: &ContextKeys, root_oid: &Oid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
-    compute_commit_digest_oid(repo, ctx, &GitOid::Sha1(*root_oid), cache)
-}
-
 /// One peel for all target kinds. Inspect only the outer tag (`depth == 0`) for
 /// ref-specific claims, before following its edge. Never materialize a terminal blob.
 pub(crate) fn peel_target_oid(
@@ -682,9 +626,4 @@ pub fn peel_to_commit_oid(repo: &mut GitRepo, start: &GitOid) -> Result<GitOid, 
         (ObjKind::Commit, oid) => Ok(oid),
         (kind, _) => Err(ChainError::not_a_commit(format!("expected commit or tag, got {}", kind.as_str()))),
     }
-}
-
-/// Peel up to 64 annotated tag layers to a SHA-1 commit (1.x compatibility API).
-pub fn peel_to_commit(repo: &mut GitRepo, start: &Oid) -> Result<Oid, ChainError> {
-    peel_to_commit_oid(repo, &GitOid::Sha1(*start))?.as_sha1().map_err(ChainError::malformed)
 }

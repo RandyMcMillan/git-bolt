@@ -43,7 +43,7 @@ CONTROLS = [
     (
         "allow_conflicting_expect_pin",
         "src/hooks/inspect.rs",
-        '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: ref/anchor pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })?;',
+        '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: ref/anchor pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })\n    .map_err(BoltError::policy)?;',
         "    let want_dig = expected_digest.copied().or(pin_dig);",
     ),
     (
@@ -153,7 +153,7 @@ CONTROLS = [
         "first_line_of_a_finding_not_printed",
         "src/main.rs",
         'eprintln!("git-bolt: error: {}", err.report());',
-        'eprintln!("git-bolt: error: {}", err.message);',
+        'eprintln!("git-bolt: error: {}", err.message());',
     ),
     (
         "pin_policy_lines_stand_under_the_stated_digest_line",
@@ -250,8 +250,8 @@ CONTROLS = [
     (
         "repair_drops_a_conflicting_pair",
         "src/notebook.rs",
-        ".map_err(|_| nb.two_records(lineno, kind, oid, b3))?,",
-        ".unwrap_or_else(|_| dropped += 1),",
+        "if salvaged.conflicts.is_empty() {",
+        "if true || salvaged.conflicts.is_empty() {",
     ),
     (
         "repair_backup_lacks_the_damaged_bytes",
@@ -281,8 +281,27 @@ CONTROLS = [
     (
         "repair_keeps_no_record",
         "src/notebook.rs",
-        "                Ok(found) => found,\n                Err(conflict) =>",
-        "                Ok((_, dropped, cause)) => (Self::default(), dropped, cause),\n                Err(conflict) =>",
+        "let salvaged = Self::salvage(&raw);",
+        "let mut salvaged = Self::salvage(&raw);\n        salvaged.kept = Self::default();",
+    ),
+    # v4 simplicity pass regressions (doctor Notebook integrity, scan sibling error kinds, catalog bound).
+    (
+        "doctor_ignores_corrupt_notebook",
+        "src/hooks/doctor.rs",
+        "match Notebook::count_entries_at(&nb_path) {\n                    Ok(_) => {}",
+        "match Ok::<usize, crate::error::BoltError>(0) {\n                    Ok(_) => {}",
+    ),
+    (
+        "scan_loses_untouched_shard_error_kind",
+        "src/notebook.rs",
+        "let total_entries = if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path)? };",
+        "let total_entries = if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path).map_err(|e| BoltError::policy(e.message()))? };",
+    ),
+    (
+        "catalog_max_encoded_bytes_too_small",
+        "src/cache/catalog.rs",
+        "pub(super) const MAX_ENCODED_BYTES: u64 = (4 + HOT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES) + 4 + RUNS * (1 + 4 + Page::ENCODED_BYTES)) as u64;",
+        "pub(super) const MAX_ENCODED_BYTES: u64 = 16 * 1024;",
     ),
     (
         "repair_replaces_an_unreadable_file",
@@ -437,7 +456,7 @@ FRONTIER_CONTROLS = [
     (
         "v3_shallow_stale_mislabeled_partial", "src/hooks/inspect.rs",
         "if report.status == CommitmentStatus::Stale && links.is_some_and(|l| l.status() == LinkStatus::Partial) {",
-        "if report.status == CommitmentStatus::Stale && report.shallow_boundary_hit {",
+        "if report.status == CommitmentStatus::Stale && report.shallow_boundary_hit() {",
         "shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes",
     ),
     (
@@ -473,13 +492,13 @@ FRONTIER_CONTROLS = [
     (
         "r2_inspect_revision_tag_anchors", "src/hooks/inspect.rs",
         "let (kind, commit_oid, tree_pin, pin_dig) = crate::anchor::peel_ref_with_anchors(repo, &full_ref, &oid, true)?;",
-        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, crate::hex::extract_blake3_pin_from_refname(&full_ref)?);",
+        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, crate::hex::extract_blake3_pin_from_refname(&full_ref).map_err(BoltError::policy)?);",
         "r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors",
     ),
     (
         "hook_post_commit_honor_git_dir", "src/hooks/events.rs",
         "    // Honor Git's `GIT_DIR` in hook context (matching `reference-transaction`) so commits in\n    // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the\n    // target repository and never rewrite an unrelated enclosing checkout.\n    let mut repo = open_repo_for_hook()?;",
-        "    let mut repo = GitRepo::open(None)?;",
+        "    let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;",
         "audit_post_commit_honors_git_dir_for_sha256_and_bare_worktree_without_touching_enclosing_repo",
     ),
 ]

@@ -1,13 +1,13 @@
 //! The only stamp writer. Historical overlays are read and checked, never emitted.
 
+use super::GitlinkOidMap;
 use super::cache::DigestCache;
 use super::hash::{GitlinkLookup, compute_tree_digest_with_lookup, resolve_v3_gitlinks_cached};
 use super::links::{Evidence, LinkRecord};
 use super::parse::{BoltHeaderAlgo, ChainError, ParseView, parse_commit_detailed, split_bolt_header};
-use super::verify::verify_tip;
-use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map};
+use super::verify::{VerifyReportOid, verify_tip};
 use crate::canonical::{B3Digest, ContextKeys, H3Digest, HeaderBlocks, has_gpgsig_header, is_links_header, join_header_body, split_header_body};
-use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, Oid, parse_commit_tree_and_parents_oid};
+use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, parse_commit_tree_and_parents_oid};
 
 fn owned_header(line: &[u8]) -> bool {
     is_links_header(line) || matches!(split_bolt_header(line), Some((_, BoltHeaderAlgo::Blake3(_))))
@@ -68,40 +68,6 @@ pub fn insert_link_record(raw: &[u8], record: &LinkRecord) -> Result<Vec<u8>, Ch
     Ok(parsed.raw)
 }
 
-/// Encode precomputed H3 link measurements. Prefer [`insert_link_record`] with typed
-/// [`H3Digest`] values, or [`add_blake3_headers_to_commit_oid_typed`] to derive and stamp.
-pub fn try_insert_bolt_headers_oid(
-    raw: &[u8],
-    tree: &GitOid,
-    tree_digest: &B3Digest,
-    parent_digests: &[B3Digest],
-    gitlinks: &GitlinkOidMap,
-) -> Result<Vec<u8>, ChainError> {
-    let fmt = tree.format();
-    let (_, parents) = parse_commit_tree_and_parents_oid(raw, fmt).map_err(ChainError::malformed)?;
-    if parents.len() != parent_digests.len() {
-        return Err(ChainError::malformed("measurements do not describe this commit's native links"));
-    }
-    let parent_pairs = parents.into_iter().zip(parent_digests).map(|(id, &d)| (id, H3Digest::from_bytes(d))).collect();
-    let gl = gitlinks.iter().map(|(&id, &d)| (id, H3Digest::from_bytes(d))).collect();
-    let record = LinkRecord::new((*tree, H3Digest::from_bytes(*tree_digest)), parent_pairs, gl)?;
-    insert_link_record(raw, &record)
-}
-
-/// Source-compatible, **v3-only** byte formatter. This is not a verifier.
-/// Parent and submodule values MUST be H3, for example from `verify_commit_v3_oid`,
-/// NOT `compute_commit_digest_oid` or an old `blake3:` expectation. Invalid or
-/// signed inputs are unchanged. Prefer [`add_blake3_headers_to_commit_oid_typed`]
-/// to derive all measurements, or [`insert_link_record`] for typed formatting.
-pub fn insert_bolt_headers_oid(raw: &[u8], tree: &GitOid, td: &B3Digest, parents: &[B3Digest], gitlinks: &GitlinkOidMap) -> Vec<u8> {
-    try_insert_bolt_headers_oid(raw, tree, td, parents, gitlinks).unwrap_or_else(|_| raw.to_vec())
-}
-
-/// SHA-1 byte formatter. **H3 inputs only**, as for [`insert_bolt_headers_oid`].
-pub fn insert_bolt_headers(raw: &[u8], tree: &Oid, td: &B3Digest, parents: &[B3Digest], gitlinks: &GitlinkMap) -> Vec<u8> {
-    insert_bolt_headers_oid(raw, &GitOid::Sha1(*tree), td, parents, &gitlinks_to_oid_map(gitlinks))
-}
-
 pub(crate) enum StampOutcome {
     Unchanged,
     SkippedSigned,
@@ -117,7 +83,7 @@ pub(crate) enum StampOutcome {
 
 /// Build an authorized new v3 candidate without moving a ref. Returns the input
 /// ID for an already current v3 commit, a non-commit or a signed object.
-pub fn add_blake3_headers_to_commit_oid_typed(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, ChainError> {
+pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, ChainError> {
     let mut cache = DigestCache::for_hook(repo, crate::cache::Scope::Storage, true);
     match stamp_commit_in_cache(repo, oid, &mut cache, false)? {
         StampOutcome::Stamped { new_oid, .. } => {
@@ -128,13 +94,23 @@ pub fn add_blake3_headers_to_commit_oid_typed(repo: &mut GitRepo, oid: &GitOid) 
     }
 }
 
-pub fn add_blake3_headers_to_commit_oid(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, String> {
-    add_blake3_headers_to_commit_oid_typed(repo, oid).map_err(|e| e.message)
-}
-
-pub fn add_blake3_headers_to_commit(repo: &mut GitRepo, oid: &Oid) -> Result<Oid, String> {
-    repo.require_sha1("add_blake3_headers_to_commit")?;
-    add_blake3_headers_to_commit_oid(repo, &GitOid::Sha1(*oid))?.as_sha1()
+fn verify_preloaded_with_replay(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    oid: &GitOid,
+    raw: &[u8],
+    cache: &mut DigestCache,
+    extra_replay: impl FnOnce(&VerifyReportOid, &DigestCache) -> bool,
+) -> Result<VerifyReportOid, ChainError> {
+    cache.preloaded = Some((*oid, raw.to_vec()));
+    let report = verify_tip(repo, ctx, oid, None, true, cache, true)?;
+    if cache.needs_replay() || extra_replay(&report, cache) {
+        *cache = DigestCache::memory_only();
+        repo.reset_batch();
+        cache.preloaded = Some((*oid, raw.to_vec()));
+        return verify_tip(repo, ctx, oid, None, true, cache, true);
+    }
+    Ok(report)
 }
 
 pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mut DigestCache, resign_signed: bool) -> Result<StampOutcome, ChainError> {
@@ -147,21 +123,16 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     let ctx = ContextKeys::new();
     // A syntactically current record is not a verified record. Check even
     // apparently stale candidates before replacing any existing evidence.
-    cache.preloaded = Some((*oid, parsed.raw.clone()));
     if !cache.used_frontier() && !cache.coverage_trial {
         cache.pending = Evidence::default();
         cache.prior_claims = Evidence::default();
         cache.commits.clear();
     }
-    let mut input = verify_tip(repo, &ctx, oid, None, true, cache, true)?;
     let has_legacy_asserted = parsed.class.legacy_gitlinks().is_some_and(|m| !m.is_empty());
     // A newly resolved submodule (native OR legacy bolt-gitlink) may itself be a commit behind a checkpoint.
-    if cache.needs_replay() || (cache.used_frontier() && (input.submodules.legacy_gitlinks() > 0 || has_legacy_asserted)) {
-        *cache = DigestCache::memory_only();
-        repo.reset_batch();
-        cache.preloaded = Some((*oid, parsed.raw.clone()));
-        input = verify_tip(repo, &ctx, oid, None, true, cache, true)?;
-    }
+    let input = verify_preloaded_with_replay(repo, &ctx, oid, &parsed.raw, cache, |rep, c| {
+        c.used_frontier() && (rep.submodules.legacy_gitlinks() > 0 || has_legacy_asserted)
+    })?;
     let prior = &cache.get_verified(oid).ok_or_else(|| ChainError::store_failure("verified input missing from session cache"))?.links;
     if prior.verified() {
         return Ok(StampOutcome::Unchanged);
@@ -185,7 +156,7 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     for &id in &parsed.parents {
         let d = cache.get_verified(&id).and_then(|p| p.links.digest).ok_or_else(|| {
             let reason = format!("cannot fully measure parent {}", id.to_hex());
-            if input.shallow_boundary_hit { ChainError::shallow_boundary(reason) } else { ChainError::incomplete(reason) }
+            if input.shallow_boundary_hit() { ChainError::shallow_boundary(reason) } else { ChainError::incomplete(reason) }
         })?;
         parent_pairs.push((id, d));
     }
@@ -232,14 +203,7 @@ pub(crate) fn stamp_commit_in_cache(repo: &mut GitRepo, oid: &GitOid, cache: &mu
     if kind != ObjKind::Commit || readback != final_bytes {
         return Err(ChainError::mismatch("stamped object readback mismatch"));
     }
-    cache.preloaded = Some((new_oid, readback.clone()));
-    let mut report = verify_tip(repo, &ctx, &new_oid, None, true, cache, true)?;
-    if cache.needs_replay() {
-        *cache = DigestCache::memory_only();
-        repo.reset_batch();
-        cache.preloaded = Some((new_oid, readback));
-        report = verify_tip(repo, &ctx, &new_oid, None, true, cache, true)?;
-    }
+    let report = verify_preloaded_with_replay(repo, &ctx, &new_oid, &readback, cache, |_, _| false)?;
     let h3 = cache
         .get_verified(&new_oid)
         .filter(|v| v.links.verified())

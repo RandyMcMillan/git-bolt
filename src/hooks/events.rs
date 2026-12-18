@@ -10,13 +10,13 @@ use crate::canonical::{ContextKeys, sanitize_for_tty};
 use crate::chain::{DigestCache, StampOutcome, VerifySession, parse_commit_oid, stamp_commit_in_cache, verify_ref_commit_in_session};
 use crate::error::{BoltError, FailureKind};
 use crate::evidence;
-use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, Oid};
+use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
 use crate::hex::{extract_blake3_pin_from_refname, to_hex};
 use crate::notebook::{HookMerge, Notebook};
 use std::env;
 
 fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
-    let resign_enabled = load_resign_enabled(repo)?;
+    let resign_enabled = load_resign_enabled(repo).map_err(BoltError::policy)?;
     let mut cache = DigestCache::for_hook(repo, Scope::Storage, true);
     let outcome = stamp_commit_in_cache(repo, &head_oid, &mut cache, resign_enabled)?;
     let (new_oid, b3_commit, h3, resigned) = match outcome {
@@ -37,8 +37,8 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
         }
         StampOutcome::Stamped { new_oid, b3_commit, h3, resigned } => (new_oid, b3_commit, h3, resigned),
     };
-    let target_ref = repo.head_symref()?.unwrap_or_else(|| "HEAD".to_owned());
-    if let Some(pin) = extract_blake3_pin_from_refname(&target_ref)?
+    let target_ref = repo.head_symref().map_err(BoltError::policy)?.unwrap_or_else(|| "HEAD".to_owned());
+    if let Some(pin) = extract_blake3_pin_from_refname(&target_ref).map_err(BoltError::policy)?
         && pin != b3_commit
     {
         return Err(BoltError::stated_digest(format!(
@@ -53,7 +53,7 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
         .env("GIT_BOLT_SKIP_HOOK", "1")
         .args(["update-ref", "--no-deref", "-m", "git-bolt: add BLAKE3 v3 commit links", &target_ref, &new_oid.to_hex(), &head_oid.to_hex()])
         .output()
-        .map_err(|e| format!("git update-ref: {e}"))?;
+        .map_err(|e| BoltError::policy(format!("git update-ref: {e}")))?;
     if !out.status.success() {
         return Err(BoltError::policy(format!(
             "update-ref after adding BLAKE3 links failed: {}",
@@ -67,15 +67,15 @@ fn stamp_head(repo: &mut GitRepo, head_oid: GitOid) -> Result<(), BoltError> {
     Ok(())
 }
 
-fn head_on_remote(repo: &GitRepo, head_hex: &str) -> Result<bool, String> {
-    let on_remote = repo.run_output(["for-each-ref", "--contains", head_hex, "refs/remotes/"])?;
+fn head_on_remote(repo: &GitRepo, head_hex: &str) -> Result<bool, BoltError> {
+    let on_remote = repo.run_output(["for-each-ref", "--contains", head_hex, "refs/remotes/"]).map_err(BoltError::policy)?;
     if !on_remote.status.success() {
-        return Err(format!("git for-each-ref --contains failed: {}", String::from_utf8_lossy(&on_remote.stderr).trim()));
+        return Err(BoltError::policy(format!("git for-each-ref --contains failed: {}", String::from_utf8_lossy(&on_remote.stderr).trim())));
     }
     Ok(!on_remote.stdout.is_empty())
 }
 
-pub fn run_post_commit_hook_typed() -> Result<(), BoltError> {
+pub fn run_post_commit_hook() -> Result<(), BoltError> {
     if hook_disabled() {
         return Ok(());
     }
@@ -83,20 +83,16 @@ pub fn run_post_commit_hook_typed() -> Result<(), BoltError> {
     // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the
     // target repository and never rewrite an unrelated enclosing checkout.
     let mut repo = open_repo_for_hook()?;
-    let head_oid = repo.rev_parse_oid("HEAD")?;
+    let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
     stamp_head(&mut repo, head_oid)
 }
 
-pub fn run_post_commit_hook() -> Result<(), String> {
-    run_post_commit_hook_typed().map_err(String::from)
-}
-
-pub fn run_post_merge_hook_typed() -> Result<(), BoltError> {
+pub fn run_post_merge_hook() -> Result<(), BoltError> {
     if hook_disabled() || env::args().nth(2).as_deref() == Some("1") {
         return Ok(());
     }
     let mut repo = open_repo_for_hook()?;
-    let head_oid = repo.rev_parse_oid("HEAD")?;
+    let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
     let (kind, raw) = repo.read_object_oid(&head_oid).map_err(|e| BoltError::policy(e.message))?;
     if kind != ObjKind::Commit {
         return Ok(());
@@ -105,7 +101,7 @@ pub fn run_post_merge_hook_typed() -> Result<(), BoltError> {
     if parsed.parents.len() < 2 {
         return Ok(());
     }
-    let reflog = repo.run_output(["log", "-g", "-1", "--format=%gs", "HEAD"])?;
+    let reflog = repo.run_output(["log", "-g", "-1", "--format=%gs", "HEAD"]).map_err(BoltError::policy)?;
     // Require positive reflog evidence of a freshly created local merge commit so disabled
     // reflogs cannot fail open and rewrite (or re-sign) a fast-forwarded foreign merge commit.
     let reflog_subj = String::from_utf8_lossy(&reflog.stdout);
@@ -122,18 +118,14 @@ pub fn run_post_merge_hook_typed() -> Result<(), BoltError> {
     stamp_head(&mut repo, head_oid)
 }
 
-pub fn run_post_merge_hook() -> Result<(), String> {
-    run_post_merge_hook_typed().map_err(String::from)
-}
-
-pub fn run_post_rewrite_hook_typed() -> Result<(), BoltError> {
+pub fn run_post_rewrite_hook() -> Result<(), BoltError> {
     if hook_disabled() {
         return Ok(());
     }
-    let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
+    let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES).map_err(BoltError::policy)?;
     let text = std::str::from_utf8(&stdin_bytes).map_err(|_| BoltError::policy("post-rewrite stdin is not valid UTF-8"))?;
     let mut repo = open_repo_for_hook()?;
-    let head_oid = repo.rev_parse_oid("HEAD")?;
+    let head_oid = repo.rev_parse_oid("HEAD").map_err(BoltError::policy)?;
     let head_hex = head_oid.to_hex();
     // Require old != new so unchanged fast-forwarded picks (`git rebase -x` / `-r`)
     // are never rewritten, and skip commits already published on a remote.
@@ -147,37 +139,26 @@ pub fn run_post_rewrite_hook_typed() -> Result<(), BoltError> {
     stamp_head(&mut repo, head_oid)
 }
 
-pub fn run_post_rewrite_hook() -> Result<(), String> {
-    run_post_rewrite_hook_typed().map_err(String::from)
-}
-
+/// Format-independent target of a Git `reference-transaction` update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefTarget {
-    Delete,
-    Object(Oid),
-    Symbolic(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RefUpdate {
-    pub refname: String,
-    pub target: RefTarget,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum RefTargetOid {
     Delete,
     Object(GitOid),
     Symbolic(Vec<u8>),
 }
 
+/// Format-independent record from a Git `reference-transaction` hook.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RefUpdateOid {
-    refname: String,
-    old_target: RefTargetOid,
-    target: RefTargetOid,
+pub struct RefUpdate {
+    pub refname: String,
+    pub old_target: RefTarget,
+    pub target: RefTarget,
 }
 
+/// True for non-bare local branch and operational refs (`HEAD`, `refs/heads/*`,
+/// `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/rewritten/*`, `refs/jj/*`, `*_HEAD`, `AUTO_MERGE`)
+/// that Git or Jujutsu updates locally without incoming remote commits; these are still verified for
+/// BLAKE3 tampering and `+blake3-` ref pins, but are exempt from `bolt.missing` rejection.
 fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
     if is_bare {
         return false;
@@ -191,21 +172,8 @@ fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
         || refname.starts_with("refs/jj/")
 }
 
-pub(super) fn verify_single_ref_inner(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    refname: &str,
-    new_oid: &GitOid,
-    missing_policy: MissingPolicy,
-    compute_plain_digest: bool,
-    session: &mut VerifySession,
-    warn: impl FnOnce(String),
-) -> Result<Option<bool>, BoltError> {
-    verify_single_ref_with_target(repo, ctx, refname, new_oid, missing_policy, compute_plain_digest, session, warn, None)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn verify_single_ref_with_target(
+pub(super) fn verify_single_ref_located(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
     refname: &str,
@@ -214,35 +182,38 @@ fn verify_single_ref_with_target(
     compute_plain_digest: bool,
     session: &mut VerifySession,
     warn: impl FnOnce(String),
-    target_oid: Option<&mut GitOid>,
-) -> Result<Option<bool>, BoltError> {
+) -> Result<Option<bool>, (BoltError, GitOid)> {
     let safe_ref = sanitize_for_tty(refname);
     let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
 
-    let (kind, commit_oid, tree_pin, b3_pin) = crate::anchor::peel_ref_with_anchors(repo, refname, new_oid, true)?;
-    if let Some(slot) = target_oid {
-        *slot = commit_oid;
-    }
+    let (kind, commit_oid, tree_pin, b3_pin) = crate::anchor::peel_ref_with_anchors(repo, refname, new_oid, true).map_err(|e| (e, *new_oid))?;
     if kind != ObjKind::Commit {
         if b3_pin.is_some() || tree_pin.is_some() {
-            return Err(BoltError::policy(format!("ref {safe_ref} pins a BLAKE3 commit digest but expected commit or tag, got {}", kind.as_str())));
+            return Err((
+                BoltError::policy(format!("ref {safe_ref} pins a BLAKE3 commit digest but expected commit or tag, got {}", kind.as_str())),
+                commit_oid,
+            ));
         }
-        session.standalone(repo, ctx, kind, &commit_oid).map_err(|e| e.prefix(format_args!("ref {safe_ref}")))?;
+        session.standalone(repo, ctx, kind, &commit_oid).map_err(|e| (e.prefix(format_args!("ref {safe_ref}")), commit_oid))?;
         return Ok(None);
     }
 
     if let Some(exp_tree) = tree_pin {
-        let actual_tree = session.anchored_tree(repo, ctx, &commit_oid).map_err(|e| BoltError::from(e).prefix(format_args!("ref {safe_ref}")))?;
+        let actual_tree = session.anchored_tree(repo, ctx, &commit_oid).map_err(|e| (BoltError::from(e).prefix(format_args!("ref {safe_ref}")), commit_oid))?;
         if actual_tree != exp_tree {
-            return Err(BoltError::stated_digest(format!("ref {safe_ref}: Bolt-Tree expected {}, got {}", to_hex(&exp_tree), to_hex(&actual_tree))));
+            return Err((
+                BoltError::stated_digest(format!("ref {safe_ref}: Bolt-Tree expected {}, got {}", to_hex(&exp_tree), to_hex(&actual_tree))),
+                commit_oid,
+            ));
         }
     }
 
     // Always verify reachable carrying ancestors even when a local ref's tip is plain
     // under `bolt.missing=ignore`. A Notebook record is not a stopping point for the walk.
-    let report = verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin.as_ref(), compute_plain_digest, session)?;
+    let report =
+        verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin.as_ref(), compute_plain_digest, session).map_err(|e| (e, commit_oid))?;
 
-    if !report.tip_carries_lines && !is_local_ref {
+    if !report.tip_carries_lines() && !is_local_ref {
         if let Some(links) = session.links(&commit_oid)
             && links.records > 0
         {
@@ -250,13 +221,13 @@ fn verify_single_ref_with_target(
             match missing_policy {
                 MissingPolicy::Ignore => {}
                 MissingPolicy::Warn => warn(format!("ref {safe_ref}: {why}")),
-                MissingPolicy::Error => return Err(BoltError::policy(format!("ref {safe_ref}: {why} (bolt.missing=error)"))),
+                MissingPolicy::Error => return Err((BoltError::policy(format!("ref {safe_ref}: {why} (bolt.missing=error)")), commit_oid)),
             }
-        } else if let Some(warning) = enforce_missing_policy(missing_policy, refname)? {
+        } else if let Some(warning) = enforce_missing_policy(missing_policy, refname).map_err(|e| (BoltError::policy(e), commit_oid))? {
             warn(warning);
         }
     }
-    Ok(Some(report.tip_carries_lines))
+    Ok(Some(report.tip_carries_lines()))
 }
 
 /// Verify a single ref pointing to `new_oid`, enforcing optional `+blake3-` / `Bolt-Tree:` /
@@ -268,26 +239,27 @@ pub fn verify_single_ref(
     refname: &str,
     new_oid: &GitOid,
     missing_policy: MissingPolicy,
-    _skip_local_when_ignore: bool,
     session: &mut VerifySession,
-) -> Result<Option<bool>, String> {
-    verify_single_ref_inner(repo, ctx, refname, new_oid, missing_policy, false, session, print_warning).map_err(String::from)
+) -> Result<Option<bool>, BoltError> {
+    verify_single_ref_located(repo, ctx, refname, new_oid, missing_policy, false, session, print_warning).map_err(|(e, _)| e)
 }
 
 pub(super) fn print_warning(warning: String) {
     eprintln!("git-bolt: warning: {warning}");
 }
 
-fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<(), BoltError> {
+/// Verify a batch of incoming ref updates under BLAKE3 chain integrity, `bolt.missing` policy,
+/// optional `+blake3-<64>` / `Bolt-Tree:` / `Bolt-Commit:` pins, and local Notebook recording.
+pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(), BoltError> {
     if updates.is_empty() {
         return Ok(());
     }
-    let missing_policy = load_missing_policy(repo)?;
-    let record_notebook = bolt_notebook_enabled(repo)?;
-    if !updates.iter().any(|u| u.target != u.old_target && matches!(u.target, RefTargetOid::Object(_))) {
+    let missing_policy = load_missing_policy(repo).map_err(BoltError::policy)?;
+    let record_notebook = bolt_notebook_enabled(repo).map_err(BoltError::policy)?;
+    if !updates.iter().any(|u| u.target != u.old_target && matches!(u.target, RefTarget::Object(_))) {
         return check_updates(repo, updates, missing_policy, false, &mut VerifySession::new(true), print_warning).map_err(|(e, _)| e);
     }
-    let nb_path = if record_notebook { Some(Notebook::default_path()?) } else { None };
+    let nb_path = if record_notebook { Some(Notebook::default_path().map_err(BoltError::policy)?) } else { None };
     if let Some(path) = &nb_path {
         evidence::check_watched_in_repo(repo, path, false)?;
     }
@@ -298,7 +270,7 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
         let mut warnings = Vec::new();
         if let Err((err, oids)) = check_updates(repo, updates, missing_policy, record_notebook, &mut session, |w| warnings.push(w)) {
             if let Some(path) = &nb_path
-                && err.kind == FailureKind::StatedDigest
+                && err.kind() == FailureKind::StatedDigest
             {
                 let expanded: Vec<GitOid> = oids.into_iter().flat_map(|o| evidence::commit_and_root_tree_oids(repo, o)).collect();
                 return Err(evidence::capture_disagreeing_objects(repo, path, err, &expanded, false));
@@ -350,7 +322,7 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
 
 fn check_updates(
     repo: &mut GitRepo,
-    updates: &[RefUpdateOid],
+    updates: &[RefUpdate],
     missing_policy: MissingPolicy,
     record_notebook: bool,
     session: &mut VerifySession,
@@ -363,49 +335,28 @@ fn check_updates(
             continue;
         }
         let new_oid = match &u.target {
-            RefTargetOid::Delete => continue,
-            RefTargetOid::Symbolic(_) => {
-                if extract_blake3_pin_from_refname(&u.refname).map_err(|e| (BoltError::from(e), Vec::new()))?.is_some() {
+            RefTarget::Delete => continue,
+            RefTarget::Symbolic(_) => {
+                if extract_blake3_pin_from_refname(&u.refname).map_err(|e| (BoltError::policy(e), Vec::new()))?.is_some() {
                     return Err((BoltError::policy(format!("pinned ref {} cannot target a symbolic ref", sanitize_for_tty(&u.refname))), Vec::new()));
                 }
                 continue;
             }
-            RefTargetOid::Object(oid) => *oid,
+            RefTarget::Object(oid) => *oid,
         };
-        let mut target = new_oid;
-        if let Err(err) =
-            verify_single_ref_with_target(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, session, &mut warn, Some(&mut target))
-        {
+        if let Err((err, target)) = verify_single_ref_located(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, session, &mut warn) {
             return Err((err, vec![target]));
         }
     }
     Ok(())
 }
 
-/// Verify a batch of incoming ref updates under BLAKE3 chain integrity, `bolt.missing` policy,
-/// and optional `+blake3-<64>` refname pins (SHA-1 1.x compatibility API).
-pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(), String> {
-    let converted: Vec<RefUpdateOid> = updates
-        .iter()
-        .map(|u| RefUpdateOid {
-            refname: u.refname.clone(),
-            old_target: RefTargetOid::Delete,
-            target: match &u.target {
-                RefTarget::Delete => RefTargetOid::Delete,
-                RefTarget::Object(o) => RefTargetOid::Object(GitOid::Sha1(*o)),
-                RefTarget::Symbolic(s) => RefTargetOid::Symbolic(s.as_bytes().to_vec()),
-            },
-        })
-        .collect();
-    verify_ref_batch_oid(repo, &converted).map_err(String::from)
-}
-
-fn parse_ref_tx_token(tok_b: &[u8], label: &str, detected: &mut Option<ObjectFormat>) -> Result<RefTargetOid, String> {
+fn parse_ref_tx_token(tok_b: &[u8], label: &str, detected: &mut Option<ObjectFormat>) -> Result<RefTarget, String> {
     if let Some(sym) = tok_b.strip_prefix(b"ref:") {
         if sym.is_empty() {
             return Err(format!("malformed reference-transaction {label}: empty symbolic target"));
         }
-        return Ok(RefTargetOid::Symbolic(sym.to_vec()));
+        return Ok(RefTarget::Symbolic(sym.to_vec()));
     }
     let tok = std::str::from_utf8(tok_b).map_err(|_| format!("malformed reference-transaction {label}: non-UTF-8"))?;
     let oid = GitOid::from_hex_auto(tok).map_err(|e| format!("malformed reference-transaction {label} {tok:?}: {e}"))?;
@@ -418,10 +369,12 @@ fn parse_ref_tx_token(tok_b: &[u8], label: &str, detected: &mut Option<ObjectFor
     if detected.is_none() {
         *detected = Some(fmt);
     }
-    Ok(if oid.is_zero() { RefTargetOid::Delete } else { RefTargetOid::Object(oid) })
+    Ok(if oid.is_zero() { RefTarget::Delete } else { RefTarget::Object(oid) })
 }
 
-fn parse_ref_tx_lines(stdin_bytes: &[u8], expected: Option<ObjectFormat>) -> Result<(Vec<RefUpdateOid>, Option<ObjectFormat>), String> {
+/// Strictly parse Git `reference-transaction` stdin lines on exact ASCII spaces (`0x20`),
+/// supporting both SHA-1 (40-hex) and SHA-256 (64-hex) repositories.
+pub fn parse_ref_transaction_lines(stdin_bytes: &[u8], expected: Option<ObjectFormat>) -> Result<(Vec<RefUpdate>, Option<ObjectFormat>), String> {
     if stdin_bytes.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -451,37 +404,25 @@ fn parse_ref_tx_lines(stdin_bytes: &[u8], expected: Option<ObjectFormat>) -> Res
         // non-UTF-8 refnames cannot abort transactions while ASCII hex OIDs
         // remain strictly validated.
         let refname = String::from_utf8_lossy(refname_b).into_owned();
-        updates.push(RefUpdateOid { refname, old_target, target });
+        updates.push(RefUpdate { refname, old_target, target });
     }
     Ok((updates, detected_fmt))
 }
 
-/// Strictly parse Git `reference-transaction` stdin lines on exact ASCII spaces (`0x20`) (SHA-1 1.x compatibility API).
-pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>, String> {
-    let (updates, _) = parse_ref_tx_lines(stdin_bytes, Some(ObjectFormat::Sha1))?;
-    updates
-        .into_iter()
-        .map(|u| {
-            let target = match u.target {
-                RefTargetOid::Delete => RefTarget::Delete,
-                RefTargetOid::Object(o) => RefTarget::Object(o.as_sha1()?),
-                RefTargetOid::Symbolic(s) => RefTarget::Symbolic(String::from_utf8_lossy(&s).into_owned()),
-            };
-            Ok(RefUpdate { refname: u.refname, target })
-        })
-        .collect()
-}
-
-fn check_tx_format(detected_fmt: Option<ObjectFormat>, repo: &GitRepo) -> Result<(), String> {
+fn check_tx_format(detected_fmt: Option<ObjectFormat>, repo: &GitRepo) -> Result<(), BoltError> {
     if let Some(fmt) = detected_fmt
         && fmt != repo.object_format
     {
-        return Err(format!("reference-transaction OID format {} does not match repository object format {}", fmt.as_str(), repo.object_format.as_str()));
+        return Err(BoltError::policy(format!(
+            "reference-transaction OID format {} does not match repository object format {}",
+            fmt.as_str(),
+            repo.object_format.as_str()
+        )));
     }
     Ok(())
 }
 
-pub fn run_reference_transaction_hook_typed(phase: &str) -> Result<(), BoltError> {
+pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
     if hook_disabled() {
         return Ok(());
     }
@@ -496,11 +437,11 @@ pub fn run_reference_transaction_hook_typed(phase: &str) -> Result<(), BoltError
             )));
         }
     }
-    let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES)?;
-    let (updates, detected_fmt) = parse_ref_tx_lines(&stdin_bytes, None)?;
-    let needs_repo = updates.iter().any(|u| {
-        matches!(u.target, RefTargetOid::Object(_)) || (matches!(u.target, RefTargetOid::Symbolic(_)) && u.refname.contains(crate::hex::BLAKE3_PREFIX))
-    });
+    let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES).map_err(BoltError::policy)?;
+    let (updates, detected_fmt) = parse_ref_transaction_lines(&stdin_bytes, None).map_err(BoltError::policy)?;
+    let needs_repo = updates
+        .iter()
+        .any(|u| matches!(u.target, RefTarget::Object(_)) || (matches!(u.target, RefTarget::Symbolic(_)) && u.refname.contains(crate::hex::BLAKE3_PREFIX)));
     if !needs_repo {
         if detected_fmt.is_some()
             && let Ok(repo) = open_repo_for_hook()
@@ -511,11 +452,7 @@ pub fn run_reference_transaction_hook_typed(phase: &str) -> Result<(), BoltError
     }
     let mut repo = open_repo_for_hook()?;
     check_tx_format(detected_fmt, &repo)?;
-    verify_ref_batch_oid(&mut repo, &updates)
-}
-
-pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
-    run_reference_transaction_hook_typed(phase).map_err(String::from)
+    verify_ref_batch(&mut repo, &updates)
 }
 
 #[cfg(test)]
@@ -528,7 +465,7 @@ mod tests {
         raw.extend_from_slice(b"0000000000000000000000000000000000000000 ");
         raw.extend_from_slice(b"1111111111111111111111111111111111111111 ");
         raw.extend_from_slice(b"refs/heads/bad-\xff-utf8\n");
-        let (updates, fmt) = parse_ref_tx_lines(&raw, None).expect("non-UTF-8 refname must parse");
+        let (updates, fmt) = parse_ref_transaction_lines(&raw, None).expect("non-UTF-8 refname must parse");
         assert_eq!(fmt, Some(ObjectFormat::Sha1));
         assert_eq!(updates.len(), 1);
         assert!(updates[0].refname.starts_with("refs/heads/bad-"));

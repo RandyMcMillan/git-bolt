@@ -126,10 +126,12 @@ fn plain_repo_anchor_tag_create_verify_rename_rejection_and_conflict_rejection()
 
     // 5. Conflicting +blake3- suffix vs Bolt-Commit body -> MUST FAIL CLOSED!
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let verified = verify_anchor_tag(&mut repo, "v1.4.0", false, false, false).unwrap();
+    let opts_unsigned =
+        git_bolt::anchor::VerifyTagOpts { verify_sig: false, mode: git_bolt::anchor::VerifyTagMode::Commit { require_carrying: false }, allow_shallow: false };
+    let verified = verify_anchor_tag(&mut repo, "v1.4.0", opts_unsigned).unwrap();
     let conflict_name = format!("v-conflict+blake3-{}", git_bolt::hex::to_hex(&verified.digest));
     git_ok(&repo_dir, &home, &["tag", "-a", &conflict_name, "-m", &format!("bad\n\nBolt-Commit: blake3:{wrong}"), "HEAD"]);
-    assert!(verify_anchor_tag(&mut repo, &conflict_name, false, false, false).is_err());
+    assert!(verify_anchor_tag(&mut repo, &conflict_name, opts_unsigned).is_err());
     git_ok(&repo_dir, &home, &["tag", "-d", &conflict_name]);
 
     // 6. Lightweight tag rejected by default signed verification.
@@ -198,7 +200,12 @@ fn signed_ssh_anchor_tag_end_to_end_on_plain_repo() {
     )
     .unwrap();
     assert!(dtag.starts_with("v2.0.1+blake3-"));
-    let v2 = verify_anchor_tag(&mut repo, &dtag, true, false, false).unwrap();
+    let v2 = verify_anchor_tag(
+        &mut repo,
+        &dtag,
+        git_bolt::anchor::VerifyTagOpts { verify_sig: true, mode: git_bolt::anchor::VerifyTagMode::Commit { require_carrying: false }, allow_shallow: false },
+    )
+    .unwrap();
     assert!(v2.signature_verified);
 
     // `--verify-all --verify-sig` verifies both signed anchor tags cleanly.

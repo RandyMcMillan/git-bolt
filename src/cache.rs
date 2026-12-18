@@ -1,21 +1,16 @@
-//! One catalog of storage-bound facts. Only a successful Notebook merge
-//! can authorize omitting observations. When we cannot seal a store,
-//! individually bound blobs can save hashing, never a tree or parent walk.
+//! Local hook-acceleration caches (`HookCache::Frontier` and `HookCache::Blobs`).
 //!
-//! Explicit audits never read either cache. `GIT_BOLT_NO_CACHE=1` disables
-//! both. The remaining invariants here describe `<common_dir>/bolt-cache`:
-//! 1. **Immutable-storage binding:** every cached blob digest is bound to either a specific
-//!    `.pack`+`.idx` pair (`pack_hash` + both files' fingerprints) or a specific loose object's
-//!    fingerprint — `(dev, ino, size, mtime, ctime)` on Unix, and `(file_attributes, size,
-//!    100ns last_write_time, 100ns creation_time)` tagged with high-bit sentinel on Windows.
-//!    Any newly fetched packfile or pruned-and-recreated loose object is a guaranteed cache miss.
-//! 2. **Ambiguity fails closed:** if an OID exists in more than one place (two packs, or both
-//!    loose and packed), `locate` returns `ObjectLocation::Ambiguous` (guaranteed cache miss).
-//! 3. **Commit-on-success only:** `persist()` is called strictly after a hook operation succeeds;
-//!    rejected fetches or failing commits never write to `.git/bolt-cache`.
-//! 4. **Fail-safe I/O:** corrupt, truncated, wrong-version, bad-checksum, or unreadable cache
-//!    files are silently ignored (falling back to raw-byte hashing), and write failures never
-//!    abort a hook.
+//! Two disposable local caches live under `<common_dir>`:
+//! - **`bolt-frontier/` (`GBFR` v4, [`Frontier`]):** link-closed verified commit/tree/blob
+//!   checkpoints bound to a sealed object-store snapshot plus a Notebook continuity receipt.
+//! - **`bolt-cache` (`GBBL`, [`BlobCache`]):** individually storage-bound blob fallback used
+//!   when the store cannot be sealed (for example on shallow clones). It saves blob hashing
+//!   only — never a tree or parent walk.
+//!
+//! Explicit audit commands (`check`, `fsck`, `id`, `coverage`, `verify`) never read either
+//! cache; `GIT_BOLT_NO_CACHE=1` disables both. Both caches are commit-on-success only and
+//! fail-safe on I/O errors (corrupt, truncated, bad-checksum, or unreadable files are
+//! ignored and fall back to raw-byte hashing).
 
 mod catalog;
 mod copies;
@@ -24,6 +19,7 @@ pub(crate) use catalog::{Fact, SealedClaim};
 pub(crate) use frontier::{Cutoff, Frontier, MAX_CLAIM_SETS, MAX_CLAIMS_PER_SET, MAX_GITLINKS_PER_CLAIM, Mark, witness};
 
 use crate::canonical::{B3Digest, hash_with_context_key};
+use crate::fsutil::atomic_write_new_file;
 use crate::git::{GitOid, GitRepo, ObjectFormat};
 use crate::hex::is_lower_hex;
 use std::collections::HashMap;
@@ -31,7 +27,6 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CACHE_MAGIC_SHA1: &[u8; 8] = b"GBBL\0\0\0\x14";
@@ -51,8 +46,6 @@ const MAX_PACKS: usize = 1024;
 const MAX_LOOSE_SCAN: usize = 200_000;
 const MAX_OVERLAP_PROBES: usize = 2_000_000;
 const MAX_CACHE_ENTRIES: usize = 500_000;
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn enabled() -> bool {
     env::var("GIT_BOLT_NO_CACHE").as_deref() != Ok("1")
@@ -761,17 +754,9 @@ impl BlobCache {
         };
 
         let cache_path = self.cache_path();
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self.common_dir.join(format!("bolt-cache.tmp.{}.{}", std::process::id(), seq));
-        let write_ok = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path).and_then(|mut f| {
-            f.write_all(&out)?;
-            f.flush()
-        });
-        if write_ok.is_ok() && fs::rename(&tmp_path, &cache_path).is_ok() {
+        if atomic_write_new_file(&cache_path, false, |w| w.write_all(&out).map_err(|e| e.to_string())).is_ok() {
             self.dirty = false;
-            return;
         }
-        let _ = fs::remove_file(&tmp_path);
     }
 }
 
@@ -886,7 +871,9 @@ mod tests {
     use super::*;
 
     fn temp_objects_dir(label: &str) -> PathBuf {
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!("git-bolt-cache-unit-{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(p.join("objects/pack")).unwrap();

@@ -101,8 +101,8 @@ fn assert_carrying_and_verified(repo_dir: &Path, home: &Path, rev: &str) {
         String::from_utf8_lossy(&check.stderr)
     );
     let mut repo = GitRepo::open(Some(repo_dir)).unwrap();
-    let oid = repo.rev_parse(rev).unwrap();
-    let (kind, raw) = repo.read_object(&oid).unwrap();
+    let oid = repo.rev_parse_oid(rev).unwrap();
+    let (kind, raw) = repo.read_object_oid(&oid).unwrap();
     assert_eq!(kind, ObjKind::Commit);
     assert!(has_gpgsig_header(&raw), "{rev} must carry gpgsig");
     let (parsed, records) = parse_commit_links_oid(raw, git_bolt::git::ObjectFormat::Sha1).unwrap();
@@ -158,7 +158,7 @@ fn ssh_signed_commit_amend_merge_and_rebase_resign_by_default() {
 
     // 5. Full fsck passes across every ref!
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
-    let msg = fsck_repo(&mut repo).unwrap();
+    let msg = fsck_repo(&mut repo, true, None).unwrap();
     assert!(msg.contains("carrying tip(s)"), "unexpected fsck: {msg}");
 
     let _ = fs::remove_dir_all(&root);
@@ -783,8 +783,8 @@ fn multi_signature_openpgp_armor_is_rejected_and_subpacket_len_224_accepted() {
 
     // 1. Single OpenPGP sig with subpacket length first-octet 226 (in 224..=254) MUST succeed!
     let repo = git_bolt::git::GitRepo::open(Some(&repo_dir)).unwrap();
-    let single_oid = repo.hash_object_write(git_bolt::git::ObjKind::Commit, inject(&single_armor).as_bytes()).unwrap();
-    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &git_bolt::hex::to_hex(&single_oid)]);
+    let single_oid = repo.hash_object_write_oid(git_bolt::git::ObjKind::Commit, inject(&single_armor).as_bytes()).unwrap();
+    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &single_oid.to_hex()]);
     let ok_hook = run_bolt(&repo_dir, &home, &["__hook-post-commit"]);
     assert!(ok_hook.status.success(), "hook failed: {}", String::from_utf8_lossy(&ok_hook.stderr));
     assert!(
@@ -794,8 +794,8 @@ fn multi_signature_openpgp_armor_is_rejected_and_subpacket_len_224_accepted() {
     );
 
     // 2. Concatenated multi-signature armor MUST be rejected (never collapse two signatures into one)!
-    let double_oid = repo.hash_object_write(git_bolt::git::ObjKind::Commit, inject(&double_armor).as_bytes()).unwrap();
-    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &git_bolt::hex::to_hex(&double_oid)]);
+    let double_oid = repo.hash_object_write_oid(git_bolt::git::ObjKind::Commit, inject(&double_armor).as_bytes()).unwrap();
+    run_git_ok(&repo_dir, &home, &["update-ref", "refs/heads/main", &double_oid.to_hex()]);
     let dup_hook = run_bolt(&repo_dir, &home, &["__hook-post-commit"]);
     assert!(dup_hook.status.success());
     assert!(
@@ -804,7 +804,7 @@ fn multi_signature_openpgp_armor_is_rejected_and_subpacket_len_224_accepted() {
         String::from_utf8_lossy(&dup_hook.stderr)
     );
     let head_after = String::from_utf8(run_git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_owned();
-    assert_eq!(head_after, git_bolt::hex::to_hex(&double_oid), "multi-signature commit must be preserved untouched");
+    assert_eq!(head_after, double_oid.to_hex(), "multi-signature commit must be preserved untouched");
 
     let _ = fs::remove_dir_all(&root);
 }

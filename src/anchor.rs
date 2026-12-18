@@ -8,12 +8,11 @@
 //! Squash, Rebase-and-merge, Merge Queues, bots, and cloud coding agents.
 
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr, split_header_body};
-use crate::chain::{ChainError, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
-use crate::error::{BoltError, FailureKind};
-use crate::evidence;
+use crate::chain::{ChainError, CommitmentStatus, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
+use crate::error::BoltError;
+use crate::evidence::EvidenceSink;
 use crate::git::{GitOid, GitRepo, ObjKind};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
-use std::path::Path;
 
 /// Signed trailer line committing to the single-commit checkout tree (`b3_tree`).
 pub const BOLT_TREE_TRAILER_PREFIX: &str = "Bolt-Tree: blake3:";
@@ -91,7 +90,7 @@ pub struct ParsedAnchorTag {
     pub commit_digest: Option<B3Digest>,
 }
 
-/// Verified outcome of [`verify_anchor_tag_with_options`].
+/// Verified outcome of [`verify_anchor_tag`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedAnchorTag {
     pub tag: String,
@@ -108,6 +107,80 @@ impl VerifiedAnchorTag {
     pub const fn displayed_scope(&self) -> &'static str {
         if self.commit_digest.is_some() { "commit" } else { "tree" }
     }
+
+    /// Format the canonical `OK <tag> (...)` CLI line shared by `verify tag` and `tag --verify`.
+    pub fn format_ok_line(&self, note_unsigned: bool) -> String {
+        let sig_note = match (&self.signer, self.signature_verified) {
+            (Some(s), true) => format!(", sig verified: {s}"),
+            (None, true) => ", sig verified".to_owned(),
+            (_, false) if note_unsigned => ", unsigned allowed".to_owned(),
+            (_, false) => String::new(),
+        };
+        format!("OK {} ({}:blake3:{}{sig_note})", self.tag, self.displayed_scope(), to_hex(&self.digest))
+    }
+}
+
+/// Parse a digest-bound tag name `<prefix>+blake3-<64-lower-hex>` strictly.
+pub fn parse_digest_bound_tag_name(tag: &str) -> Result<(&str, B3Digest), String> {
+    let bare = bare_tag_name(tag);
+    let Some((prefix, hex_part)) = bare.rsplit_once("+blake3-") else {
+        return Err(format!("tag {:?} is not digest-bound (expected <prefix>+blake3-<64-hex>)", sanitize_for_tty(bare)));
+    };
+    validate_tag_prefix(prefix)?;
+    let dig = decode_lower_hex::<32>(hex_part).map_err(|e| format!("invalid BLAKE3 digest in tag {:?}: {e}", sanitize_for_tty(bare)))?;
+    Ok((prefix, dig))
+}
+
+/// Verify `rev` (`--no-shallow`, plus `--strict` carrying check when `require_carrying` is true)
+/// and format `<prefix>+blake3-<64-hex>`.
+pub fn format_digest_bound_tag(repo: &mut GitRepo, prefix: &str, rev: &str, require_carrying: bool) -> Result<(String, GitOid, B3Digest), BoltError> {
+    validate_tag_prefix(prefix).map_err(BoltError::policy)?;
+    let (report, _) = crate::hooks::inspect_revision_links(repo, rev, None, None, true, false)?;
+    if let CommitmentStatus::DigestMismatch { message } = &report.status {
+        return Err(BoltError::stated_digest(message.clone()));
+    }
+    if let Some(msg) = report.status.failure_message() {
+        return Err(BoltError::policy(msg));
+    }
+    let dig = if require_carrying {
+        report.require_verified().map_err(BoltError::policy)?
+    } else {
+        report.digest.ok_or_else(|| BoltError::policy("missing computed BLAKE3 digest (shallow boundary?)"))?
+    };
+    let tag = format!("{prefix}+blake3-{}", to_hex(&dig));
+    Ok((tag, report.commit_oid, dig))
+}
+
+/// Create (or verify if already pointing to the exact same commit) a lightweight digest-bound
+/// Git tag `<prefix>+blake3-<64-hex>` on `rev` after strict (`--strict --no-shallow`) verification.
+pub fn create_lightweight_digest_tag(repo: &mut GitRepo, prefix: &str, rev: &str) -> Result<String, BoltError> {
+    let (tag, commit_oid, _) = format_digest_bound_tag(repo, prefix, rev, true)?;
+    let full_ref = format!("refs/tags/{tag}");
+    let verify_opts = VerifyTagOpts { verify_sig: false, mode: VerifyTagMode::Commit { require_carrying: true }, allow_shallow: false };
+    if let Some(existing_oid) = resolve_tag_ref(repo, &full_ref).map_err(BoltError::policy)? {
+        let existing_commit = peel_to_commit_oid(repo, &existing_oid)?;
+        if existing_commit != commit_oid {
+            return Err(BoltError::policy(format!(
+                "tag {:?} already exists on commit {} (requested {})",
+                sanitize_for_tty(&tag),
+                existing_commit.to_hex(),
+                commit_oid.to_hex()
+            )));
+        }
+        let _ = verify_anchor_tag(repo, &tag, verify_opts)?;
+        return Ok(tag);
+    }
+
+    let commit_hex = commit_oid.to_hex();
+    let out = repo.run_output(["-c", "tag.gpgSign=false", "tag", "--", &tag, &commit_hex]).map_err(BoltError::policy)?;
+    if !out.status.success() {
+        return Err(BoltError::policy(format!("git tag failed for {:?}: {}", sanitize_for_tty(&tag), String::from_utf8_lossy(&out.stderr).trim())));
+    }
+    if let Err(err) = verify_anchor_tag(repo, &tag, verify_opts) {
+        let _ = repo.run_output(["update-ref", "--no-deref", "-d", &full_ref, &commit_hex]);
+        return Err(err);
+    }
+    Ok(tag)
 }
 
 /// Strip any trailing PGP / SSH / X.509 armor block from a Git tag body so
@@ -208,16 +281,12 @@ fn resolve_tag_ref(repo: &GitRepo, full_ref: &str) -> Result<Option<GitOid>, Str
 
 /// Create a signed (`-s`, default) or annotated (`-a`, `--unsigned`) BLAKE3 anchor tag on `rev`,
 /// embedding both `Bolt-Tree: blake3:<64-hex>` and `Bolt-Commit: blake3:<64-hex>`.
-pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &AnchorTagOptions) -> Result<String, String> {
-    create_anchor_tag_typed(repo, name, rev, opts).map_err(String::from)
-}
-
-pub fn create_anchor_tag_typed(repo: &mut GitRepo, name: &str, rev: &str, opts: &AnchorTagOptions) -> Result<String, BoltError> {
-    validate_tag_prefix(name)?;
+pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &AnchorTagOptions) -> Result<String, BoltError> {
+    validate_tag_prefix(name).map_err(BoltError::policy)?;
     if !opts.allow_shallow && repo.has_shallow_grafts() {
         return Err(BoltError::policy("shallow clone: cannot compute complete `Bolt-Commit` digest (fetch full history first)"));
     }
-    let oid = repo.rev_parse_oid(rev)?;
+    let oid = repo.rev_parse_oid(rev).map_err(BoltError::policy)?;
     let commit_oid = peel_to_commit_oid(repo, &oid)?;
     let ctx = ContextKeys::new();
     let tree_dig = compute_commit_tree_digest_oid(repo, &ctx, &commit_oid)?;
@@ -228,7 +297,7 @@ pub fn create_anchor_tag_typed(repo: &mut GitRepo, name: &str, rev: &str, opts: 
 
     let tag_name = if opts.digest_name { format!("{name}+blake3-{dig_hex}") } else { name.to_owned() };
     let full_ref = format!("refs/tags/{tag_name}");
-    if resolve_tag_ref(repo, &full_ref)?.is_some() {
+    if resolve_tag_ref(repo, &full_ref).map_err(BoltError::policy)?.is_some() {
         return Err(BoltError::policy(format!("tag {:?} already exists", sanitize_for_tty(&tag_name))));
     }
 
@@ -255,19 +324,21 @@ pub fn create_anchor_tag_typed(repo: &mut GitRepo, name: &str, rev: &str, opts: 
         args.extend(["-c", "tag.gpgSign=false"]);
     }
     args.extend(["tag", flag, "--cleanup=verbatim", "-F", "-", "--", &tag_name, &commit_hex]);
-    let out = repo.run_output_with_input(args, full_msg.as_bytes())?;
+    let out = repo.run_output_with_input(args, full_msg.as_bytes()).map_err(BoltError::policy)?;
     if !out.status.success() {
         let detail = sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr));
         let hint = if opts.sign { "\nHint: configure SSH/GPG signing in Git, or pass `--unsigned` for an unsigned BLAKE3 anchor tag." } else { "" };
         return Err(BoltError::policy(format!("git tag {flag} failed for {:?}: {detail}{hint}", sanitize_for_tty(&tag_name))));
     }
     let mut check_written = || -> Result<(), BoltError> {
-        let ref_oid = resolve_tag_ref(repo, &full_ref)?.ok_or_else(|| BoltError::policy(format!("created tag {:?} not found", sanitize_for_tty(&tag_name))))?;
+        let ref_oid = resolve_tag_ref(repo, &full_ref)
+            .map_err(BoltError::policy)?
+            .ok_or_else(|| BoltError::policy(format!("created tag {:?} not found", sanitize_for_tty(&tag_name))))?;
         let (kind, raw) = repo.read_object_oid(&ref_oid).map_err(|e| BoltError::policy(e.message))?;
         if kind != ObjKind::Tag {
             return Err(BoltError::policy(format!("created tag {:?} is not an annotated tag object", sanitize_for_tty(&tag_name))));
         }
-        let parsed = parse_anchor_tag_object(&raw)?;
+        let parsed = parse_anchor_tag_object(&raw).map_err(BoltError::policy)?;
         if parsed.inner_name != tag_name
             || parsed.tree_digest != Some(tree_dig)
             || parsed.commit_digest != Some(dig)
@@ -329,17 +400,21 @@ fn run_verify_tag_oid(repo: &GitRepo, ref_oid: &GitOid, bare: &str) -> Result<Op
     Ok(extract_signer_hint(&stderr))
 }
 
-#[derive(Clone, Copy)]
-enum VerifyTagMode {
+/// Whether tag verification checks only the single-commit checkout tree (`Bolt-Tree:`)
+/// or the full commit history (`Bolt-Commit:` / `+blake3-`), making `tree_only && strict`
+/// unrepresentable by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyTagMode {
     TreeOnly,
     Commit { require_carrying: bool },
 }
 
-#[derive(Clone, Copy)]
-struct VerifyTagOpts {
-    verify_sig: bool,
-    mode: VerifyTagMode,
-    allow_shallow: bool,
+/// Typed options for verifying an anchor or digest-bound Git tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyTagOpts {
+    pub verify_sig: bool,
+    pub mode: VerifyTagMode,
+    pub allow_shallow: bool,
 }
 
 fn bare_tag_name(tag_or_ref: &str) -> &str {
@@ -368,7 +443,7 @@ impl TagAnchors {
         }
         let tag = parse_anchor_tag_object(raw).map_err(ChainError::malformed)?;
         Self::combine(bare, name_commit, Some(tag))
-            .map_err(|err| if err.is_disagreement() { ChainError::mismatch(err.message) } else { ChainError::malformed(err.message) })
+            .map_err(|err| if err.is_disagreement() { ChainError::mismatch(err.message()) } else { ChainError::malformed(err.message()) })
     }
 
     /// Common SPEC §6.1 tag-rename and name/body agreement rules.
@@ -456,12 +531,12 @@ fn verify_anchor_tag_oid(
         if obj_kind != ObjKind::Tag {
             return Err(BoltError::policy(format!("tag {:?} is lightweight (not a signed tag object)", sanitize_for_tty(bare))));
         }
-        run_verify_tag_oid(repo, ref_oid, bare)?
+        run_verify_tag_oid(repo, ref_oid, bare).map_err(BoltError::policy)?
     } else {
         None
     };
 
-    let parsed = if obj_kind == ObjKind::Tag { Some(parse_anchor_tag_object(&raw_obj)?) } else { None };
+    let parsed = if obj_kind == ObjKind::Tag { Some(parse_anchor_tag_object(&raw_obj).map_err(BoltError::policy)?) } else { None };
     let anchors = TagAnchors::resolve(full_ref, parsed)?;
     if anchors.tree.is_none() && anchors.commit.is_none() {
         return Err(BoltError::policy(format!(
@@ -478,14 +553,14 @@ fn verify_anchor_tag_oid(
     }
 
     let (commit_digest, digest) = match opts.mode {
-        VerifyTagMode::TreeOnly => (None, anchors.require_tree_only(bare)?),
+        VerifyTagMode::TreeOnly => (None, anchors.require_tree_only(bare).map_err(BoltError::policy)?),
         VerifyTagMode::Commit { require_carrying } => {
             let report = match session {
                 Some(s) => crate::chain::verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, anchors.commit.as_ref(), anchors.commit.is_some(), s)?,
                 None => verify_commit_chain_oid(repo, &ctx, &commit_oid, anchors.commit.as_ref(), opts.allow_shallow, anchors.commit.is_some())?,
             };
             if require_carrying {
-                let _ = report.require_verified()?;
+                let _ = report.require_verified().map_err(BoltError::policy)?;
             }
             match (anchors.commit, anchors.tree) {
                 (Some(exp_commit), _) => {
@@ -509,40 +584,15 @@ fn verify_anchor_tag_oid(
     Ok(VerifiedAnchorTag { tag: bare.to_owned(), commit_oid, tree_digest: anchors.tree, commit_digest, digest, signature_verified: opts.verify_sig, signer })
 }
 
-/// Verify an anchor tag (supporting `Bolt-Tree:`, `Bolt-Commit:`, and `+blake3-` names),
-/// preserving structured collision vs. policy error classification.
-pub fn verify_anchor_tag_with_options_typed(
-    repo: &mut GitRepo,
-    tag: &str,
-    verify_sig: bool,
-    tree_only: bool,
-    require_carrying: bool,
-    allow_shallow: bool,
-) -> Result<VerifiedAnchorTag, BoltError> {
-    if tree_only && require_carrying {
-        return Err(BoltError::policy("cannot combine `--tree-only` with `--strict` (strict carrying verification requires full history)"));
-    }
+/// Verify an anchor or digest-bound tag (`Bolt-Tree:`, `Bolt-Commit:`, and/or `+blake3-` name),
+/// preserving typed disagreement vs. policy error classification.
+pub fn verify_anchor_tag(repo: &mut GitRepo, tag: &str, opts: VerifyTagOpts) -> Result<VerifiedAnchorTag, BoltError> {
     let bare = bare_tag_name(tag);
     let full_ref = format!("refs/tags/{bare}");
-    let ref_oid = resolve_tag_ref(repo, &full_ref)?.ok_or_else(|| BoltError::policy(format!("tag {:?} does not exist", sanitize_for_tty(bare))))?;
-    let mode = if tree_only { VerifyTagMode::TreeOnly } else { VerifyTagMode::Commit { require_carrying } };
-    verify_anchor_tag_oid(repo, &full_ref, &ref_oid, None, VerifyTagOpts { verify_sig, mode, allow_shallow }, None)
-}
-
-/// Verify an anchor tag (supporting `Bolt-Tree:`, `Bolt-Commit:`, and `+blake3-` names).
-pub fn verify_anchor_tag_with_options(
-    repo: &mut GitRepo,
-    tag: &str,
-    verify_sig: bool,
-    tree_only: bool,
-    require_carrying: bool,
-    allow_shallow: bool,
-) -> Result<VerifiedAnchorTag, String> {
-    verify_anchor_tag_with_options_typed(repo, tag, verify_sig, tree_only, require_carrying, allow_shallow).map_err(String::from)
-}
-
-pub fn verify_anchor_tag(repo: &mut GitRepo, tag: &str, verify_sig: bool, require_carrying: bool, allow_shallow: bool) -> Result<VerifiedAnchorTag, String> {
-    verify_anchor_tag_with_options(repo, tag, verify_sig, false, require_carrying, allow_shallow)
+    let ref_oid = resolve_tag_ref(repo, &full_ref)
+        .map_err(BoltError::policy)?
+        .ok_or_else(|| BoltError::policy(format!("tag {:?} does not exist", sanitize_for_tty(bare))))?;
+    verify_anchor_tag_oid(repo, &full_ref, &ref_oid, None, opts, None)
 }
 
 /// Expected digest mode when verifying a publisher-signed anchor tag for a pinned commit.
@@ -565,15 +615,10 @@ impl AnchorDigestMode {
 /// signed `Bolt-Tree:` (or `Bolt-Commit:` in `Commit` mode) matches `expected`.
 ///
 /// Signatures are checked FIRST so unsigned floating tags (`v1`), unauthorized decoy tags,
-/// or renamed alias refs can never DoS a valid signed tag.
-pub fn verify_signed_anchor_tag_for_commit(repo: &mut GitRepo, commit_oid: &GitOid, expected: AnchorDigestMode) -> Result<String, String> {
-    verify_signed_anchor_tag_for_commit_typed(repo, commit_oid, expected).map_err(String::from)
-}
-
-/// Typed internal variant distinguishing cryptographic collision (`BoltError::stated_digest`, exit 2)
-/// from missing/unauthorized tags without substring parsing.
-pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, commit_oid: &GitOid, expected: AnchorDigestMode) -> Result<String, BoltError> {
-    let tags = repo.for_each_ref_oid(Some("refs/tags"))?;
+/// or renamed alias refs can never DoS a valid signed tag. Returns `BoltError::stated_digest`
+/// (exit 2) when an authorized signed tag disagrees with the measured bytes.
+pub fn verify_signed_anchor_tag_for_commit(repo: &mut GitRepo, commit_oid: &GitOid, expected: AnchorDigestMode) -> Result<String, BoltError> {
+    let tags = repo.for_each_ref_oid(Some("refs/tags")).map_err(BoltError::policy)?;
     let mut verified_label: Option<String> = None;
     let mut candidate_errors: Vec<String> = Vec::new();
     let mut unsigned_conflicts: Vec<String> = Vec::new();
@@ -627,7 +672,7 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
             Ok(a) => a,
             Err(err) if err.is_disagreement() => return Err(err),
             Err(err) => {
-                candidate_errors.push(format!("{safe_bare}: {}", err.message));
+                candidate_errors.push(format!("{safe_bare}: {}", err.message()));
                 continue;
             }
         };
@@ -690,7 +735,7 @@ pub(crate) fn peel_ref_with_anchors(
     allow_refname_pin: bool,
 ) -> Result<(ObjKind, GitOid, Option<B3Digest>, Option<B3Digest>), BoltError> {
     let safe_ref = sanitize_for_tty(refname);
-    let mut b3_pin: Option<B3Digest> = if allow_refname_pin { extract_blake3_pin_from_refname(refname)? } else { None };
+    let mut b3_pin: Option<B3Digest> = if allow_refname_pin { extract_blake3_pin_from_refname(refname).map_err(BoltError::policy)? } else { None };
     let mut tree_pin: Option<B3Digest> = None;
     let (kind, target_oid) = crate::chain::peel_target_oid(repo, oid, |raw| {
         if let Some(bare) = refname.strip_prefix("refs/tags/") {
@@ -713,7 +758,7 @@ pub fn tag_has_bolt_anchor(repo: &mut GitRepo, bare: &str) -> Result<bool, Strin
     let Some(oid) = resolve_tag_ref(repo, &full_ref)? else {
         return Ok(false);
     };
-    let (kind, raw) = repo.read_object_oid(&oid)?;
+    let (kind, raw) = repo.read_object_oid(&oid).map_err(|e| e.message)?;
     if kind != ObjKind::Tag || !tag_body_mentions_bolt_anchor(&raw) {
         return Ok(false);
     }
@@ -722,48 +767,31 @@ pub fn tag_has_bolt_anchor(repo: &mut GitRepo, bare: &str) -> Result<bool, Strin
 }
 
 /// Verify tags matching `filter` (`All`, `Anchored`, or `DigestBoundOnly`) using a shared
-/// `VerifySession` so multi-tag audits stay O(tags + commits) instead of O(tags * commits).
+/// `VerifySession` (O(tags + commits)), optionally capturing disagreeing raw object bytes into
+/// `sink` on any `StatedDigest` failure.
 pub fn verify_all_anchor_tags_in_session(
     repo: &mut GitRepo,
     filter: TagFilter,
-    verify_sig: bool,
-    require_carrying: bool,
-    allow_shallow: bool,
+    opts: VerifyTagOpts,
     session: &mut crate::chain::VerifySession,
+    sink: Option<&EvidenceSink>,
 ) -> Result<usize, BoltError> {
-    verify_all_anchor_tags_in_session_with_evidence(repo, filter, verify_sig, require_carrying, allow_shallow, session, None, false)
-}
-
-/// Same as [`verify_all_anchor_tags_in_session`], additionally capturing disagreeing raw object
-/// bytes into `<notebook>/evidence/` on any `StatedDigest` failure when `evidence_notebook` is set.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_all_anchor_tags_in_session_with_evidence(
-    repo: &mut GitRepo,
-    filter: TagFilter,
-    verify_sig: bool,
-    require_carrying: bool,
-    allow_shallow: bool,
-    session: &mut crate::chain::VerifySession,
-    evidence_notebook: Option<&Path>,
-    read_only: bool,
-) -> Result<usize, BoltError> {
-    if !allow_shallow && repo.has_shallow_grafts() {
+    if !opts.allow_shallow && repo.has_shallow_grafts() {
         return Err(BoltError::policy("repository is a shallow clone (unshallow first)"));
     }
-    let tags = repo.for_each_ref_oid(Some("refs/tags"))?;
-    let opts = VerifyTagOpts { verify_sig, mode: VerifyTagMode::Commit { require_carrying }, allow_shallow };
+    let tags = repo.for_each_ref_oid(Some("refs/tags")).map_err(BoltError::policy)?;
     let mut verified = 0usize;
     for (refname, tag_oid) in tags {
         let preloaded = match filter {
             TagFilter::All => None,
             TagFilter::DigestBoundOnly => {
-                if extract_blake3_pin_from_refname(&refname)?.is_none() {
+                if extract_blake3_pin_from_refname(&refname).map_err(BoltError::policy)?.is_none() {
                     continue;
                 }
                 None
             }
             TagFilter::Anchored => {
-                let has_name_pin = extract_blake3_pin_from_refname(&refname)?.is_some();
+                let has_name_pin = extract_blake3_pin_from_refname(&refname).map_err(BoltError::policy)?.is_some();
                 let (kind, _) = repo.object_info_oid(&tag_oid).map_err(|e| BoltError::policy(e.message))?;
                 if kind != ObjKind::Tag {
                     if !has_name_pin {
@@ -781,12 +809,9 @@ pub fn verify_all_anchor_tags_in_session_with_evidence(
             }
         };
         if let Err(err) = verify_anchor_tag_oid(repo, &refname, &tag_oid, preloaded, opts, Some(session)) {
-            if let Some(nb_path) = evidence_notebook
-                && err.kind == FailureKind::StatedDigest
-            {
+            if let Some(s) = sink {
                 let target = peel_to_commit_oid(repo, &tag_oid).unwrap_or(tag_oid);
-                let oids = evidence::commit_and_root_tree_oids(repo, target);
-                return Err(evidence::capture_disagreeing_objects(repo, nb_path, err, &oids, read_only));
+                return Err(s.capture_stated_oid(repo, target, err));
             }
             return Err(err);
         }
@@ -796,22 +821,10 @@ pub fn verify_all_anchor_tags_in_session_with_evidence(
 }
 
 /// Verify tags matching `filter` (`All`, `Anchored`, or `DigestBoundOnly`), preserving
-/// structured collision vs. policy errors.
-pub fn verify_all_anchor_tags_filtered(
-    repo: &mut GitRepo,
-    filter: TagFilter,
-    verify_sig: bool,
-    require_carrying: bool,
-    allow_shallow: bool,
-) -> Result<usize, BoltError> {
-    let mut session = crate::chain::VerifySession::new(allow_shallow);
-    verify_all_anchor_tags_in_session(repo, filter, verify_sig, require_carrying, allow_shallow, &mut session)
-}
-
-/// Verify all tags (or all anchored tags when `only_anchored` is true).
-pub fn verify_all_anchor_tags(repo: &mut GitRepo, only_anchored: bool, verify_sig: bool, require_carrying: bool, allow_shallow: bool) -> Result<usize, String> {
-    let filter = if only_anchored { TagFilter::Anchored } else { TagFilter::All };
-    verify_all_anchor_tags_filtered(repo, filter, verify_sig, require_carrying, allow_shallow).map_err(String::from)
+/// structured disagreement vs. policy errors.
+pub fn verify_all_anchor_tags(repo: &mut GitRepo, filter: TagFilter, opts: VerifyTagOpts) -> Result<usize, BoltError> {
+    let mut session = crate::chain::VerifySession::new(opts.allow_shallow);
+    verify_all_anchor_tags_in_session(repo, filter, opts, &mut session, None)
 }
 
 #[cfg(test)]

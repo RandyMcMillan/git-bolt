@@ -9,7 +9,7 @@ use super::parse::{ChainError, ChainErrorKind, ParseView, parse_commit_detailed}
 use crate::cache::{Fact, Scope};
 use crate::canonical::{B3Digest, ContextKeys, H3Digest};
 use crate::error::BoltError;
-use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, Oid, StoreError};
+use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, StoreError};
 use crate::hex::to_hex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -62,21 +62,12 @@ impl CommitmentStatus {
     }
 }
 
-/// Ancestry verification boundary reached from the target commit (`SPEC.md §3.2`, `#13`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AncestryCoverage {
-    /// Every reachable ancestor path terminated at a root commit (zero parents).
-    CompleteToRoots,
-    /// Verification stopped at one or more `.git/shallow` graft commits (sorted unique OIDs).
-    ShallowBoundary { grafts: Vec<Oid> },
-}
-
 /// Submodule gitlink (`mode 160000`) coverage for the target commit's tree (`SPEC.md §3.2`, `#13`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubmoduleCoverage {
     /// Legacy gitlink entries without a BLAKE3 binding (`0x01 || sha1[20]` on SHA-1 repos,
-    /// `0x03 || sha256[32]` on SHA-256 repos; field name preserved for 1.x Rust API compatibility).
-    pub legacy_sha1_gitlinks: usize,
+    /// `0x03 || sha256[32]` on SHA-256 repos).
+    pub legacy_gitlinks: usize,
     /// Gitlink entries encoded with `0x02 || sub_b3` via superproject `bolt-gitlink` header
     /// without independently verifying the submodule's own raw objects.
     pub asserted_blake3_gitlinks: usize,
@@ -87,7 +78,7 @@ pub struct SubmoduleCoverage {
 impl SubmoduleCoverage {
     /// Format-neutral count of legacy gitlink entries without a BLAKE3 binding.
     pub fn legacy_gitlinks(&self) -> usize {
-        self.legacy_sha1_gitlinks
+        self.legacy_gitlinks
     }
 }
 
@@ -104,106 +95,41 @@ pub struct VerifyReportOid {
     pub commit_oid: GitOid,
     pub digest: Option<B3Digest>,
     pub status: CommitmentStatus,
+    /// Sorted unique unrecognized `bolt-*` algorithm tokens present alongside the target commit's
+    /// headers (reported separately from `status`, `#12`).
     pub unknown_companion_algorithms: Vec<String>,
     pub ancestry: AncestryCoverageOid,
     pub submodules: SubmoduleCoverage,
     pub carrying_commits: usize,
     pub plain_commits: usize,
-    pub tip_carries_lines: bool,
-    pub shallow_boundary_hit: bool,
-}
-
-fn require_verified_fields(commit_oid: GitOid, status: &CommitmentStatus, digest: Option<B3Digest>) -> Result<B3Digest, String> {
-    let hex = commit_oid.to_hex();
-    let why = match status {
-        CommitmentStatus::Verified => {
-            return digest.ok_or_else(|| "commit verified without computed digest (call with need_tip_digest = true)".to_string());
-        }
-        CommitmentStatus::Absent => format!("commit {hex} has no BLAKE3 commitment"),
-        CommitmentStatus::Stale => format!("commit {hex} has stale BLAKE3 headers"),
-        CommitmentStatus::Unsupported { algorithms } => format!("commit {hex} carries only unsupported bolt algorithm(s): {}", algorithms.join(", ")),
-        CommitmentStatus::Malformed { message } => format!("verification of {hex} encountered malformed data: {message}"),
-        CommitmentStatus::DigestMismatch { message } => format!("commit {hex} failed BLAKE3 digest verification: {message}"),
-    };
-    Err(format!("{why} (status: {})", status.kind_name()))
 }
 
 impl VerifyReportOid {
-    pub fn require_verified(&self) -> Result<B3Digest, String> {
-        require_verified_fields(self.commit_oid, &self.status, self.digest)
+    /// Whether the target commit verified cleanly (`status == CommitmentStatus::Verified`).
+    pub fn tip_carries_lines(&self) -> bool {
+        self.status == CommitmentStatus::Verified
     }
-}
 
-#[derive(Clone, Debug)]
-pub struct VerifyReport {
-    pub commit_oid: Oid,
-    pub digest: Option<B3Digest>,
-    pub status: CommitmentStatus,
-    /// Sorted unique unrecognized `bolt-*` algorithm tokens present alongside the target commit's
-    /// headers (reported separately from `status`, `#12`).
-    pub unknown_companion_algorithms: Vec<String>,
-    pub ancestry: AncestryCoverage,
-    pub submodules: SubmoduleCoverage,
-    pub carrying_commits: usize,
-    pub plain_commits: usize,
-    pub tip_carries_lines: bool,
-    pub shallow_boundary_hit: bool,
-}
-
-impl TryFrom<VerifyReportOid> for VerifyReport {
-    type Error = String;
-
-    fn try_from(r: VerifyReportOid) -> Result<Self, Self::Error> {
-        let commit_oid = r.commit_oid.as_sha1()?;
-        let ancestry = match r.ancestry {
-            AncestryCoverageOid::CompleteToRoots => AncestryCoverage::CompleteToRoots,
-            AncestryCoverageOid::ShallowBoundary { grafts } => {
-                let sha1_grafts = grafts.into_iter().map(GitOid::as_sha1).collect::<Result<Vec<_>, _>>()?;
-                AncestryCoverage::ShallowBoundary { grafts: sha1_grafts }
-            }
-        };
-        Ok(Self {
-            commit_oid,
-            digest: r.digest,
-            status: r.status,
-            unknown_companion_algorithms: r.unknown_companion_algorithms,
-            ancestry,
-            submodules: r.submodules,
-            carrying_commits: r.carrying_commits,
-            plain_commits: r.plain_commits,
-            tip_carries_lines: r.tip_carries_lines,
-            shallow_boundary_hit: r.shallow_boundary_hit,
-        })
+    /// Whether ancestry verification stopped at one or more `.git/shallow` graft commits.
+    pub fn shallow_boundary_hit(&self) -> bool {
+        matches!(self.ancestry, AncestryCoverageOid::ShallowBoundary { .. })
     }
-}
 
-impl From<&VerifyReport> for VerifyReportOid {
-    fn from(r: &VerifyReport) -> Self {
-        let ancestry = match &r.ancestry {
-            AncestryCoverage::CompleteToRoots => AncestryCoverageOid::CompleteToRoots,
-            AncestryCoverage::ShallowBoundary { grafts } => AncestryCoverageOid::ShallowBoundary { grafts: grafts.iter().copied().map(GitOid::Sha1).collect() },
-        };
-        Self {
-            commit_oid: GitOid::Sha1(r.commit_oid),
-            digest: r.digest,
-            status: r.status.clone(),
-            unknown_companion_algorithms: r.unknown_companion_algorithms.clone(),
-            ancestry,
-            submodules: r.submodules,
-            carrying_commits: r.carrying_commits,
-            plain_commits: r.plain_commits,
-            tip_carries_lines: r.tip_carries_lines,
-            shallow_boundary_hit: r.shallow_boundary_hit,
-        }
-    }
-}
-
-impl VerifyReport {
     /// Require a verified stamp of either generation. Return its historical H1 ID,
-    /// or a descriptive rejection explaining
-    /// the exact [`CommitmentStatus`] without re-running verification (`#12`).
+    /// or a descriptive rejection explaining the exact [`CommitmentStatus`].
     pub fn require_verified(&self) -> Result<B3Digest, String> {
-        require_verified_fields(GitOid::Sha1(self.commit_oid), &self.status, self.digest)
+        let hex = self.commit_oid.to_hex();
+        let why = match &self.status {
+            CommitmentStatus::Verified => {
+                return self.digest.ok_or_else(|| "commit verified without computed digest (call with need_tip_digest = true)".to_string());
+            }
+            CommitmentStatus::Absent => format!("commit {hex} has no BLAKE3 commitment"),
+            CommitmentStatus::Stale => format!("commit {hex} has stale BLAKE3 headers"),
+            CommitmentStatus::Unsupported { algorithms } => format!("commit {hex} carries only unsupported bolt algorithm(s): {}", algorithms.join(", ")),
+            CommitmentStatus::Malformed { message } => format!("verification of {hex} encountered malformed data: {message}"),
+            CommitmentStatus::DigestMismatch { message } => format!("commit {hex} failed BLAKE3 digest verification: {message}"),
+        };
+        Err(format!("{why} (status: {})", self.status.kind_name()))
     }
 }
 
@@ -232,7 +158,7 @@ impl VerifiedCommitInfo {
         if !self.closed || self.reachable_grafts.is_some() || !self.unknown_companion_algorithms.is_empty() || self.tip_submodules.verified_submodules != 0 {
             return None;
         }
-        let n = self.tip_submodules.legacy_sha1_gitlinks;
+        let n = self.tip_submodules.legacy_gitlinks;
         let a = self.tip_submodules.asserted_blake3_gitlinks;
         let h3 = self.links.digest?;
         match self.status {
@@ -244,7 +170,7 @@ impl VerifiedCommitInfo {
                 if submodules.verified_submodules != 0 {
                     return None;
                 }
-                Some(Fact::Named(digest, h3, submodules.legacy_sha1_gitlinks, submodules.asserted_blake3_gitlinks, claims_id))
+                Some(Fact::Named(digest, h3, submodules.legacy_gitlinks, submodules.asserted_blake3_gitlinks, claims_id))
             }
             CommitmentStatus::Verified if self.links.legacy_verified && a == 0 => Some(Fact::Carrying(digest, h3, n, claims_id)),
             _ => None,
@@ -259,8 +185,8 @@ impl VerifiedCommitInfo {
             ClosedStamp::Legacy => (true, false),
             ClosedStamp::Named => (false, true),
         };
-        let v3_cov = SubmoduleCoverage { legacy_sha1_gitlinks: n, asserted_blake3_gitlinks: asserted, verified_submodules: 0 };
-        let h1_cov = SubmoduleCoverage { legacy_sha1_gitlinks: n.saturating_add(asserted), asserted_blake3_gitlinks: 0, verified_submodules: 0 };
+        let v3_cov = SubmoduleCoverage { legacy_gitlinks: n, asserted_blake3_gitlinks: asserted, verified_submodules: 0 };
+        let h1_cov = SubmoduleCoverage { legacy_gitlinks: n.saturating_add(asserted), asserted_blake3_gitlinks: 0, verified_submodules: 0 };
         Self {
             links: LinkReport {
                 digest: Some(h3),
@@ -280,7 +206,6 @@ impl VerifiedCommitInfo {
     }
 
     fn to_tip_report(&self, tip: GitOid, carrying_commits: usize, plain_commits: usize) -> VerifyReportOid {
-        let shallow_boundary_hit = self.reachable_grafts.is_some();
         let ancestry = match &self.reachable_grafts {
             Some(grafts) => AncestryCoverageOid::ShallowBoundary { grafts: grafts.iter().copied().collect() },
             None => AncestryCoverageOid::CompleteToRoots,
@@ -294,8 +219,6 @@ impl VerifiedCommitInfo {
             submodules: self.tip_submodules,
             carrying_commits,
             plain_commits,
-            tip_carries_lines: self.status == CommitmentStatus::Verified,
-            shallow_boundary_hit,
         }
     }
 }
@@ -355,13 +278,14 @@ impl VerifySession {
         self.cache
     }
 
-    /// Bind the session to `repo`'s `(common_dir, object_format, effective_shallow_oids)` snapshot;
-    /// invalidate cached state
-    /// if a caller reuses the session across a different repository or mutated shallow grafts.
+    /// Bind the session to `repo`'s `(common_dir, object_format, shallow)` snapshot;
+    /// invalidate cached state if a caller reuses the session across a different repository
+    /// or mutated shallow grafts.
     fn bind_repo(&mut self, repo: &GitRepo) {
-        let shallow = repo.effective_shallow_oids();
         match &self.binding {
-            RepoBinding::Bound { common_dir, format, shallow: prev } if common_dir == &repo.common_dir && *format == repo.object_format && prev == &shallow => {
+            RepoBinding::Bound { common_dir, format, shallow: prev }
+                if common_dir == &repo.common_dir && *format == repo.object_format && prev == &repo.shallow =>
+            {
                 return;
             }
             RepoBinding::Bound { common_dir, format, .. } if common_dir == &repo.common_dir && *format == repo.object_format => {
@@ -376,7 +300,7 @@ impl VerifySession {
             RepoBinding::Bound { .. } => self.cache = DigestCache::memory_only(),
             RepoBinding::Unbound => {}
         }
-        self.binding = RepoBinding::Bound { common_dir: repo.common_dir.clone(), format: repo.object_format, shallow };
+        self.binding = RepoBinding::Bound { common_dir: repo.common_dir.clone(), format: repo.object_format, shallow: repo.shallow.clone() };
     }
 
     /// Count distinct carrying commits whose BLAKE3 headers passed verification in this session.
@@ -433,8 +357,6 @@ impl WalkScratch {
             submodules: SubmoduleCoverage::default(),
             carrying_commits: self.carrying_commits,
             plain_commits: self.plain_commits,
-            tip_carries_lines: false,
-            shallow_boundary_hit: false,
         }
     }
 }
@@ -448,29 +370,25 @@ fn finalize_tip_report(
 ) -> Result<VerifyReportOid, StoreError> {
     let tip = report.commit_oid;
     let tip_digest = match scratch.get(cache, &tip).map(CommitMemo::value) {
-        Some(Value::Known(d)) if need_tip_digest || expected_digest.is_some() || report.tip_carries_lines => Some(d),
+        Some(Value::Known(d)) if need_tip_digest || expected_digest.is_some() || report.tip_carries_lines() => Some(d),
         _ => None,
     };
     if expected_digest.is_some() && tip_digest.is_none() {
         return Err(StoreError::missing_msg("cannot verify a pinned digest across a shallow boundary"));
     }
 
-    let (status, tip_carries_lines) = match (expected_digest, tip_digest.as_ref()) {
+    let (status, _) = match (expected_digest, tip_digest.as_ref()) {
         (Some(exp), Some(actual)) if actual != exp => (
             CommitmentStatus::DigestMismatch {
                 message: format!("commit {} BLAKE3 digest mismatch: expected {}, got {}", tip.to_hex(), to_hex(exp), to_hex(actual)),
             },
             false,
         ),
-        _ => {
-            let carries = report.status == CommitmentStatus::Verified;
-            (report.status, carries)
-        }
+        _ => (report.status, true),
     };
 
     report.digest = tip_digest;
     report.status = status;
-    report.tip_carries_lines = tip_carries_lines;
     Ok(report)
 }
 
@@ -534,20 +452,6 @@ pub fn inspect_commit_chain_oid(
     inspect_commit_chain_in_session_oid(repo, ctx, tip, expected_digest, need_tip_digest, &mut session)
 }
 
-/// Inspect `tip` (SHA-1 1.x compatibility API; fails closed on SHA-256 repositories).
-pub fn inspect_commit_chain(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    tip: &Oid,
-    expected_digest: Option<&B3Digest>,
-    allow_shallow: bool,
-    need_tip_digest: bool,
-) -> Result<VerifyReport, StoreError> {
-    repo.require_sha1("inspect_commit_chain").map_err(StoreError::failed)?;
-    let rep = inspect_commit_chain_oid(repo, ctx, &GitOid::Sha1(*tip), expected_digest, allow_shallow, need_tip_digest)?;
-    VerifyReport::try_from(rep).map_err(StoreError::failed)
-}
-
 /// Format-aware inspection of `tip` using a shared [`VerifySession`] (`Sha1` or `Sha256`).
 pub fn inspect_commit_chain_in_session_oid(
     repo: &mut GitRepo,
@@ -559,20 +463,6 @@ pub fn inspect_commit_chain_in_session_oid(
 ) -> Result<VerifyReportOid, StoreError> {
     session.bind_repo(repo);
     inspect_tip(repo, ctx, tip, expected_digest, need_tip_digest, &mut session.cache, session.allow_shallow)
-}
-
-/// Inspect `tip` using a shared [`VerifySession`] (SHA-1 1.x compatibility API; fails closed on SHA-256).
-pub fn inspect_commit_chain_in_session(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    tip: &Oid,
-    expected_digest: Option<&B3Digest>,
-    need_tip_digest: bool,
-    session: &mut VerifySession,
-) -> Result<VerifyReport, StoreError> {
-    repo.require_sha1("inspect_commit_chain_in_session").map_err(StoreError::failed)?;
-    let rep = inspect_commit_chain_in_session_oid(repo, ctx, &GitOid::Sha1(*tip), expected_digest, need_tip_digest, session)?;
-    VerifyReport::try_from(rep).map_err(StoreError::failed)
 }
 
 fn header_mismatch(what: impl std::fmt::Display, oid: &GitOid, expected: &B3Digest, computed: &B3Digest) -> ChainError {
@@ -608,7 +498,7 @@ pub(super) fn verify_commit_v3_with_pin(
 ) -> Result<H3Digest, ChainError> {
     let mut session = VerifySession::new(allow_shallow);
     let report = verify_commit_chain_in_session_oid(repo, ctx, oid, historical_pin, true, &mut session)?;
-    if report.shallow_boundary_hit {
+    if report.shallow_boundary_hit() {
         return Err(ChainError::shallow_boundary(format!("shallow boundary hit while computing H3 for {}", oid.to_hex())));
     }
     session
@@ -676,7 +566,7 @@ fn verify_submodules_for_commit(
                 }
             } else {
                 let sub_rep = verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, Some(&expected_bytes), allow_shallow, true)?;
-                if !sub_rep.shallow_boundary_hit {
+                if !sub_rep.shallow_boundary_hit() {
                     verified_now = checked_add_cov(verified_now, 1)?;
                 }
             }
@@ -718,23 +608,6 @@ pub fn verify_link_submodules_oid(
     }
 }
 
-/// Independently verify locally checked-out submodule repositories (SHA-1 1.x compatibility API).
-pub fn verify_checked_out_submodules(repo: &mut GitRepo, ctx: &ContextKeys, report: &mut VerifyReport) -> Result<(), ChainError> {
-    verify_checked_out_submodules_with_options(repo, ctx, report, true)
-}
-
-/// Independently verify locally checked-out submodule repositories with explicit `allow_shallow` (SHA-1 1.x compatibility API).
-pub fn verify_checked_out_submodules_with_options(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    report: &mut VerifyReport,
-    allow_shallow: bool,
-) -> Result<(), ChainError> {
-    repo.require_sha1_with("verify_checked_out_submodules", "verify_checked_out_submodules_oid_with_options").map_err(ChainError::malformed)?;
-    report.submodules = verify_submodules_for_commit(repo, ctx, &GitOid::Sha1(report.commit_oid), report.submodules, allow_shallow, false)?;
-    Ok(())
-}
-
 /// Format-aware verification of every reachable carrying commit's BLAKE3 chain (`Sha1` or `Sha256`).
 pub fn verify_commit_chain_oid(
     repo: &mut GitRepo,
@@ -746,20 +619,6 @@ pub fn verify_commit_chain_oid(
 ) -> Result<VerifyReportOid, ChainError> {
     let mut session = VerifySession::new(allow_shallow);
     verify_commit_chain_in_session_oid(repo, ctx, tip, expected_digest, need_tip_digest, &mut session)
-}
-
-/// Verify every reachable carrying commit's BLAKE3 tree and parent chain (SHA-1 1.x compatibility API; fails closed on SHA-256).
-pub fn verify_commit_chain(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    tip: &Oid,
-    expected_digest: Option<&B3Digest>,
-    allow_shallow: bool,
-    need_tip_digest: bool,
-) -> Result<VerifyReport, ChainError> {
-    repo.require_sha1("verify_commit_chain").map_err(ChainError::malformed)?;
-    let rep = verify_commit_chain_oid(repo, ctx, &GitOid::Sha1(*tip), expected_digest, allow_shallow, need_tip_digest)?;
-    VerifyReport::try_from(rep).map_err(ChainError::malformed)
 }
 
 /// Format-aware verification of `tip` using a shared [`VerifySession`] (`Sha1` or `Sha256`).
@@ -799,18 +658,4 @@ pub(crate) fn verify_ref_commit_in_session(
         return Err(BoltError::stated_digest(format!("ref {safe_ref}: pinned {} could not be verified", to_hex(expected))));
     }
     Ok(report)
-}
-
-/// Verify `tip` using a shared [`VerifySession`] (SHA-1 1.x compatibility API; fails closed on SHA-256).
-pub fn verify_commit_chain_in_session(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    tip: &Oid,
-    expected_digest: Option<&B3Digest>,
-    need_tip_digest: bool,
-    session: &mut VerifySession,
-) -> Result<VerifyReport, ChainError> {
-    repo.require_sha1("verify_commit_chain_in_session").map_err(ChainError::malformed)?;
-    let rep = verify_commit_chain_in_session_oid(repo, ctx, &GitOid::Sha1(*tip), expected_digest, need_tip_digest, session)?;
-    VerifyReport::try_from(rep).map_err(ChainError::malformed)
 }

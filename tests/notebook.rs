@@ -468,3 +468,57 @@ fn doctor_repair_set_aside_conflicts_preserves_evidence_watches_and_resumes_work
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[test]
+fn scan_preserves_exit_3_and_exit_2_on_untouched_sibling_shard_and_cross_kind_mismatch() {
+    let root = temp_dir("scan-untouched-shard");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    let nb = root.join("notebook");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &home, &["init", "-b", "main"]);
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git_ok(&repo, &home, &["add", "a.txt"]);
+    git_ok(&repo, &home, &["commit", "-m", "init"]);
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_BOLT_NOTEBOOK", &nb)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run(&["scan"]).status.success());
+    // Pick a shard prefix that does NOT exist yet so `merge_and_save_locked` does not touch it.
+    let untouched = (0u8..=255).map(|b| (b, nb.join(format!("{b:02x}.tsv")))).find(|(_, p)| !p.exists()).expect("empty shard prefix must exist");
+
+    // 1. Damaged untouched sibling shard -> scan must exit 3 (OwnFiles), NOT exit 1!
+    fs::write(&untouched.1, "# git-bolt-notebook-v1\nbroken-line\n").unwrap();
+    let out3 = run(&["scan"]);
+    assert_eq!(out3.status.code(), Some(3), "damaged untouched shard must exit 3: {}", String::from_utf8_lossy(&out3.stderr));
+
+    // 2. Conflicting untouched sibling shard -> scan must exit 2 (TwoRecords), NOT exit 1!
+    let oid = format!("{:02x}{}", untouched.0, "ab".repeat(19));
+    fs::write(&untouched.1, format!("# git-bolt-notebook-v1\nblob\t{oid}\t{}\nblob\t{oid}\t{}\n", "11".repeat(32), "22".repeat(32))).unwrap();
+    let out2 = run(&["scan"]);
+    assert_eq!(out2.status.code(), Some(2), "conflicting untouched shard must exit 2: {}", String::from_utf8_lossy(&out2.stderr));
+
+    // 3. Cross-kind RecordMismatch displays both recorded kind and observed kind.
+    let mut mem = git_bolt::notebook::Notebook::default();
+    let test_oid = git_bolt::git::GitOid::Sha1([0x42; 20]);
+    mem.merge_observations(&[(git_bolt::git::ObjKind::Blob, test_oid, [0x11; 32])]).unwrap();
+    let err = mem.merge_observations(&[(git_bolt::git::ObjKind::Commit, test_oid, [0x22; 32])]).unwrap_err();
+    assert_eq!(err.kind(), git_bolt::error::FailureKind::NotebookRecord);
+    assert!(
+        err.message().contains("recorded a blob") && err.message().contains("these bytes are a commit"),
+        "cross-kind RecordMismatch must name both kinds: {}",
+        err.message()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

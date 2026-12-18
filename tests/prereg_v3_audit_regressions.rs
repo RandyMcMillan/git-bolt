@@ -2,10 +2,10 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::canonical::{ContextKeys, H3Digest};
-use git_bolt::chain::{ChainErrorKind, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit_oid_typed, insert_link_record};
+use git_bolt::chain::{ChainErrorKind, H3GitlinkMap, LinkRecord, add_blake3_headers_to_commit, insert_link_record};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, StoreErrorKind, resolve_real_git};
 use git_bolt::hex::{extract_blake3_pin_from_refname, to_hex};
-use git_bolt::hooks::{coverage_report_verbose, parse_ref_transaction_lines};
+use git_bolt::hooks::{coverage_report, parse_ref_transaction_lines};
 use git_bolt::pins::{parse_workflow_file, validate_remote_spec};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -140,7 +140,7 @@ fn p1_restamp_legacy_gitlink_behind_frontier_hex_v3_case_and_bodyless() {
 
     // 2. Bodyless commit without trailing LF at EOF must fail cleanly (not emit unterminated record).
     let tree_id = GitOid::Sha1([0x11; 20]);
-    let rec = LinkRecord::new((tree_id, H3Digest::from_bytes([0x22; 32])), vec![], H3GitlinkMap::new()).unwrap();
+    let rec = LinkRecord::new((tree_id, H3Digest::from_hex(&"22".repeat(32)).unwrap()), vec![], H3GitlinkMap::new()).unwrap();
     let bodyless_no_lf = format!("tree {}\nauthor A <a@e> 1 +0000\ncommitter A <a@e> 1 +0000", tree_id.to_hex());
     let err = insert_link_record(bodyless_no_lf.as_bytes(), &rec).unwrap_err();
     assert_eq!(err.kind, ChainErrorKind::Incomplete, "unexpected error: {err:?}");
@@ -215,8 +215,8 @@ fn p1_restamp_legacy_gitlink_behind_frontier_hex_v3_case_and_bodyless() {
     let legacy_oid = super_repo.hash_object_write_oid(ObjKind::Commit, legacy_raw.as_bytes()).unwrap();
 
     // Re-stamping `legacy_oid` while the frontier checkpoint is warm MUST succeed cleanly!
-    let v3_oid = add_blake3_headers_to_commit_oid_typed(&mut super_repo, &legacy_oid)
-        .expect("re-stamping legacy bolt-gitlink commit behind frontier checkpoint must succeed");
+    let v3_oid =
+        add_blake3_headers_to_commit(&mut super_repo, &legacy_oid).expect("re-stamping legacy bolt-gitlink commit behind frontier checkpoint must succeed");
     assert_ne!(v3_oid, legacy_oid);
     let (_, v3_raw) = super_repo.read_object_oid(&v3_oid).unwrap();
     let v3_text = String::from_utf8(v3_raw).unwrap();
@@ -242,7 +242,7 @@ fn p4_scan_enforces_bolt_anchors_post_rewrite_guards_and_doctor_notebook_parity(
     // Non-UTF-8 symbolic target in reference-transaction lines.
     let mut raw_tx = b"ref:refs/heads/old-\xff ref:refs/heads/new-\xfe HEAD\n".to_vec();
     raw_tx.extend_from_slice(b"0000000000000000000000000000000000000000 ref:refs/heads/branch-\xfd HEAD\n");
-    let parsed_tx = parse_ref_transaction_lines(&raw_tx).expect("non-UTF-8 symbolic target must parse");
+    let (parsed_tx, _) = parse_ref_transaction_lines(&raw_tx, None).expect("non-UTF-8 symbolic target must parse");
     assert_eq!(parsed_tx.len(), 2);
 
     git_ok(&repo_dir, &home, &["init", "-q", "-b", "main"]);
@@ -293,7 +293,7 @@ fn p4_scan_enforces_bolt_anchors_post_rewrite_guards_and_doctor_notebook_parity(
     // Coverage distinguishes incomplete v3 tip (copied record) from plain tip!
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
     let head_oid = repo.rev_parse_oid("HEAD").unwrap();
-    let stamped = add_blake3_headers_to_commit_oid_typed(&mut repo, &head_oid).unwrap();
+    let stamped = add_blake3_headers_to_commit(&mut repo, &head_oid).unwrap();
     let (_, stamped_raw) = repo.read_object_oid(&stamped).unwrap();
     let copied_line = String::from_utf8(stamped_raw).unwrap().lines().find(|l| l.starts_with("bolt-links ")).unwrap().to_owned();
     let empty_tree = repo.hash_object_write_oid(ObjKind::Tree, b"").unwrap();
@@ -303,7 +303,7 @@ fn p4_scan_enforces_bolt_anchors_post_rewrite_guards_and_doctor_notebook_parity(
     );
     let copied_oid = repo.hash_object_write_oid(ObjKind::Commit, copied_raw.as_bytes()).unwrap();
     git_ok(&repo_dir, &home, &["update-ref", "refs/heads/copied-v3", &copied_oid.to_hex()]);
-    let cov = coverage_report_verbose(&mut repo, true).unwrap();
+    let cov = coverage_report(&mut repo, true, None).unwrap();
     assert!(cov.contains("incomplete v3 tip: refs/heads/copied-v3"), "coverage must label incomplete v3 tip distinctly: {cov}");
     assert!(cov.contains("plain tip: refs/heads/main"), "coverage must still label plain tip: {cov}");
 
@@ -414,7 +414,7 @@ fn p6_leading_dash_pin_cross_format_batch_and_gpg_config_precedence() {
     // Cross-format `read_object` on SHA-256 repo returns `StoreErrorKind::Failed`, NOT `Missing`.
     git_ok(&sha256_dir, &home, &["init", "-q", "--object-format=sha256", "-b", "main"]);
     let mut repo256 = GitRepo::open(Some(&sha256_dir)).unwrap();
-    let err = repo256.read_object(&[0x12; 20]).unwrap_err();
+    let err = repo256.read_object_oid(&GitOid::Sha1([0x12; 20])).unwrap_err();
     assert_eq!(err.kind, StoreErrorKind::Failed, "cross-format read must return Failed, not Missing: {err:?}");
 
     let _ = fs::remove_dir_all(&root);

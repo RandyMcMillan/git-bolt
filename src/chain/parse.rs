@@ -1,17 +1,22 @@
 //! Commit header parsing, `bolt-*` classification, and typed `ChainError`.
 
-use super::{GitlinkMap, GitlinkOidMap, HEADER_GITLINK_PREFIX, HEADER_PARENT_PREFIX, HEADER_TREE_PREFIX, LinkRecord, gitlinks_to_sha1_map, links};
+use super::{GitlinkOidMap, HEADER_GITLINK_PREFIX, HEADER_PARENT_PREFIX, HEADER_TREE_PREFIX, LinkRecord, links};
 use crate::canonical::{B3Digest, HEADER_ALGO_TOKEN, HeaderBlocks, split_header_body};
-use crate::git::{GitOid, ObjectFormat, Oid, StoreError, StoreErrorKind, parse_commit_tree_and_parents_oid};
+use crate::git::{GitOid, ObjectFormat, StoreError, StoreErrorKind, parse_commit_tree_and_parents_oid};
 use crate::hex::decode_lower_hex;
 use std::collections::BTreeSet;
 
 /// Format-aware commit classification (`Sha1` or `Sha256`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitClassOid {
-    Carrying { expected_tree: B3Digest, expected_parents: Vec<B3Digest>, gitlinks: GitlinkOidMap },
+    Carrying {
+        expected_tree: B3Digest,
+        expected_parents: Vec<B3Digest>,
+        gitlinks: GitlinkOidMap,
+    },
     Plain,
     Stale,
+    /// Commit carries only unrecognized `bolt-*` algorithm token(s) and no supported `blake3` headers.
     Unsupported,
 }
 
@@ -31,28 +36,6 @@ pub struct ParsedCommitOid {
     pub tree: GitOid,
     pub parents: Vec<GitOid>,
     pub class: CommitClassOid,
-    pub unknown_algorithms: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CommitClass {
-    Carrying {
-        expected_tree: B3Digest,
-        expected_parents: Vec<B3Digest>,
-        gitlinks: GitlinkMap,
-    },
-    Plain,
-    Stale,
-    /// Commit carries only unrecognized `bolt-*` algorithm token(s) and no supported `blake3` headers.
-    Unsupported,
-}
-
-#[derive(Clone, Debug)]
-pub struct ParsedCommit {
-    pub raw: Vec<u8>,
-    pub tree: Oid,
-    pub parents: Vec<Oid>,
-    pub class: CommitClass,
     /// Sorted unique unrecognized `bolt-*` algorithm tokens found in this commit's headers.
     pub unknown_algorithms: Vec<String>,
 }
@@ -343,21 +326,4 @@ pub fn parse_commit_links_oid(raw: Vec<u8>, fmt: ObjectFormat) -> Result<(Parsed
 /// Use [`parse_commit_links_oid`] when inspecting a new or mixed commit.
 pub fn parse_commit_oid(raw: Vec<u8>, fmt: ObjectFormat) -> Result<ParsedCommitOid, ChainError> {
     parse_historical(raw, fmt)
-}
-
-/// Parse a raw SHA-1 commit object's `tree`, `parent`, `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers (1.x compatibility API).
-pub fn parse_commit(raw: Vec<u8>) -> Result<ParsedCommit, ChainError> {
-    let p = parse_commit_oid(raw, ObjectFormat::Sha1)?;
-    let tree = p.tree.as_sha1().map_err(ChainError::malformed)?;
-    let parents = p.parents.into_iter().map(|o| o.as_sha1().map_err(ChainError::malformed)).collect::<Result<Vec<_>, _>>()?;
-    let class = match p.class {
-        CommitClassOid::Carrying { expected_tree, expected_parents, gitlinks } => {
-            let gl = gitlinks_to_sha1_map(&gitlinks).map_err(ChainError::malformed)?;
-            CommitClass::Carrying { expected_tree, expected_parents, gitlinks: gl }
-        }
-        CommitClassOid::Plain => CommitClass::Plain,
-        CommitClassOid::Stale => CommitClass::Stale,
-        CommitClassOid::Unsupported => CommitClass::Unsupported,
-    };
-    Ok(ParsedCommit { raw: p.raw, tree, parents, class, unknown_algorithms: p.unknown_algorithms })
 }

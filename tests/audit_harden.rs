@@ -111,11 +111,12 @@ fn plain_tip_over_tampered_carrying_ancestor_is_rejected_on_local_branch() {
     let plain_b = git_raw_stdin(&dir, &["hash-object", "-w", "-t", "commit", "--stdin"], plain_b_raw.as_bytes());
 
     let mut repo = GitRepo::open(Some(&dir)).unwrap();
-    let plain_b_oid = GitOid::from_hex(&plain_b, repo.object_format).unwrap().as_sha1().unwrap();
-    let updates = [RefUpdate { refname: "refs/heads/smuggled".into(), target: RefTarget::Object(plain_b_oid) }];
+    let plain_b_oid = GitOid::from_hex(&plain_b, repo.object_format).unwrap();
+    let updates = [RefUpdate { refname: "refs/heads/smuggled".into(), old_target: RefTarget::Delete, target: RefTarget::Object(plain_b_oid) }];
 
     let err = verify_ref_batch(&mut repo, &updates).expect_err("plain tip over forged carrying ancestor MUST be rejected on local branch");
-    assert!(err.contains("mismatch") || err.contains("bolt-tree") || err.contains("digest"), "expected BLAKE3 mismatch error, got: {err}");
+    let msg = err.message();
+    assert!(msg.contains("mismatch") || msg.contains("bolt-tree") || msg.contains("digest"), "expected BLAKE3 mismatch error, got: {err}");
     let _ = fs::remove_dir_all(&dir);
 }
 

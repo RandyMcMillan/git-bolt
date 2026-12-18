@@ -7,8 +7,8 @@ use super::copies::Copies;
 use super::{Fact, FileFingerprint, LooseBudget, MAX_PACKS, ObjectIndex, PackIdentity, PackInfo, Reader, StoreFiles, index_path, is_real_dir, put_u32_count};
 use super::{MAX_LOOSE_SCAN, loose_path};
 use crate::canonical::{B3Digest, hash_with_context_key};
+use crate::fsutil::{atomic_write_new_file, ensure_private_dir, read_bounded_regular_bytes_opt};
 use crate::git::{GitOid, GitRepo, ObjectFormat};
-use crate::notebook::{atomic_write_new_file, ensure_private_dir, read_bounded_regular_bytes_opt};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -660,6 +660,12 @@ impl Frontier {
         true
     }
 
+    fn seal_still_valid(&self) -> bool {
+        self.seal.loose.len() <= MAX_LOOSE
+            && self.seal.loose.len() <= self.budget.retain
+            && store(&self.common, self.fmt, self.budget).is_some_and(|files| self.seal.still_same(&self.common, &files))
+    }
+
     pub(super) fn publish(mut self, book: Option<Mark>, facts: impl Iterator<Item = (GitOid, Fact)>, claim_sets: Vec<Vec<SealedClaim>>) -> Option<()> {
         // Storage-only operations may consume a marked generation, but
         // must not extend it with unobserved facts or discard its receipt.
@@ -669,11 +675,8 @@ impl Frontier {
         if matches!(self.sources, Sources::Uncovered) {
             return None;
         }
-        drop(self.sources);
-        if self.seal.loose.len() > MAX_LOOSE
-            || self.seal.loose.len() > self.budget.retain
-            || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?)
-        {
+        self.sources = Sources::Uncovered;
+        if !self.seal_still_valid() {
             return None;
         }
         // Claim sets only grow monotonically within a frontier generation so existing
@@ -709,12 +712,10 @@ impl Frontier {
         }
         let mut claims_buf = Vec::new();
         encode_claim_sets(&self.claim_sets, &mut claims_buf)?;
-        // Upper bound on catalog bytes after extend (<= HOT * 128 B hot rows + 4 * 43 B runs + 8 B headers).
-        const MAX_CATALOG_BYTES: u64 = 16 * 1024;
-        if (prefix.len() as u64) + MAX_CATALOG_BYTES + (claims_buf.len() as u64) + 32 > MAX_MANIFEST {
+        if (prefix.len() as u64) + Catalog::MAX_ENCODED_BYTES + (claims_buf.len() as u64) + 32 > MAX_MANIFEST {
             return None;
         }
-        if !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?) {
+        if !self.seal_still_valid() {
             return None;
         }
         let dir = self.common.join("bolt-frontier");
@@ -728,11 +729,7 @@ impl Frontier {
         buf.extend_from_slice(&claims_buf);
         let checksum = hash_with_context_key(CONTEXT, &buf);
         buf.extend_from_slice(&checksum);
-        if buf.len() as u64 > MAX_MANIFEST
-            || self.seal.loose.len() > MAX_LOOSE
-            || self.seal.loose.len() > self.budget.retain
-            || !self.seal.still_same(&self.common, &store(&self.common, self.fmt, self.budget)?)
-        {
+        if buf.len() as u64 > MAX_MANIFEST || !self.seal_still_valid() {
             return None;
         }
         atomic_write_new_file(&dir.join("manifest"), false, |w| w.write_all(&buf).map_err(|e| e.to_string())).ok()
