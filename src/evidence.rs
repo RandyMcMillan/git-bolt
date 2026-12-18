@@ -1628,8 +1628,11 @@ mod tests {
         let link_dir = tmp.path().join("evidence");
         symlink(&real_dir, &link_dir).unwrap();
 
-        assert!(EvidenceIndex::load(&link_dir).unwrap_err().contains("symlink"));
-        assert!(matches!(save_object_bytes(&link_dir, GitOid::Sha1([1; 20]), ObjKind::Blob, b"x"), Err(SaveError::Io(m)) if m.contains("symlink")));
+        // Each refusal is matched by its own words: the paths in these messages sit under the temp
+        // dir, so a bare "symlink" would also match a TMPDIR that happens to contain the word.
+        assert!(EvidenceIndex::load(&link_dir).unwrap_err().starts_with("refusing to read symlinked evidence dir "));
+        assert!(matches!(save_object_bytes(&link_dir, GitOid::Sha1([1; 20]), ObjKind::Blob, b"x"),
+            Err(SaveError::Io(m)) if m.starts_with("refusing to read or overwrite symlinked path ")));
 
         // Symlinked recognized entry inside a real evidence directory must be refused by load().
         let target = tmp.path().join("target");
@@ -1637,7 +1640,7 @@ mod tests {
         let oid = GitOid::Sha1([0x33; 20]);
         let b3 = raw_b3_hash(b"abc");
         symlink(&target, real_dir.join(object_filename(oid, ObjKind::Blob, &b3))).unwrap();
-        assert!(EvidenceIndex::load(&real_dir).unwrap_err().contains("symlink"));
+        assert!(EvidenceIndex::load(&real_dir).unwrap_err().starts_with("refusing symlinked evidence entry "));
 
         let link_file = tmp.path().join("link_file");
         symlink(&target, &link_file).unwrap();
@@ -1645,8 +1648,54 @@ mod tests {
         assert!(
             prove_files_with(&stub, ObjectFormat::Sha1, (ObjKind::Blob, &link_file, saved_loc(&link_file)), (ObjKind::Blob, &target, saved_loc(&target)))
                 .unwrap_err()
-                .contains("symlink")
+                .starts_with("refusing to read symlinked evidence object ")
         );
+    }
+
+    #[test]
+    fn proof_needs_the_bytes_git_hashed_to_be_the_bytes_inspected() {
+        // The files stay as they were, so the re-inspection after hashing passes: only the check of
+        // the hashed stream against the first inspection stands between this and a proof.
+        let tmp = TempDirGuard::create("ev-stream").unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"bravo").unwrap();
+        let oid = GitOid::Sha1([0x42; 20]);
+
+        let a_path = a.clone();
+        let other_digest = StubHasher::new(move |_, _, p, len, raw_blake3| {
+            Ok(HashOutcome::Id { oid, len, raw_blake3: if p == a_path { raw_b3_hash(b"other") } else { raw_blake3 } })
+        });
+        let err = prove_files_with(&other_digest, ObjectFormat::Sha1, (ObjKind::Blob, &a, saved_loc(&a)), (ObjKind::Blob, &b, saved_loc(&b))).unwrap_err();
+        assert_eq!(err, format!("evidence object {} changed while hashing", a.display()));
+
+        let b_path = b.clone();
+        let other_length =
+            StubHasher::new(move |_, _, p, len, raw_blake3| Ok(HashOutcome::Id { oid, len: if p == b_path { len + 1 } else { len }, raw_blake3 }));
+        let err = prove_files_with(&other_length, ObjectFormat::Sha1, (ObjKind::Blob, &a, saved_loc(&a)), (ObjKind::Blob, &b, saved_loc(&b))).unwrap_err();
+        assert_eq!(err, format!("evidence object {} changed while hashing", b.display()));
+    }
+
+    #[test]
+    fn evidence_file_names_with_another_part_are_not_evidence() {
+        let tmp = TempDirGuard::create("ev-names").unwrap();
+        let ev = tmp.path().join("evidence");
+        let oid = GitOid::Sha1([0x5a; 20]);
+        let saved = save_object_bytes(&ev, oid, ObjKind::Blob, b"kept").unwrap().into_inner();
+        let name = saved.path.file_name().unwrap().to_str().unwrap().to_owned();
+        let watch = watch_filename(GitOid::Sha1([0x6b; 20]), &raw_b3_hash(b"note"));
+        assert!(matches!(parse_evidence_filename(&name), Some(ParsedEvidenceName::Object { .. })));
+        assert!(matches!(parse_evidence_filename(&watch), Some(ParsedEvidenceName::Watch { .. })));
+
+        // A copy a user or a tool left beside them, with one more part, names no evidence.
+        for extra in [format!("{name}-copy"), format!("{watch}-copy")] {
+            assert!(parse_evidence_filename(&extra).is_none(), "{extra}");
+            fs::write(ev.join(&extra), b"kept").unwrap();
+        }
+        let index = EvidenceIndex::load(&ev).unwrap();
+        assert_eq!(index.watched_oids().iter().copied().collect::<Vec<_>>(), vec![oid]);
+        assert_eq!(index.objects_for(&oid).len(), 1);
     }
 
     #[test]
