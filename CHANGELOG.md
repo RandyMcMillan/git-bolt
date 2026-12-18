@@ -2,6 +2,8 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## Unreleased
+
 ## 4.0.0 — 2026-12-18
 
 **100% wire-, tag-, `GBFR` v4 cache-, and Notebook-compatible with `v3.0.x`** — a
