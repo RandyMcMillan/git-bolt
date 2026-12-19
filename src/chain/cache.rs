@@ -319,19 +319,24 @@ impl DigestCache {
     }
 
     /// Return cached `(H1, H3)` digests for a commit ONLY when both are already complete
-    /// in memory (`Checked(Known, ..)` / `Cut`) or stored in the warm `GBFR` v4 frontier.
+    /// in memory (`Checked(Known, ..)` with no failure status / `Cut`) or stored in the warm
+    /// `GBFR` v4 frontier with zero open claims (`claims_id == 0`, recording `cuts_hit` so
+    /// multi-cut replay detection stays sound).
     pub(crate) fn cached_commit_ids(&mut self, oid: &GitOid) -> Option<(Option<B3Digest>, Option<H3Digest>)> {
         if let Some(m) = self.commits.get(oid) {
             match m {
-                CommitMemo::Checked(Value::Known(d), info) | CommitMemo::Cut(d, info) if info.links.digest.is_some() => {
+                CommitMemo::Checked(Value::Known(d), info) | CommitMemo::Cut(d, info) if info.links.digest.is_some() && !info.status.is_failure() => {
                     return Some((Some(*d), info.links.digest));
                 }
                 _ => {}
             }
         }
         match self.lookup(oid)? {
-            Fact::Plain(h1, h3, ..) | Fact::Carrying(h1, h3, ..) | Fact::Named(h1, h3, ..) => Some((Some(h1), Some(h3))),
-            Fact::Tree(..) | Fact::Blob(..) => None,
+            Fact::Plain(h1, h3, _, 0) | Fact::Carrying(h1, h3, _, 0) | Fact::Named(h1, h3, _, _, 0) => {
+                self.cuts_hit.insert(*oid);
+                Some((Some(h1), Some(h3)))
+            }
+            _ => None,
         }
     }
 
@@ -503,5 +508,42 @@ mod frontier_lean_conformance {
 
         let mut verify_cache = DigestCache::for_hook(&repo, Scope::Storage, true);
         assert_eq!(verify_cache.blob(&extra_oid), None, "un-replayed session must NOT seal facts into bolt-frontier");
+
+        // Regression test (v4.1.0-r2 audit): cached_commit_ids MUST record cuts_hit on claims_id == 0
+        // frontier commit hits and return None on claims_id != 0 hits so open claims cannot bypass replay!
+        let c2_raw = format!("tree {}\nparent {}\nauthor A <a@e> 2 +0000\ncommitter A <a@e> 2 +0000\n\nc2\n", tree_oid.to_hex(), commit_oid.to_hex());
+        let c2_oid = repo.hash_object_write_oid(ObjKind::Commit, c2_raw.as_bytes()).unwrap();
+        let _ = repo.run_output(["update-ref", "refs/heads/main", &c2_oid.to_hex()]).unwrap();
+        let _ = repo.run_output(["repack", "-adq"]).unwrap();
+
+        let h1_c1 = [0x11u8; 32];
+        let h3_c1 = H3Digest::from_bytes([0x22u8; 32]);
+        let h1_c2 = [0x33u8; 32];
+        let h3_c2 = H3Digest::from_bytes([0x44u8; 32]);
+        let open_claim = SealedClaim::Commit { id: commit_oid, carrier: c2_oid, is_gitlink: false, digest: H3Digest::from_bytes([0x99; 32]) };
+        let open_ev = Rc::new(Evidence::from_sealed(&[open_claim]).unwrap());
+
+        use super::super::LinkReport;
+        use super::super::verify::{CommitmentStatus, SubmoduleCoverage, VerifiedCommitInfo};
+        let mut pub_c = DigestCache::for_hook(&repo, Scope::Storage, true);
+        let mk_info = |h3: H3Digest, open: Option<Rc<Evidence>>| VerifiedCommitInfo {
+            links: LinkReport { digest: Some(h3), ..LinkReport::default() },
+            status: CommitmentStatus::Absent,
+            unknown_companion_algorithms: Vec::new(),
+            reachable_grafts: None,
+            tip_submodules: SubmoduleCoverage::default(),
+            closed: true,
+            open_claims: open,
+        };
+        pub_c.commits.insert(commit_oid, CommitMemo::Checked(Value::Known(h1_c1), mk_info(h3_c1, None)));
+        pub_c.commits.insert(c2_oid, CommitMemo::Checked(Value::Known(h1_c2), mk_info(h3_c2, Some(open_ev))));
+        pub_c.persist_stamp();
+
+        let mut r2_cache = DigestCache::for_hook(&repo, Scope::Storage, true);
+        // claims_id == 0 commit hits fast path AND records cuts_hit!
+        assert_eq!(r2_cache.cached_commit_ids(&commit_oid), Some((Some(h1_c1), Some(h3_c1))));
+        assert!(r2_cache.cuts_hit.contains(&commit_oid), "cached_commit_ids must insert claims_id==0 frontier hit into cuts_hit");
+        // claims_id != 0 commit MUST return None so update_index routes through load_cut!
+        assert_eq!(r2_cache.cached_commit_ids(&c2_oid), None, "cached_commit_ids must not bypass claims_id != 0 frontier hits");
     }
 }

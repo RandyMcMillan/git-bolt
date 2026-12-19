@@ -556,6 +556,24 @@ FRONTIER_CONTROLS = [
         "",
         "an_emptied_shard_gets_a_recovery_hint_and_doctor_fails",
     ),
+    (
+        "v41_r2_cached_commit_ids_checks_claims_and_cuts", "src/chain/cache.rs",
+        "        match self.lookup(oid)? {\n            Fact::Plain(h1, h3, _, 0) | Fact::Carrying(h1, h3, _, 0) | Fact::Named(h1, h3, _, _, 0) => {\n                self.cuts_hit.insert(*oid);\n                Some((Some(h1), Some(h3)))\n            }\n            _ => None,\n        }",
+        "        match self.lookup(oid)? {\n            Fact::Plain(h1, h3, ..) | Fact::Carrying(h1, h3, ..) | Fact::Named(h1, h3, ..) => Some((Some(h1), Some(h3))),\n            _ => None,\n        }",
+        "chain::cache::frontier_lean_conformance::blob_cut_records_cuts_hit_and_persist_stamp_skips_when_needs_replay",
+    ),
+    (
+        "v41_r2_reject_symref_to_or_from_index", "src/hooks/events.rs",
+        "        if crate::index::is_index_ref(&u.refname) {\n            if matches!(u.target, RefTarget::Symbolic(_)) {\n                return Err((BoltError::policy(format!(\"{} must be a direct ref and cannot be symbolic\", crate::index::INDEX_REF)), Vec::new()));\n            }\n            continue;\n        }",
+        "        if crate::index::is_index_ref(&u.refname) {\n            continue;\n        }",
+        "index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement",
+    ),
+    (
+        "v41_r2_hash_object_uses_no_filters", "src/index.rs",
+        "        .args([\"hash-object\", \"-w\", \"--no-filters\", \"--\"])",
+        "        .args([\"hash-object\", \"-w\", \"--\"])",
+        "index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement",
+    ),
 ]
 
 
@@ -569,7 +587,10 @@ def main():
         env["CARGO_TARGET_DIR"] = target_dir
         env["CARGO_PROFILE_TEST_OPT_LEVEL"] = "0"
 
-        base = subprocess.run(["cargo", "nextest", "run", "--locked", "--no-fail-fast"], cwd=work, env=env, capture_output=True, text=True)
+        base = subprocess.run(
+            ["cargo", "nextest", "run", "--locked", "--no-fail-fast"],
+            cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
         if base.returncode != 0:
             print("FAIL: clean baseline did not pass!", file=sys.stderr)
             print(base.stdout, file=sys.stderr)
@@ -580,7 +601,8 @@ def main():
         cases = [(*case, None) for case in CONTROLS] + FRONTIER_CONTROLS
         for name, rel_path, old, new, witness in cases:
             full = os.path.join(work, rel_path)
-            orig = open(full).read()
+            with open(full, "r", encoding="utf-8", newline="") as f:
+                orig = f.read()
             if orig.count(old) != 1:
                 print(f"FAIL: control {name}: pattern appeared {orig.count(old)} times in {rel_path}", file=sys.stderr)
                 return 1
@@ -588,7 +610,7 @@ def main():
             if witness:
                 if witness.startswith(("cache::", "evidence::", "index::", "chain::")):
                     command += ["--lib"]
-                elif name.startswith(("index_", "v41_is_index_ref")):
+                elif name.startswith(("index_", "v41_is_index_ref", "v41_r2_")):
                     command += ["--test", "index"]
                 elif name.startswith(("p7_", "ghsa_")):
                     command += ["--test", "prereg_v3_audit_regressions"]
@@ -605,11 +627,13 @@ def main():
                 else:
                     command += ["--test", "frontier"]
                 command += ["-E", f"test(={witness})"]
-            open(full, "w").write(orig.replace(old, new, 1))
+            with open(full, "w", encoding="utf-8", newline="") as f:
+                f.write(orig.replace(old, new, 1))
             try:
-                res = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
+                res = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
             finally:
-                open(full, "w").write(orig)
+                with open(full, "w", encoding="utf-8", newline="") as f:
+                    f.write(orig)
 
             if res.returncode == 0:
                 print(f"FAIL: planted fault {name} was NOT caught!", file=sys.stderr)

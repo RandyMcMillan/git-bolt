@@ -254,11 +254,11 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
     if updates.is_empty() {
         return Ok(());
     }
+    if !updates.iter().any(|u| u.target != u.old_target && !crate::index::is_index_ref(&u.refname) && matches!(u.target, RefTarget::Object(_))) {
+        return check_updates(repo, updates, MissingPolicy::Ignore, false, &mut VerifySession::new(true), print_warning).map_err(|(e, _)| e);
+    }
     let missing_policy = load_missing_policy(repo).map_err(BoltError::policy)?;
     let record_notebook = bolt_notebook_enabled(repo).map_err(BoltError::policy)?;
-    if !updates.iter().any(|u| u.target != u.old_target && matches!(u.target, RefTarget::Object(_))) {
-        return check_updates(repo, updates, missing_policy, false, &mut VerifySession::new(true), print_warning).map_err(|(e, _)| e);
-    }
     let nb_path = if record_notebook { Some(Notebook::default_path().map_err(BoltError::policy)?) } else { None };
     if let Some(path) = &nb_path {
         evidence::check_watched_in_repo(repo, path, false)?;
@@ -331,12 +331,26 @@ fn check_updates(
     let ctx = ContextKeys::new();
 
     for u in updates {
-        if u.old_target == u.target || crate::index::is_index_ref(&u.refname) {
+        if u.old_target == u.target {
+            continue;
+        }
+        if crate::index::is_index_ref(&u.refname) {
+            if matches!(u.target, RefTarget::Symbolic(_)) {
+                return Err((BoltError::policy(format!("{} must be a direct ref and cannot be symbolic", crate::index::INDEX_REF)), Vec::new()));
+            }
             continue;
         }
         let new_oid = match &u.target {
             RefTarget::Delete => continue,
-            RefTarget::Symbolic(_) => {
+            RefTarget::Symbolic(sym) => {
+                if sym == crate::index::INDEX_REF.as_bytes()
+                    || std::str::from_utf8(sym).ok().and_then(|s| repo.resolve_full_refname(s).ok().flatten()).is_some_and(|r| crate::index::is_index_ref(&r))
+                {
+                    return Err((
+                        BoltError::policy(format!("ref {} cannot symbolically target {}", sanitize_for_tty(&u.refname), crate::index::INDEX_REF)),
+                        Vec::new(),
+                    ));
+                }
                 if extract_blake3_pin_from_refname(&u.refname).map_err(|e| (BoltError::policy(e), Vec::new()))?.is_some() {
                     return Err((BoltError::policy(format!("pinned ref {} cannot target a symbolic ref", sanitize_for_tty(&u.refname))), Vec::new()));
                 }
@@ -439,9 +453,16 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), BoltError> {
     }
     let stdin_bytes = read_bounded_stdin(MAX_HOOK_STDIN_BYTES).map_err(BoltError::policy)?;
     let (updates, detected_fmt) = parse_ref_transaction_lines(&stdin_bytes, None).map_err(BoltError::policy)?;
-    let needs_repo = updates
-        .iter()
-        .any(|u| matches!(u.target, RefTarget::Object(_)) || (matches!(u.target, RefTarget::Symbolic(_)) && u.refname.contains(crate::hex::BLAKE3_PREFIX)));
+    let needs_repo = updates.iter().any(|u| {
+        (!crate::index::is_index_ref(&u.refname) && matches!(u.target, RefTarget::Object(_)))
+            || matches!(
+                &u.target,
+                RefTarget::Symbolic(sym)
+                    if u.refname.contains(crate::hex::BLAKE3_PREFIX)
+                        || sym == crate::index::INDEX_REF.as_bytes()
+                        || crate::index::is_index_ref(&u.refname)
+            )
+    });
     if !needs_repo {
         if detected_fmt.is_some()
             && let Ok(repo) = open_repo_for_hook()

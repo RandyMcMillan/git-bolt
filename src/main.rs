@@ -87,7 +87,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage: git bolt doctor [--json | --repair [--set-aside-conflicts]]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n\n--repair               Repair each Notebook file that does not load: copy it unchanged to `<file>.damaged-N`\n                       beside it, then rewrite it with every record that still parses. A file that cannot be\n                       read, or that holds a Git ID under two records, is reported and left as it is.\n--set-aside-conflicts  Requires --repair. For each Notebook file holding a Git ID under two records, copy\n                       the file unchanged into evidence/ and record watch notes for every conflicting Git ID,\n                       then rewrite the active file with all non-conflicting records so work can resume.\n                       Unreadable files are still refused unchanged.\n"
         }
         "evidence" => evidence::EVIDENCE_HELP,
-        "index" => {
+        "index" | "index update" | "index lookup" | "index fetch" => {
             "usage:\n  git bolt index update [--rebuild] [--json]\n  git bolt index lookup <8..=64-hex|blake3:hex|blake3-v3:hex> [--hint-only] [--allow-shallow] [--strict] [--json]\n  git bolt index fetch <remote-or-url> <64-hex|blake3:64-hex|blake3-v3:64-hex> [--into <ref>] [--strict] [--json]\n\nBuild, query, and fetch via an unobtrusive, deterministic 256-way sharded BLAKE3 -> Git commit index (`refs/bolt/index`, GBIX v1).\nThe index is strictly an untrusted lookup hint; `lookup` and `fetch` verify candidates against the requested 256-bit BLAKE3 digest.\n"
         }
         "check" => "usage: git bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n",
@@ -1360,10 +1360,6 @@ fn cmd_index(args: &[String]) -> CliResult {
         return Ok(());
     }
     let rest = &args[1..];
-    if matches!(args[0].as_str(), "update" | "lookup" | "fetch") && rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        print!("{}", subcommand_help("index").unwrap());
-        return Ok(());
-    }
     match args[0].as_str() {
         "update" => cmd_index_update(rest),
         "lookup" => cmd_index_lookup(rest),
@@ -1377,6 +1373,10 @@ fn cmd_index_update(args: &[String]) -> CliResult {
     let mut json = false;
     for arg in args {
         match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("index").unwrap());
+                return Ok(());
+            }
             "--rebuild" => opts.rebuild = true,
             "--json" => json = true,
             other => return Err(BoltError::policy(format!("unknown option for `index update`: {other}"))),
@@ -1416,6 +1416,10 @@ fn cmd_index_lookup(args: &[String]) -> CliResult {
     let mut query_raw: Option<&str> = None;
     for arg in args {
         match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("index").unwrap());
+                return Ok(());
+            }
             "--hint-only" => opts.hint_only = true,
             "--allow-shallow" => opts.allow_shallow = true,
             "--strict" => opts.strict = true,
@@ -1458,7 +1462,16 @@ fn cmd_index_fetch(args: &[String]) -> CliResult {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--into" => opts.into_ref = Some(next_value_arg(&mut it, "--into", "target refname").map_err(BoltError::policy)?.to_owned()),
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("index").unwrap());
+                return Ok(());
+            }
+            "--into" => {
+                if opts.into_ref.is_some() {
+                    return Err(BoltError::policy("--into specified more than once"));
+                }
+                opts.into_ref = Some(next_value_arg(&mut it, "--into", "target refname").map_err(BoltError::policy)?.to_owned());
+            }
             "--strict" => opts.strict = true,
             "--json" => json = true,
             other if other.starts_with('-') => return Err(BoltError::policy(format!("unknown option for `index fetch`: {other}"))),

@@ -223,6 +223,9 @@ pub fn format_links_human(links: &LinkReport) -> String {
 /// Verify all refs in a repository with explicit `allow_shallow` control, reusing one
 /// `VerifySession` across refs and capturing disagreeing objects into `sink` when provided.
 pub fn fsck_repo(repo: &mut GitRepo, allow_shallow: bool, sink: Option<&EvidenceSink>) -> Result<String, BoltError> {
+    if repo.head_symref().map_err(BoltError::policy)?.as_deref().is_some_and(crate::index::is_index_ref) {
+        return Err(BoltError::policy(format!("HEAD cannot symbolically target {}", crate::index::INDEX_REF)));
+    }
     let refs = repo.refs_with_detached_head(allow_shallow).map_err(BoltError::policy)?;
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo).map_err(BoltError::policy)?;
@@ -259,6 +262,9 @@ const DEFAULT_COVERAGE_PLAIN_LIMIT: usize = 10;
 /// Report how many ref tips carry BLAKE3 headers, printing all plain tips when `verbose` is true
 /// and capturing disagreeing objects into `sink` on stated-digest failures when provided.
 pub fn coverage_report(repo: &mut GitRepo, verbose: bool, sink: Option<&EvidenceSink>) -> Result<String, BoltError> {
+    if repo.head_symref().map_err(BoltError::policy)?.as_deref().is_some_and(crate::index::is_index_ref) {
+        return Err(BoltError::policy(format!("HEAD cannot symbolically target {}", crate::index::INDEX_REF)));
+    }
     let ctx = ContextKeys::new();
     let refs = repo.for_each_ref_oid(None).map_err(BoltError::policy)?;
     let missing_policy = load_missing_policy(repo).map_err(BoltError::policy)?;

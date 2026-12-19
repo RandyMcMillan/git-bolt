@@ -426,6 +426,10 @@ fn validate_target_ref(repo: &GitRepo, refname: &str) -> Result<(), BoltError> {
     if !refname.starts_with("refs/") || refname.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(BoltError::policy(format!("invalid --into ref {:?}: must be a full ref under refs/", sanitize_for_tty(refname))));
     }
+    let lower = refname.to_ascii_lowercase();
+    if lower == INDEX_REF || lower.starts_with("refs/bolt/") {
+        return Err(BoltError::policy(format!("--into ref {:?} must not target reserved refs/bolt/ namespace", sanitize_for_tty(refname))));
+    }
     if crate::hex::extract_blake3_pin_from_refname(refname).map_err(BoltError::policy)?.is_some() {
         return Err(BoltError::policy(format!("--into ref {:?} must not carry a +blake3- suffix", sanitize_for_tty(refname))));
     }
@@ -563,21 +567,30 @@ fn read_blob_bounded_in(mut cmd: Command, spec: &str) -> Result<Option<Vec<u8>>,
     Ok(body)
 }
 
-/// Strictly validate `git ls-tree` output for the flat 1-level `<00..ff>` index root tree.
-/// Non-`<00..ff>` entries are ignored by v1 readers as the forward-compatibility extension point.
-fn parse_index_tree(raw: &[u8], fmt: ObjectFormat) -> Result<BTreeMap<u8, GitOid>, BoltError> {
-    let text = std::str::from_utf8(raw).map_err(|_| BoltError::policy("non-UTF-8 index tree listing"))?;
+/// Strictly validate NUL-delimited `git ls-tree --full-tree -z` output for the flat 1-level
+/// `<00..ff>` index root tree. Non-`<00..ff>` entries (including non-UTF-8 or newline-bearing
+/// filenames) are ignored by v1 readers as the forward-compatibility extension point; returns
+/// `(shards, has_extension_entries)`.
+fn parse_index_tree_ex(raw: &[u8], fmt: ObjectFormat) -> Result<(BTreeMap<u8, GitOid>, bool), BoltError> {
     let mut shards = BTreeMap::new();
-    for line in text.lines() {
-        let Some((meta, name)) = line.split_once('\t') else {
-            return Err(BoltError::policy("malformed index ls-tree line"));
-        };
-        if name.len() != 2 || !is_lower_hex(name) {
+    let mut has_extensions = false;
+    for rec in raw.split(|&b| b == 0) {
+        if rec.is_empty() {
             continue;
         }
+        let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+            return Err(BoltError::policy("malformed index ls-tree record"));
+        };
+        let (meta_bytes, name_bytes) = (&rec[..tab], &rec[tab + 1..]);
+        if name_bytes.len() != 2 || !name_bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            has_extensions = true;
+            continue;
+        }
+        let name = std::str::from_utf8(name_bytes).expect("validated ASCII lowercase hex");
+        let meta = std::str::from_utf8(meta_bytes).map_err(|_| BoltError::policy("non-UTF-8 index tree metadata"))?;
         let parts: Vec<&str> = meta.split_whitespace().collect();
         if parts.len() != 3 || parts[0] != "100644" || parts[1] != "blob" {
-            return Err(BoltError::policy(format!("unexpected non-blob shard entry in index tree: {line}")));
+            return Err(BoltError::policy(format!("unexpected non-blob shard entry in index tree: {} {name}", sanitize_for_tty(meta))));
         }
         let shard = u8::from_str_radix(name, 16).expect("validated hex");
         let oid = GitOid::from_hex(parts[2], fmt).map_err(BoltError::policy)?;
@@ -585,12 +598,16 @@ fn parse_index_tree(raw: &[u8], fmt: ObjectFormat) -> Result<BTreeMap<u8, GitOid
             return Err(BoltError::policy(format!("duplicate shard {name} in index tree")));
         }
     }
-    Ok(shards)
+    Ok((shards, has_extensions))
 }
 
-fn read_index_shards(repo: &GitRepo, index_commit: &GitOid) -> Result<BTreeMap<u8, GitOid>, BoltError> {
-    let raw = run_bounded_stdout(repo.cmd(), &["ls-tree", &index_commit.to_hex()], MAX_TREE_LIST_BYTES, "git ls-tree (index)")?;
-    parse_index_tree(&raw, repo.object_format)
+fn parse_index_tree(raw: &[u8], fmt: ObjectFormat) -> Result<BTreeMap<u8, GitOid>, BoltError> {
+    Ok(parse_index_tree_ex(raw, fmt)?.0)
+}
+
+fn read_index_shards(repo: &GitRepo, index_commit: &GitOid) -> Result<(BTreeMap<u8, GitOid>, bool), BoltError> {
+    let raw = run_bounded_stdout(repo.cmd(), &["ls-tree", "--full-tree", "-z", &index_commit.to_hex()], MAX_TREE_LIST_BYTES, "git ls-tree (index)")?;
+    parse_index_tree_ex(&raw, repo.object_format)
 }
 
 #[derive(Clone, Debug)]
@@ -642,13 +659,10 @@ fn existing_commit_mask(repo: &GitRepo, oids: &[GitOid]) -> Result<Vec<bool>, Bo
         stdin.push_str(&oid.to_hex());
         stdin.push('\n');
     }
-    let out = repo.run_output_with_input(["cat-file", "--batch-check=%(objecttype)"], stdin.as_bytes()).map_err(BoltError::policy)?;
-    if !out.status.success() {
-        return Ok(vec![false; oids.len()]);
-    }
-    let lines: Vec<&str> = std::str::from_utf8(&out.stdout).map_err(|_| BoltError::policy("non-UTF-8 batch-check output"))?.lines().collect();
+    let stdout = run_git_checked(repo, &["cat-file", "--batch-check=%(objecttype)"], Some(stdin.as_bytes()), "git cat-file --batch-check")?;
+    let lines: Vec<&str> = std::str::from_utf8(&stdout).map_err(|_| BoltError::policy("non-UTF-8 batch-check output"))?.lines().collect();
     if lines.len() != oids.len() {
-        return Ok(vec![false; oids.len()]);
+        return Err(BoltError::policy(format!("git cat-file --batch-check returned {} lines for {} OIDs", lines.len(), oids.len())));
     }
     Ok(lines.into_iter().map(|t| t.trim() == "commit").collect())
 }
@@ -656,10 +670,14 @@ fn existing_commit_mask(repo: &GitRepo, oids: &[GitOid]) -> Result<Vec<bool>, Bo
 /// Collect commits reachable from `refs/heads/*` and `refs/tags/*` (excluding detached `HEAD`).
 fn collect_user_commit_tips(repo: &mut GitRepo) -> Result<Vec<GitOid>, BoltError> {
     let mut tips = BTreeSet::new();
-    for pattern in [Some("refs/heads"), Some("refs/tags")] {
-        for (_, oid) in repo.for_each_ref_oid(pattern).map_err(BoltError::policy)? {
-            if let Ok(commit) = crate::chain::peel_to_commit_oid(repo, &oid) {
-                tips.insert(commit);
+    for (pattern, allow_non_commit) in [(Some("refs/heads"), false), (Some("refs/tags"), true)] {
+        for (refname, oid) in repo.for_each_ref_oid(pattern).map_err(BoltError::policy)? {
+            match crate::chain::peel_to_commit_oid(repo, &oid) {
+                Ok(commit) => {
+                    tips.insert(commit);
+                }
+                Err(e) if allow_non_commit && e.kind == crate::chain::ChainErrorKind::NotACommit => {}
+                Err(e) => return Err(BoltError::from(e).prefix(format_args!("ref {}", sanitize_for_tty(&refname)))),
             }
         }
     }
@@ -695,9 +713,8 @@ fn hash_shard_files_batched(repo: &GitRepo, shard_dir: &Path, shards: &[u8]) -> 
     }
     let out = repo
         .cmd()
-        .current_dir(shard_dir)
         .args(["hash-object", "-w", "--no-filters", "--"])
-        .args(shards.iter().map(|s| format!("{s:02x}")))
+        .args(shards.iter().map(|s| shard_dir.join(format!("{s:02x}"))))
         .output()
         .map_err(|e| BoltError::policy(format!("spawn git hash-object: {e}")))?;
     if !out.status.success() {
@@ -743,11 +760,13 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
         && let Some(idx_oid) = existing_commit
         && let Some(cp) = load_checkpoint(repo)
         && cp.index_commit == idx_oid
-        && let Ok(shard_map) = read_index_shards(repo, &idx_oid)
+        && let Ok((shard_map, false)) = read_index_shards(repo, &idx_oid)
         && (if cp.tips.is_empty() {
             shard_map.is_empty()
         } else {
-            existing_commit_mask(repo, &cp.tips)?.into_iter().all(|b| b) && rev_list_commits(repo, &cp.tips, &tips, Some(1))?.is_empty()
+            !shard_map.is_empty()
+                && existing_commit_mask(repo, &cp.tips).is_ok_and(|m| m.into_iter().all(|b| b))
+                && rev_list_commits(repo, &cp.tips, &tips, Some(1))?.is_empty()
         }) {
         let delta = rev_list_commits(repo, &tips, &cp.tips, None)?;
         (true, shard_map, delta)
@@ -804,6 +823,9 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
             let raw = read_blob_bounded_in(repo.cmd(), &prev_oid.to_hex())?
                 .ok_or_else(|| BoltError::policy(format!("existing index shard {shard:02x} ({}) is missing; rerun with --rebuild", prev_oid.to_hex())))?;
             let mut prev = decode_shard(&raw, fmt, shard)?;
+            if prev.iter().any(|r| (r.kinds & !(KIND_H1 | KIND_H3)) != 0) {
+                return update_index(repo, &UpdateOptions { rebuild: true });
+            }
             prev.append(&mut added);
             added = prev;
         }
@@ -856,13 +878,22 @@ fn verify_candidate_commit(
         return Err(BoltError::policy(format!("commit {oid_hex} lacks strict BLAKE3 headers (status: {})", report.status.kind_name())));
     }
     match kind {
-        IndexKind::H1 if report.digest != Some(*expected_digest) => {
-            Err(BoltError::policy(format!("could not verify H1 digest for candidate {oid_hex} (incomplete or shallow history)")))
-        }
-        IndexKind::H3 if links.and_then(|l| l.digest) != Some(H3Digest::from_bytes(*expected_digest)) => {
-            Err(BoltError::policy(format!("could not verify blake3-v3 digest for candidate {oid_hex} (incomplete or shallow history)")))
-        }
-        _ => Ok(()),
+        IndexKind::H1 => match report.digest {
+            Some(d) if d == *expected_digest => Ok(()),
+            Some(d) => {
+                Err(BoltError::stated_digest(format!("untrusted index hint {oid_hex} computed H1 {} instead of {}", to_hex(&d), to_hex(expected_digest))))
+            }
+            None => Err(BoltError::policy(format!("could not verify H1 digest for candidate {oid_hex} (incomplete or shallow history)"))),
+        },
+        IndexKind::H3 => match links.and_then(|l| l.digest) {
+            Some(d) if d == H3Digest::from_bytes(*expected_digest) => Ok(()),
+            Some(d) => Err(BoltError::stated_digest(format!(
+                "untrusted index hint {oid_hex} computed blake3-v3:{} instead of {}",
+                d.to_hex(),
+                kind.format_digest(expected_digest)
+            ))),
+            None => Err(BoltError::policy(format!("could not verify blake3-v3 digest for candidate {oid_hex} (incomplete or shallow history)"))),
+        },
     }
 }
 
@@ -935,8 +966,8 @@ pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions
     let mut lookup = ShardLookup::NotFound;
     let mut source = LookupSource::Index;
     if let Some(idx_oid) = resolve_exact_ref_opt(repo, INDEX_REF)? {
-        let ls_raw = run_bounded_stdout(repo.cmd(), &["ls-tree", &idx_oid.to_hex(), "--", query.shard_name()], MAX_TREE_LIST_BYTES, "git ls-tree (index)")?;
-        if let Some(blob_oid) = parse_index_tree(&ls_raw, repo.object_format)?.remove(&query.shard_byte()) {
+        let (mut shards, _) = read_index_shards(repo, &idx_oid)?;
+        if let Some(blob_oid) = shards.remove(&query.shard_byte()) {
             let raw = read_blob_bounded_in(repo.cmd(), &blob_oid.to_hex())?
                 .ok_or_else(|| BoltError::policy(format!("missing index shard blob {} in {INDEX_REF}", blob_oid.to_hex())))?;
             lookup = lookup_shard(&raw, repo.object_format, query)?;
@@ -952,7 +983,7 @@ pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions
         }
     }
 
-    let (digest, oids) = match lookup {
+    let (mut digest, oids) = match lookup {
         ShardLookup::NotFound => {
             let where_msg = if query.kind == IndexKind::H1 { format!("{INDEX_REF} or local notebook") } else { INDEX_REF.to_owned() };
             return Err(BoltError::policy(format!("no commit matching {} found in {where_msg}", query.display_id())));
@@ -969,7 +1000,35 @@ pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions
         ShardLookup::Found { digest, oids } => (digest, oids),
     };
 
-    let git_oid = if opts.hint_only { oids[0] } else { verify_candidates_locally(repo, query.kind, &digest, &oids, !opts.allow_shallow, opts.strict, true)? };
+    let git_oid = if opts.hint_only {
+        oids[0]
+    } else {
+        match verify_candidates_locally(repo, query.kind, &digest, &oids, !opts.allow_shallow, opts.strict, true) {
+            Ok(oid) => oid,
+            Err(e) if e.kind() != FailureKind::PolicyOrInvalid => return Err(e),
+            Err(index_err) => {
+                if query.kind == IndexKind::H1 && matches!(source, LookupSource::Index) {
+                    let nb_path = Notebook::default_path().map_err(BoltError::policy)?;
+                    let matches = Notebook::find_commits_by_blake3_prefix(&nb_path, repo.object_format, &query.prefix_hex)?;
+                    if let ShardLookup::Found { digest: nb_dig, oids: nb_oids } = group_notebook_matches(matches) {
+                        match verify_candidates_locally(repo, query.kind, &nb_dig, &nb_oids, !opts.allow_shallow, opts.strict, true) {
+                            Ok(oid) => {
+                                digest = nb_dig;
+                                source = LookupSource::Notebook(nb_path);
+                                oid
+                            }
+                            Err(e) if e.kind() != FailureKind::PolicyOrInvalid => return Err(e),
+                            Err(_) => return Err(index_err),
+                        }
+                    } else {
+                        return Err(index_err);
+                    }
+                } else {
+                    return Err(index_err);
+                }
+            }
+        }
+    };
     Ok(LookupResult { kind: query.kind, digest, git_oid, source, verified: !opts.hint_only, exact: query.is_exact() })
 }
 
@@ -1037,19 +1096,28 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
         return Err(BoltError::policy(format!("invalid remote or URL {:?}", sanitize_for_tty(remote_or_url))));
     }
     let exact_digest = crate::hex::decode_lower_hex::<32>(&query.prefix_hex).map_err(BoltError::policy)?;
+    let mut expected_into_old: Option<Option<GitOid>> = None;
     if let Some(into) = &opts.into_ref {
         validate_target_ref(repo, into)?;
-        if let Some(existing_oid) = resolve_exact_ref_opt(repo, into)?
-            && verify_candidate_commit(repo, query.kind, &exact_digest, &existing_oid, true, opts.strict).is_ok()
+        let existing_oid = resolve_exact_ref_opt(repo, into)?;
+        expected_into_old = Some(existing_oid);
+        if let Some(oid) = existing_oid
+            && existing_commit_mask(repo, &[oid])?.first().copied().unwrap_or(false)
         {
-            return Ok(FetchResult {
-                kind: query.kind,
-                digest: exact_digest,
-                git_oid: existing_oid,
-                into_ref: opts.into_ref.clone(),
-                shard_bytes: 0,
-                partial_clone: false,
-            });
+            match verify_candidate_commit(repo, query.kind, &exact_digest, &oid, true, opts.strict) {
+                Ok(()) => {
+                    return Ok(FetchResult {
+                        kind: query.kind,
+                        digest: exact_digest,
+                        git_oid: oid,
+                        into_ref: opts.into_ref.clone(),
+                        shard_bytes: 0,
+                        partial_clone: false,
+                    });
+                }
+                Err(e) if matches!(e.kind(), FailureKind::PolicyOrInvalid | FailureKind::StatedDigest) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -1088,8 +1156,9 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
     };
 
     let shard_name = query.shard_name();
-    let ls_raw = run_scratch(&["ls-tree", "refs/bolt-fetch/index", "--", shard_name], "ls-tree index shard")?;
-    let shard_blob_oid = parse_index_tree(&ls_raw, repo.object_format)?
+    let ls_raw = run_scratch(&["ls-tree", "--full-tree", "-z", "refs/bolt-fetch/index"], "ls-tree index root")?;
+    let mut remote_shards = parse_index_tree(&ls_raw, repo.object_format)?;
+    let shard_blob_oid = remote_shards
         .remove(&query.shard_byte())
         .ok_or_else(|| BoltError::policy(format!("no commit matching {} in remote {INDEX_REF}", query.display_id())))?;
 
@@ -1104,11 +1173,16 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
     drop(scratch);
 
     let mut fetch_err: Option<BoltError> = None;
+    let hooks_cfg = format!("core.hooksPath={NULL_GIT_CONFIG}");
     for candidate in &candidates {
         let oid_hex = candidate.to_hex();
         let mut fetch_cmd = repo.cmd();
         fetch_cmd.env("GIT_BOLT_SUPPRESS_REF_TX_HOOK", "1").env("GIT_TERMINAL_PROMPT", "0");
         let fargs = [
+            "-c",
+            &hooks_cfg,
+            "-c",
+            "protocol.ext.allow=never",
             "-c",
             "fetch.recurseSubmodules=false",
             "fetch",
@@ -1135,7 +1209,8 @@ pub fn fetch_index(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQuery, 
 
     if let Some(into) = &opts.into_ref {
         let new_hex = verified_oid.to_hex();
-        run_git_checked(repo, &["update-ref", "--no-deref", into, &new_hex], None, &format!("git update-ref {into}"))?;
+        let old_hex = expected_into_old.flatten().map_or_else(|| "0".repeat(repo.object_format.hex_len()), |o| o.to_hex());
+        run_git_checked(repo, &["update-ref", "--no-deref", into, &new_hex, &old_hex], None, &format!("git update-ref {into}"))?;
     }
 
     Ok(FetchResult { kind: query.kind, digest, git_oid: verified_oid, into_ref: opts.into_ref.clone(), shard_bytes, partial_clone })
@@ -1212,11 +1287,44 @@ mod tests {
             let q_h3_d2 = IndexQuery::parse(&format!("blake3-v3:{}", to_hex(&d2))).unwrap();
             assert_eq!(lookup_shard(&raw, fmt, &q_h3_d2).unwrap(), ShardLookup::Found { digest: d2, oids: vec![o2] });
 
-            // Ambiguous H3 prefix returns raw 32-byte digests for both d1 and d2.
-            let q_h3_ambig = IndexQuery::parse("blake3-v3:ab100000").unwrap();
-            assert_eq!(lookup_shard(&raw, fmt, &q_h3_ambig).unwrap(), ShardLookup::NotFound);
-            let q_h3_ambig2 = IndexQuery::parse(&format!("blake3-v3:{}", &to_hex(&d1)[..8])).unwrap();
-            assert_eq!(lookup_shard(&raw, fmt, &q_h3_ambig2).unwrap(), ShardLookup::Found { digest: d1, oids: vec![o1] });
+            // Genuine ambiguous H3 prefix (d1 and d1_sib share bytes 0..=4), PLUS kinds-before-ambiguity!
+            let mut d1_sib = d1;
+            d1_sib[31] ^= 0x01;
+            let ambig_raw =
+                encode_shard(fmt, 0xab, &[IndexRow { digest: d1, oid: o1, kinds: KIND_H1 | KIND_H3 }, IndexRow { digest: d1_sib, oid: o2, kinds: KIND_H3 }])
+                    .unwrap();
+            let q_h3_ambig = IndexQuery::parse(&format!("blake3-v3:{}", &to_hex(&d1)[..8])).unwrap();
+            let mut exp_ambig = vec![d1, d1_sib];
+            exp_ambig.sort_unstable();
+            assert_eq!(lookup_shard(&ambig_raw, fmt, &q_h3_ambig).unwrap(), ShardLookup::Ambiguous(exp_ambig));
+            let q_h1_unambig = IndexQuery::parse(&to_hex(&d1)[..8]).unwrap();
+            assert_eq!(lookup_shard(&ambig_raw, fmt, &q_h1_unambig).unwrap(), ShardLookup::Found { digest: d1, oids: vec![o1] });
+
+            let many_rows: Vec<IndexRow> = (0u8..10)
+                .map(|i| {
+                    let mut dm = d1;
+                    dm[31] = i;
+                    IndexRow { digest: dm, oid: mk_oid(fmt, i + 1), kinds: KIND_H3 }
+                })
+                .collect();
+            let many_raw = encode_shard(fmt, 0xab, &many_rows).unwrap();
+            match lookup_shard(&many_raw, fmt, &q_h3_ambig).unwrap() {
+                ShardLookup::Ambiguous(digs) => assert_eq!(digs.len(), MAX_AMBIGUOUS_REPORTED),
+                other => panic!("expected Ambiguous capped at {MAX_AMBIGUOUS_REPORTED}, got {other:?}"),
+            }
+
+            let mut tree_raw = Vec::new();
+            tree_raw.extend_from_slice(format!("100644 blob {}\tab\0", o1.to_hex()).as_bytes());
+            tree_raw.extend_from_slice(format!("100644 blob {}\text-", o2.to_hex()).as_bytes());
+            tree_raw.push(0xff);
+            tree_raw.extend_from_slice(format!("\n100644 blob {}\t42\0", o3.to_hex()).as_bytes());
+            let parsed = parse_index_tree(&tree_raw, fmt).unwrap();
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed.get(&0xab), Some(&o1));
+            let dup_tree = format!("100644 blob {}\tab\0100644 blob {}\tab\0", o1.to_hex(), o2.to_hex());
+            assert!(parse_index_tree(dup_tree.as_bytes(), fmt).is_err());
+            let bad_mode = format!("100755 blob {}\tab\0", o1.to_hex());
+            assert!(parse_index_tree(bad_mode.as_bytes(), fmt).is_err());
 
             let q_odd = IndexQuery::parse(&to_hex(&d1)[..9]).unwrap();
             assert_eq!(lookup_shard(&raw, fmt, &q_odd).unwrap(), ShardLookup::Found { digest: d1, oids: vec![o1] });
