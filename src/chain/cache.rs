@@ -50,6 +50,20 @@ impl CommitMemo {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum BlobMemo {
+    Computed(B3Digest),
+    Cut(B3Digest),
+}
+
+impl BlobMemo {
+    fn digest(self) -> B3Digest {
+        match self {
+            Self::Computed(d) | Self::Cut(d) => d,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum TreeMemo {
     Computed(PlainTreeMemo),
     Cut(PlainTreeMemo),
@@ -66,7 +80,7 @@ impl TreeMemo {
 /// Scratch values belong to one operation. Audit commands and public
 /// digest callers always start with `memory_only()`.
 pub struct DigestCache {
-    blobs: HashMap<GitOid, B3Digest>,
+    blobs: HashMap<GitOid, BlobMemo>,
     trees: HashMap<GitOid, TreeMemo>,
     pub(super) commits: HashMap<GitOid, CommitMemo>,
     backing: Option<HookCache>,
@@ -206,8 +220,10 @@ impl DigestCache {
                 facts.push((oid, Fact::Tree(d, m.height, m.legacy_gitlinks)));
             }
         }
-        for (oid, d) in self.blobs {
-            facts.push((oid, Fact::Blob(d)));
+        for (oid, m) in self.blobs {
+            if let BlobMemo::Computed(d) = m {
+                facts.push((oid, Fact::Blob(d)));
+            }
         }
         Some((backing, facts, claim_sets))
     }
@@ -234,13 +250,16 @@ impl DigestCache {
     }
 
     pub(crate) fn persist_stamp(self) {
+        if self.needs_replay() {
+            return;
+        }
         if let Some((cache, facts, claim_sets)) = self.into_hook() {
             cache.publish(None, facts.into_iter(), claim_sets);
         }
     }
 
     pub fn get_blob_oid(&self, oid: &GitOid) -> Option<B3Digest> {
-        self.blobs.get(oid).copied()
+        self.blobs.get(oid).map(|m| m.digest())
     }
 
     pub(super) fn blob(&mut self, oid: &GitOid) -> Option<B3Digest> {
@@ -248,6 +267,8 @@ impl DigestCache {
             return Some(d);
         }
         if let Some(Fact::Blob(d)) = self.lookup(oid) {
+            self.cuts_hit.insert(*oid);
+            self.blobs.insert(*oid, BlobMemo::Cut(d));
             return Some(d);
         }
         let HookCache::Blobs { disk, used } = self.backing.as_mut()? else {
@@ -256,7 +277,7 @@ impl DigestCache {
         let d = disk.get_blob(oid)?;
         *used = true;
         // Unlike a frontier hit, this row must go to the Notebook.
-        self.blobs.insert(*oid, d);
+        self.blobs.insert(*oid, BlobMemo::Computed(d));
         Some(d)
     }
 
@@ -265,7 +286,7 @@ impl DigestCache {
         if let Some(HookCache::Blobs { disk, .. }) = &mut self.backing {
             disk.put_blob(oid, dig);
         }
-        self.blobs.insert(oid, dig);
+        self.blobs.insert(oid, BlobMemo::Computed(dig));
     }
 
     pub fn get_tree_plain_oid(&self, oid: &GitOid) -> Option<(B3Digest, usize)> {
@@ -297,17 +318,15 @@ impl DigestCache {
         }
     }
 
-    /// Return cached `(H1, H3)` digests for a commit already computed in memory or
-    /// stored in the warm `GBFR` v4 frontier, without re-reading or re-hashing it.
+    /// Return cached `(H1, H3)` digests for a commit ONLY when both are already complete
+    /// in memory (`Checked(Known, ..)` / `Cut`) or stored in the warm `GBFR` v4 frontier.
     pub(crate) fn cached_commit_ids(&mut self, oid: &GitOid) -> Option<(Option<B3Digest>, Option<H3Digest>)> {
         if let Some(m) = self.commits.get(oid) {
-            let h1 = match m.value() {
-                Value::Known(d) => Some(d),
-                _ => None,
-            };
-            let h3 = m.verified().and_then(|v| v.links.digest);
-            if h1.is_some() || h3.is_some() {
-                return Some((h1, h3));
+            match m {
+                CommitMemo::Checked(Value::Known(d), info) | CommitMemo::Cut(d, info) if info.links.digest.is_some() => {
+                    return Some((Some(*d), info.links.digest));
+                }
+                _ => {}
             }
         }
         match self.lookup(oid)? {
@@ -323,7 +342,10 @@ impl DigestCache {
     /// Computed blob, plain tree and commit digests. Excludes already
     /// covered cuts and operation-local trees with gitlink assertions.
     pub fn iter_computed_digests(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
-        let blobs = self.blobs.iter().map(|(&oid, &d)| (ObjKind::Blob, oid, d));
+        let blobs = self.blobs.iter().filter_map(|(&oid, &m)| match m {
+            BlobMemo::Computed(d) => Some((ObjKind::Blob, oid, d)),
+            BlobMemo::Cut(_) => None,
+        });
         let trees = self.trees.iter().filter_map(|(&oid, &m)| match m {
             TreeMemo::Computed(m) => Some((ObjKind::Tree, oid, m.digest?)),
             TreeMemo::Cut(_) => None,
@@ -434,5 +456,52 @@ mod frontier_lean_conformance {
             }
         }
         assert_eq!(checked, 11, "expected all 11 Lean L3 frontier cases");
+    }
+
+    #[test]
+    fn blob_cut_records_cuts_hit_and_persist_stamp_skips_when_needs_replay() {
+        let guard = TempDirGuard::create("v41-blob-cut").unwrap();
+        let dir = guard.path().to_path_buf();
+        let null_cfg = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let st = Command::new("git")
+            .args(["init", "-q", "--object-format=sha1", dir.to_str().unwrap()])
+            .env("GIT_CONFIG_GLOBAL", null_cfg)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let repo = GitRepo::open(Some(&dir)).unwrap();
+        let blob_oid = repo.hash_object_write_oid(ObjKind::Blob, b"blob-cut-payload\n").unwrap();
+        // Pack the blob (anchored by a commit) so GBFR v4's Cutoff treats it as a stable packed cut.
+        let mut tree_raw = b"100644 f\0".to_vec();
+        tree_raw.extend_from_slice(blob_oid.as_bytes());
+        let tree_oid = repo.hash_object_write_oid(ObjKind::Tree, &tree_raw).unwrap();
+        let commit_raw = format!("tree {}\nauthor A <a@e> 1 +0000\ncommitter A <a@e> 1 +0000\n\nc\n", tree_oid.to_hex());
+        let commit_oid = repo.hash_object_write_oid(ObjKind::Commit, commit_raw.as_bytes()).unwrap();
+        let _ = repo.run_output(["update-ref", "refs/heads/main", &commit_oid.to_hex()]).unwrap();
+        let _ = repo.run_output(["repack", "-adq"]).unwrap();
+        let blob_dig = [0x42u8; 32];
+        let mut pub_cache = DigestCache::for_hook(&repo, Scope::Storage, true);
+        pub_cache.put_blob(blob_oid, blob_dig);
+        pub_cache.persist_stamp();
+
+        let mut cache = DigestCache::for_hook(&repo, Scope::Storage, true);
+        assert_eq!(cache.blob(&blob_oid), Some(blob_dig));
+        assert!(cache.saw_blob(&blob_oid), "Fact::Blob frontier cut must populate self.blobs");
+        assert_eq!(cache.get_blob_oid(&blob_oid), Some(blob_dig));
+        assert!(cache.cuts_hit.contains(&blob_oid), "Fact::Blob frontier cut must insert into cuts_hit");
+        assert_eq!(cache.iter_computed_digests().count(), 0, "BlobMemo::Cut must be excluded from computed digests");
+
+        // Ensure persist_stamp refuses to publish facts when needs_replay() is true.
+        let extra_oid = repo.hash_object_write_oid(ObjKind::Blob, b"should-not-publish\n").unwrap();
+        cache.put_blob(extra_oid, [0x77u8; 32]);
+        let claim = SealedClaim::Commit { id: blob_oid, carrier: GitOid::Sha1([0xaa; 20]), is_gitlink: false, digest: H3Digest::from_bytes([0x11; 32]) };
+        cache.pending = Evidence::from_sealed(&[claim]).unwrap();
+        assert!(cache.needs_replay());
+        cache.persist_stamp();
+
+        let mut verify_cache = DigestCache::for_hook(&repo, Scope::Storage, true);
+        assert_eq!(verify_cache.blob(&extra_oid), None, "un-replayed session must NOT seal facts into bolt-frontier");
     }
 }

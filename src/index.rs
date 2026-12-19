@@ -36,11 +36,11 @@ const MIN_PREFIX_HEX: usize = 8;
 const CHECKPOINT_HEADER: &str = "# git-bolt-index-checkpoint-v1";
 const NULL_GIT_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-/// True for the hidden `refs/bolt/index` ref (and remote-tracking copies under
-/// `refs/remotes/*/bolt/index`). Treated as an untrusted lookup hint ref so hooks,
-/// `scan`, `fsck`, and `coverage` never confuse it with user branches or tags.
+/// True strictly for the hidden `refs/bolt/index` ref (never matching any branch, tag,
+/// or remote-tracking branch under `refs/remotes/*`). Treated as an untrusted lookup hint
+/// ref so hooks, `scan`, `fsck`, and `coverage` never confuse it with user branches or tags.
 pub fn is_index_ref(refname: &str) -> bool {
-    refname == DEFAULT_INDEX_REF || (refname.starts_with("refs/remotes/") && refname.ends_with("/bolt/index"))
+    refname == DEFAULT_INDEX_REF
 }
 
 /// Which canonical BLAKE3 commit identity family an index shard maps from.
@@ -325,14 +325,12 @@ pub fn lookup_shard(raw: &[u8], fmt: ObjectFormat, query: &IndexQuery) -> Result
                 oids.push(oid);
             }
             Some(first) if first == full_dig => {
-                if oids.len() >= MAX_CANDIDATES_PER_DIGEST {
-                    return Err(BoltError::policy(format!(
-                        "index shard {shard_byte:02x} lists more than {MAX_CANDIDATES_PER_DIGEST} candidate Git OIDs for {}",
-                        to_hex(&full_dig)
-                    )));
+                // Cap candidate list deterministically rather than failing the whole shard when
+                // a commit has >MAX_CANDIDATES_PER_DIGEST re-signed copies sharing one BLAKE3 ID.
+                if oids.len() < MAX_CANDIDATES_PER_DIGEST {
+                    let oid = GitOid::from_bytes(&body[idx * stride + 31..(idx + 1) * stride], fmt).map_err(BoltError::policy)?;
+                    oids.push(oid);
                 }
-                let oid = GitOid::from_bytes(&body[idx * stride + 31..(idx + 1) * stride], fmt).map_err(BoltError::policy)?;
-                oids.push(oid);
             }
             Some(first) => {
                 if distinct_ambiguous.is_empty() {
@@ -411,6 +409,7 @@ pub struct LookupResult {
     pub git_oid: GitOid,
     pub source: String,
     pub verified: bool,
+    pub exact: bool,
 }
 
 /// Options for `git bolt index fetch`.
@@ -439,9 +438,10 @@ pub struct FetchResult {
     pub used_partial_clone: bool,
 }
 
-fn validate_refname(repo: &GitRepo, refname: &str, label: &str) -> Result<(), BoltError> {
-    if !refname.starts_with("refs/") || refname.starts_with('-') || refname.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err(BoltError::policy(format!("invalid {label} {:?}: must be a full ref under refs/", sanitize_for_tty(refname))));
+fn validate_refname(repo: &GitRepo, refname: &str, label: &str, require_bolt_namespace: bool) -> Result<(), BoltError> {
+    let prefix = if require_bolt_namespace { "refs/bolt/" } else { "refs/" };
+    if !refname.starts_with(prefix) || refname.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(BoltError::policy(format!("invalid {label} {:?}: must be a full ref under {prefix}", sanitize_for_tty(refname))));
     }
     if crate::hex::extract_blake3_pin_from_refname(refname).map_err(BoltError::policy)?.is_some() {
         return Err(BoltError::policy(format!("{label} {:?} must not carry a +blake3- suffix", sanitize_for_tty(refname))));
@@ -451,6 +451,46 @@ fn validate_refname(repo: &GitRepo, refname: &str, label: &str) -> Result<(), Bo
         return Err(BoltError::policy(format!("invalid Git refname for {label}: {:?}", sanitize_for_tty(refname))));
     }
     Ok(())
+}
+
+/// Run a Git command draining stdout/stderr with bounded 8 KiB capture (prevents hostile
+/// remote sideband OOM) and returning `(success, sanitized_stderr_excerpt)`.
+fn run_bounded_status_stderr(mut cmd: Command, args: &[&str], label: &str) -> Result<(bool, String), BoltError> {
+    const CAP: usize = 8192;
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| BoltError::policy(format!("spawn {label}: {e}")))?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let drain_bounded = |opt: Option<std::process::ChildStdout>| -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            if let Some(mut s) = opt {
+                let mut sink = [0u8; 4096];
+                while matches!(s.read(&mut sink), Ok(n) if n > 0) {}
+            }
+        })
+    };
+    let out_h = drain_bounded(stdout);
+    let err_h = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut s) = stderr {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if kept.len() < CAP {
+                    let take = (CAP - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+        kept
+    });
+    let status = child.wait().map_err(|e| BoltError::policy(format!("wait {label}: {e}")))?;
+    let _ = out_h.join();
+    let err_bytes = err_h.join().unwrap_or_default();
+    let excerpt = sanitize_for_tty(String::from_utf8_lossy(&err_bytes).trim());
+    Ok((status.success(), excerpt))
 }
 
 /// Bounded capture of a subprocess's stdout (kills and reaps child immediately on overflow).
@@ -796,28 +836,37 @@ fn rev_list_commits(repo: &GitRepo, include: &[GitOid], exclude: &[GitOid], max_
     Ok(commits)
 }
 
-fn hash_shard_files_batched(repo: &GitRepo, paths: &[PathBuf]) -> Result<Vec<GitOid>, BoltError> {
-    if paths.is_empty() {
+fn hash_shard_files_batched(repo: &GitRepo, shard_dir: &Path, names: &[String]) -> Result<Vec<GitOid>, BoltError> {
+    if names.is_empty() {
         return Ok(Vec::new());
     }
     let mut paths_input = Vec::new();
-    for p in paths {
-        paths_input.extend_from_slice(p.to_string_lossy().as_bytes());
+    for name in names {
+        paths_input.extend_from_slice(name.as_bytes());
         paths_input.push(b'\n');
     }
-    let out = repo.run_output_with_input(["hash-object", "-w", "--stdin-paths"], &paths_input).map_err(BoltError::policy)?;
+    // Pass `--no-filters` so `.gitattributes` / `core.autocrlf` never corrupt binary GBIX shards,
+    // and set `current_dir(shard_dir)` with fixed ASCII filenames `s0000`.. so arbitrary TMPDIR
+    // bytes (non-UTF-8, newlines, quotes) never affect `--stdin-paths`.
+    let mut cmd = repo.cmd();
+    cmd.current_dir(shard_dir).args(["hash-object", "-w", "--no-filters", "--stdin-paths"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| BoltError::policy(format!("spawn git hash-object: {e}")))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| BoltError::policy("missing stdin for git hash-object"))?;
+    let writer = std::thread::spawn(move || stdin.write_all(&paths_input));
+    let out = child.wait_with_output().map_err(|e| BoltError::policy(format!("wait git hash-object: {e}")))?;
+    let _ = writer.join();
     if !out.status.success() {
-        return Err(BoltError::policy(format!("git hash-object failed: {}", String::from_utf8_lossy(&out.stderr).trim())));
+        return Err(BoltError::policy(format!("git hash-object failed: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim()))));
     }
-    let mut oids = Vec::with_capacity(paths.len());
+    let mut oids = Vec::with_capacity(names.len());
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let s = line.trim();
         if !s.is_empty() {
             oids.push(GitOid::from_hex(s, repo.object_format).map_err(BoltError::policy)?);
         }
     }
-    if oids.len() != paths.len() {
-        return Err(BoltError::policy(format!("git hash-object returned {} OIDs for {} shards", oids.len(), paths.len())));
+    if oids.len() != names.len() {
+        return Err(BoltError::policy(format!("git hash-object returned {} OIDs for {} shards", oids.len(), names.len())));
     }
     Ok(oids)
 }
@@ -882,7 +931,7 @@ fn write_index_commit(
 /// history shrank (branch/tag deletion or rewind), streams dirty shards directly to disk to
 /// keep memory bounded, and publishes atomically via compare-and-swap `git update-ref`.
 pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSummary, BoltError> {
-    validate_refname(repo, &opts.index_ref, "index ref")?;
+    validate_refname(repo, &opts.index_ref, "index ref", true)?;
     if repo.has_shallow_grafts() {
         return Err(BoltError::policy("cannot build BLAKE3 index in a shallow clone (unshallow first)"));
     }
@@ -893,10 +942,12 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
         && let Some(idx_oid) = existing_commit
         && let Some(cp) = load_checkpoint(repo, &opts.index_ref)
         && cp.index_commit == idx_oid
-        && all_exist_as_commits(repo, &cp.tips)?
-        && rev_list_commits(repo, &cp.tips, &tips, Some(1))?.is_empty()
         && let Ok((h1_map, h3_map)) = read_index_tree_shards(repo, &idx_oid)
-    {
+        && (if cp.tips.is_empty() {
+            cp.total_h1 == 0 && cp.total_h3 == 0 && cp.total_bytes == 0 && h1_map.is_empty() && h3_map.is_empty()
+        } else {
+            all_exist_as_commits(repo, &cp.tips)? && rev_list_commits(repo, &cp.tips, &tips, Some(1))?.is_empty()
+        }) {
         let delta = rev_list_commits(repo, &tips, &cp.tips, None)?;
         (true, h1_map, h3_map, cp.total_h1, cp.total_h3, cp.total_bytes, delta)
     } else {
@@ -921,32 +972,43 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
     }
 
     let ctx = ContextKeys::new();
-    let mut session = VerifySession::hook(repo, Scope::Storage, true);
     let mut dirty_h1: BTreeMap<u8, Vec<([u8; 32], GitOid)>> = BTreeMap::new();
     let mut dirty_h3: BTreeMap<u8, Vec<([u8; 32], GitOid)>> = BTreeMap::new();
-    for oid in &target_commits {
-        let (h1, h3) = if let Some(pair) = session.cached_commit_ids(oid) {
-            pair
-        } else {
-            let rep = inspect_commit_chain_in_session_oid(repo, &ctx, oid, None, true, &mut session).map_err(BoltError::from)?;
-            let h3 = session.links(oid).and_then(|l| l.digest);
-            (rep.digest, h3)
-        };
-        if let Some(d1) = h1 {
-            dirty_h1.entry(d1[0]).or_default().push((d1, *oid));
+    for reuse in [true, false] {
+        dirty_h1.clear();
+        dirty_h3.clear();
+        let mut session = VerifySession::hook(repo, Scope::Storage, reuse);
+        for oid in &target_commits {
+            let (h1, h3) = if let Some(pair) = session.cached_commit_ids(oid) {
+                pair
+            } else {
+                let rep = inspect_commit_chain_in_session_oid(repo, &ctx, oid, None, true, &mut session).map_err(BoltError::from)?;
+                if let Some(msg) = rep.status.failure_message() {
+                    return Err(BoltError::stated_digest(format!("refusing to index commit {} with invalid BLAKE3 commitment: {msg}", oid.to_hex())));
+                }
+                let h3 = session.links(oid).and_then(|l| l.digest);
+                (rep.digest, h3)
+            };
+            if let Some(d1) = h1 {
+                dirty_h1.entry(d1[0]).or_default().push((d1, *oid));
+            }
+            if let Some(d3) = h3 {
+                let bytes = *d3.as_bytes();
+                dirty_h3.entry(bytes[0]).or_default().push((bytes, *oid));
+            }
         }
-        if let Some(d3) = h3 {
-            let bytes = *d3.as_bytes();
-            dirty_h3.entry(bytes[0]).or_default().push((bytes, *oid));
+        if reuse && session.needs_replay() {
+            continue;
         }
+        session.into_cache().persist_stamp();
+        break;
     }
-    session.into_cache().persist_stamp();
 
     let fmt = repo.object_format;
     let stride = row_len(fmt) as u64;
     let tmp = TempDirGuard::create("gbix-write").map_err(BoltError::policy)?;
     let mut pending_keys: Vec<(IndexKind, u8)> = Vec::new();
-    let mut pending_paths: Vec<PathBuf> = Vec::new();
+    let mut pending_names: Vec<String> = Vec::new();
 
     for (kind, dirty_map, existing_map) in [(IndexKind::H1, dirty_h1, &h1_blobs), (IndexKind::H3, dirty_h3, &h3_blobs)] {
         for (shard, mut added) in dirty_map {
@@ -983,19 +1045,20 @@ pub fn update_index(repo: &mut GitRepo, opts: &UpdateOptions) -> Result<UpdateSu
                         .ok_or_else(|| BoltError::policy("index H3 record count overflow"))?;
                 }
             }
-            let idx = pending_paths.len();
-            let p = tmp.path().join(format!("s{idx:04}"));
+            let idx = pending_names.len();
+            let fname = format!("s{idx:04}");
+            let p = tmp.path().join(&fname);
             let mut f = fs::File::create(&p).map_err(|e| BoltError::policy(format!("write temp shard: {e}")))?;
             f.write_all(&encoded).map_err(|e| BoltError::policy(format!("write temp shard: {e}")))?;
             drop(f);
             drop(encoded);
             pending_keys.push((kind, shard));
-            pending_paths.push(p);
+            pending_names.push(fname);
         }
     }
 
-    let shards_written = pending_paths.len();
-    let written_oids = hash_shard_files_batched(repo, &pending_paths)?;
+    let shards_written = pending_names.len();
+    let written_oids = hash_shard_files_batched(repo, tmp.path(), &pending_names)?;
     drop(tmp);
     for ((kind, shard), oid) in pending_keys.into_iter().zip(written_oids) {
         match kind {
@@ -1066,19 +1129,32 @@ fn verify_candidate_commit(
         IndexKind::H1 => (Some(*expected_digest), None),
         IndexKind::H3 => (None, Some(H3Digest::from_bytes(*expected_digest))),
     };
-    let (report, _) = inspect_revision_links(repo, &oid_hex, exp_h1.as_ref(), exp_h3.as_ref(), no_shallow, false)?;
+    let (report, links) = inspect_revision_links(repo, &oid_hex, exp_h1.as_ref(), exp_h3.as_ref(), no_shallow, false)?;
     if let Some(msg) = report.status.failure_message() {
         return Err(BoltError::stated_digest(format!("untrusted index hint {} disagrees with {}: {msg}", oid_hex, kind.format_digest(expected_digest))));
     }
     if strict && report.status != CommitmentStatus::Verified {
         return Err(BoltError::policy(format!("commit {oid_hex} lacks strict BLAKE3 headers (status: {})", report.status.kind_name())));
     }
+    // Require positive proof that the expected digest was actually computed and matched.
+    match kind {
+        IndexKind::H1 => {
+            if report.digest != Some(*expected_digest) {
+                return Err(BoltError::policy(format!("could not verify H1 digest for candidate {oid_hex} (incomplete or shallow history)")));
+            }
+        }
+        IndexKind::H3 => {
+            if links.and_then(|l| l.digest) != Some(H3Digest::from_bytes(*expected_digest)) {
+                return Err(BoltError::policy(format!("could not verify blake3-v3 digest for candidate {oid_hex} (incomplete or shallow history)")));
+            }
+        }
+    }
     Ok(())
 }
 
 /// Shared fail-closed candidate verification policy:
-/// - Rejects immediately on any cryptographic digest disagreement (`StatedDigest`, exit 2),
-///   never allowing a later operational error or another candidate to mask a disagreement.
+/// - Rejects immediately on ANY non-policy failure (exit 2 disagreements, exit 3 OwnFiles,
+///   exit 4 proof), never allowing another candidate or operational error to mask it.
 /// - Never returns success unless at least one candidate was actually verified locally.
 fn verify_candidates_locally(
     repo: &mut GitRepo,
@@ -1100,7 +1176,7 @@ fn verify_candidates_locally(
                     verified = Some(*oid);
                 }
             }
-            Err(e) if e.kind() == FailureKind::StatedDigest => return Err(e),
+            Err(e) if e.kind() != FailureKind::PolicyOrInvalid => return Err(e),
             Err(e) => {
                 if first_policy_err.is_none() {
                     first_policy_err = Some(e);
@@ -1126,7 +1202,7 @@ fn verify_candidates_locally(
 /// BLAKE3 digest and never returns an unverified success (reserve `verified: false` strictly
 /// for `opts.hint_only`).
 pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions) -> Result<LookupResult, BoltError> {
-    validate_refname(repo, &opts.index_ref, "index ref")?;
+    validate_refname(repo, &opts.index_ref, "index ref", true)?;
     let (lookup, source) = if let Some(idx_oid) = resolve_exact_ref_opt(repo, &opts.index_ref)? {
         let spec = format!("{}:{}", idx_oid.to_hex(), query.shard_path());
         match read_blob_bounded_in(|| repo.cmd(), &spec)? {
@@ -1153,11 +1229,11 @@ pub fn lookup_index(repo: &mut GitRepo, query: &IndexQuery, opts: &LookupOptions
     };
 
     if opts.hint_only {
-        return Ok(LookupResult { kind: query.kind, digest, git_oid: oids[0], source, verified: false });
+        return Ok(LookupResult { kind: query.kind, digest, git_oid: oids[0], source, verified: false, exact: query.is_exact() });
     }
 
     let verified_oid = verify_candidates_locally(repo, query.kind, &digest, &oids, !opts.allow_shallow, false)?;
-    Ok(LookupResult { kind: query.kind, digest, git_oid: verified_oid, source, verified: true })
+    Ok(LookupResult { kind: query.kind, digest, git_oid: verified_oid, source, verified: true, exact: query.is_exact() })
 }
 
 fn group_notebook_matches(matches: Vec<(B3Digest, GitOid)>) -> Result<ShardLookup, BoltError> {
@@ -1175,9 +1251,7 @@ fn group_notebook_matches(matches: Vec<(B3Digest, GitOid)>) -> Result<ShardLooku
     let (digest, mut oids) = by_dig.into_iter().next().expect("non-empty");
     oids.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     oids.dedup();
-    if oids.len() > MAX_CANDIDATES_PER_DIGEST {
-        return Err(BoltError::policy(format!("notebook lists more than {MAX_CANDIDATES_PER_DIGEST} Git OIDs for {}", to_hex(&digest))));
-    }
+    oids.truncate(MAX_CANDIDATES_PER_DIGEST);
     Ok(ShardLookup::Found { digest, oids })
 }
 
@@ -1252,9 +1326,9 @@ pub fn fetch_by_blake3(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQue
     if remote_or_url.is_empty() || remote_or_url.starts_with('-') || remote_or_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(BoltError::policy(format!("invalid remote or URL {:?}", sanitize_for_tty(remote_or_url))));
     }
-    validate_refname(repo, &opts.index_ref, "index ref")?;
+    validate_refname(repo, &opts.index_ref, "index ref", true)?;
     if let Some(into) = &opts.into_ref {
-        validate_refname(repo, into, "--into ref")?;
+        validate_refname(repo, into, "--into ref", false)?;
     }
 
     let fetch_url = resolve_fetch_location(repo, remote_or_url)?;
@@ -1270,28 +1344,25 @@ pub fn fetch_by_blake3(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQue
     run_scratch(&["config", "remote.origin.partialclonefilter", "blob:none"], "configure scratch filter")?;
 
     let refspec = format!("+{}:refs/bolt-fetch/index", opts.index_ref);
-    let partial_out = isolated_scratch_git(&repo.real_git, sdir, false)
-        .args(["fetch", "--quiet", "--depth=1", "--no-tags", "--filter=blob:none", "origin", &refspec])
-        .output()
-        .map_err(|e| BoltError::policy(format!("partial fetch index: {e}")))?;
-    let mut used_partial_clone = if partial_out.status.success() {
+    let (partial_ok, _) = run_bounded_status_stderr(
+        isolated_scratch_git(&repo.real_git, sdir, false),
+        &["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", "origin", &refspec],
+        "partial fetch index",
+    )?;
+    let mut used_partial_clone = if partial_ok {
         let miss_raw = run_scratch(&["rev-list", "--objects", "--missing=print", "refs/bolt-fetch/index"], "check partial-clone omission")?;
         let text = std::str::from_utf8(&miss_raw).unwrap_or("");
         text.lines().any(|l| l.starts_with('?'))
     } else {
         run_scratch(&["config", "--unset", "remote.origin.promisor"], "unset scratch promisor")?;
         run_scratch(&["config", "--unset", "remote.origin.partialclonefilter"], "unset scratch filter")?;
-        let full_out = isolated_scratch_git(&repo.real_git, sdir, false)
-            .args(["fetch", "--quiet", "--depth=1", "--no-tags", "origin", &refspec])
-            .output()
-            .map_err(|e| BoltError::policy(format!("fetch index: {e}")))?;
-        if !full_out.status.success() {
-            return Err(BoltError::policy(format!(
-                "failed to fetch index ref {} from {:?}: {}",
-                opts.index_ref,
-                sanitize_for_tty(remote_or_url),
-                String::from_utf8_lossy(&full_out.stderr).trim()
-            )));
+        let (full_ok, err_excerpt) = run_bounded_status_stderr(
+            isolated_scratch_git(&repo.real_git, sdir, false),
+            &["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "origin", &refspec],
+            "fetch index",
+        )?;
+        if !full_ok {
+            return Err(BoltError::policy(format!("failed to fetch index ref {} from {:?}: {err_excerpt}", opts.index_ref, sanitize_for_tty(remote_or_url))));
         }
         false
     };
@@ -1327,22 +1398,25 @@ pub fn fetch_by_blake3(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQue
     };
     drop(scratch);
 
-    // Phase 1: fetch candidate commit object(s) into `repo` (without updating any user ref).
+    // Phase 1: fetch candidate commit object(s) into `repo` without touching user refs,
+    // `.git/FETCH_HEAD`, or recursing into submodules while the ref-tx hook is suppressed.
     let mut fetch_err: Option<BoltError> = None;
     for candidate in &candidates {
         let oid_hex = candidate.to_hex();
         let mut fetch_cmd = repo.cmd();
         fetch_cmd.env("GIT_BOLT_SUPPRESS_REF_TX_HOOK", "1").env("GIT_TERMINAL_PROMPT", "0");
-        let mut fargs = vec!["fetch".to_owned(), "--quiet".to_owned(), "--no-tags".to_owned()];
-        if let Some(d) = opts.depth {
-            fargs.push(format!("--depth={d}"));
+        let depth_arg = opts.depth.map(|d| format!("--depth={d}"));
+        let mut fargs: Vec<&str> =
+            vec!["-c", "fetch.recurseSubmodules=false", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head"];
+        if let Some(d) = depth_arg.as_deref() {
+            fargs.push(d);
         }
-        fargs.push("--".to_owned());
-        fargs.push(fetch_url.clone());
-        fargs.push(oid_hex.clone());
-        let fout = fetch_cmd.args(&fargs).output().map_err(|e| BoltError::policy(format!("git fetch {oid_hex}: {e}")))?;
-        if !fout.status.success() && fetch_err.is_none() {
-            fetch_err = Some(BoltError::policy(format!("failed to fetch candidate commit {oid_hex}: {}", String::from_utf8_lossy(&fout.stderr).trim())));
+        fargs.push("--");
+        fargs.push(&fetch_url);
+        fargs.push(&oid_hex);
+        let (ok, err_excerpt) = run_bounded_status_stderr(fetch_cmd, &fargs, "git fetch candidate")?;
+        if !ok && fetch_err.is_none() {
+            fetch_err = Some(BoltError::policy(format!("failed to fetch candidate commit {oid_hex}: {err_excerpt}")));
         }
     }
     repo.refresh_state().map_err(BoltError::policy)?;
@@ -1350,7 +1424,7 @@ pub fn fetch_by_blake3(repo: &mut GitRepo, remote_or_url: &str, query: &IndexQue
     // Phase 2: mandatory fail-closed cryptographic verification across candidates.
     let verified_oid = match verify_candidates_locally(repo, query.kind, &digest, &candidates, opts.depth.is_none(), opts.strict) {
         Ok(oid) => oid,
-        Err(e) if e.kind() == FailureKind::StatedDigest => return Err(e),
+        Err(e) if e.kind() != FailureKind::PolicyOrInvalid => return Err(e),
         Err(e) => return Err(fetch_err.unwrap_or(e)),
     };
 
@@ -1465,9 +1539,21 @@ mod tests {
         assert_eq!(IndexQuery::parse("blake3:01234567").unwrap().kind(), IndexKind::H1);
         assert_eq!(IndexQuery::parse("blake3-v3:01234567").unwrap().kind(), IndexKind::H3);
         assert!(is_index_ref("refs/bolt/index"));
-        assert!(is_index_ref("refs/remotes/origin/bolt/index"));
+        assert!(!is_index_ref("refs/remotes/origin/bolt/index"));
         assert!(!is_index_ref("refs/heads/main"));
         assert!(!is_index_ref("refs/heads/bolt/index"));
+        // 9+ candidates for one digest must cap deterministically rather than failing lookup.
+        let dig = mk_dig(0x99, 0x11, 0x22);
+        let entries: Vec<_> = (1u8..=10).map(|i| (dig, mk_oid(ObjectFormat::Sha1, i))).collect();
+        let raw = encode_shard(ObjectFormat::Sha1, IndexKind::H1, 0x99, &entries).unwrap();
+        let q = IndexQuery::parse(&to_hex(&dig)).unwrap();
+        match lookup_shard(&raw, ObjectFormat::Sha1, &q).unwrap() {
+            ShardLookup::Found { digest, oids } => {
+                assert_eq!(digest, dig);
+                assert_eq!(oids.len(), MAX_CANDIDATES_PER_DIGEST);
+            }
+            other => panic!("expected capped Found, got {other:?}"),
+        }
         assert_eq!(strip_windows_verbatim_prefix(r"\\?\C:\Users\runner\repo.git".to_owned()), r"C:\Users\runner\repo.git");
         assert_eq!(strip_windows_verbatim_prefix(r"\\?\UNC\srv\share\repo.git".to_owned()), r"\\srv\share\repo.git");
         assert_eq!(strip_windows_verbatim_prefix("/tmp/repo.git".to_owned()), "/tmp/repo.git");

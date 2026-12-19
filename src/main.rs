@@ -1449,12 +1449,13 @@ fn cmd_index_lookup(args: &[String]) -> CliResult {
     let b3_str = res.kind.format_digest(&res.digest);
     if json {
         println!(
-            "{{\"git_oid\":{},\"kind\":{},\"blake3\":{},\"source\":{},\"verified\":{}}}",
+            "{{\"git_oid\":{},\"kind\":{},\"blake3\":{},\"source\":{},\"verified\":{},\"exact\":{}}}",
             index_json_str(&res.git_oid.to_hex()),
             index_json_str(res.kind.label()),
             index_json_str(&b3_str),
             index_json_str(&res.source),
             res.verified,
+            res.exact,
         );
     } else {
         println!("{}", res.git_oid.to_hex());

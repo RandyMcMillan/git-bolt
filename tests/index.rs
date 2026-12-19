@@ -33,9 +33,39 @@ impl Drop for TestDir {
     }
 }
 
+const GIT_LOCAL_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+];
+
+fn scrub_git_env(cmd: &mut Command, dir: &Path) {
+    for k in GIT_LOCAL_ENV_VARS {
+        cmd.env_remove(k);
+    }
+    let home = dir.parent().unwrap_or(dir).join(".bolt-test-home");
+    let _ = fs::create_dir_all(&home);
+    cmd.env("HOME", &home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("GIT_BOLT_NOTEBOOK", home.join("notebook"))
+        .env("GIT_CONFIG_GLOBAL", NULL_CFG)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+}
+
 fn git_raw(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(resolve_real_git().unwrap());
-    cmd.current_dir(dir).args(args).env("GIT_CONFIG_GLOBAL", NULL_CFG).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0");
+    cmd.current_dir(dir).args(args);
+    scrub_git_env(&mut cmd, dir);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -69,7 +99,8 @@ fn make_commit(dir: &Path, file: &str, contents: &str, msg: &str) -> String {
 
 fn run_bolt_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-bolt"));
-    cmd.current_dir(dir).args(args).env("GIT_CONFIG_GLOBAL", NULL_CFG).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0");
+    cmd.current_dir(dir).args(args);
+    scrub_git_env(&mut cmd, dir);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -215,7 +246,7 @@ fn index_fetch_untagged_commit_from_remote_and_rejects_poisoned_index() {
     let h3_c2 = bolt_id(&src, &c2, true);
 
     assert!(run_bolt(&src, &["index", "update"]).status.success());
-    let init_bare = git_raw(dir.path(), &["init", "--bare", "-q", bare.to_str().unwrap()], &[]);
+    let init_bare = git_raw(dir.path(), &["init", "--bare", "-q", "--object-format=sha1", bare.to_str().unwrap()], &[]);
     assert!(init_bare.status.success());
     git(&bare, &["config", "uploadpack.allowFilter", "true"]);
     git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
@@ -356,7 +387,7 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
     git(&only_idx, &["fetch", "-q", repo.to_str().unwrap(), "+refs/bolt/index:refs/bolt/index"]);
     let h1_c1 = bolt_id(&repo, &c1, false);
     let def_look = run_bolt(&only_idx, &["index", "lookup", &h1_c1]);
-    assert!(!def_look.status.success(), "default lookup must fail when hinted commit is not locally verifiable");
+    assert_eq!(def_look.status.code(), Some(1), "default lookup must fail with exit 1 when hinted commit is not locally verifiable");
     let hint_look = run_bolt(&only_idx, &["index", "lookup", &h1_c1, "--hint-only"]);
     assert!(hint_look.status.success(), "--hint-only should still inspect unverified hint");
     assert_eq!(String::from_utf8_lossy(&hint_look.stdout).trim(), c1);
@@ -367,7 +398,7 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
     let file_url = if cfg!(windows) { format!("file:///{}", repo_str.replace('\\', "/")) } else { format!("file://{repo_str}") };
     git(dir.path(), &["clone", "-q", "--depth=1", &file_url, shallow_clone.to_str().unwrap()]);
     let sh_upd = run_bolt(&shallow_clone, &["index", "update"]);
-    assert!(!sh_upd.status.success(), "shallow repo must refuse index update");
+    assert_eq!(sh_upd.status.code(), Some(1), "shallow repo must refuse index update with exit 1");
 
     // 4. SHA-256 remote fetch + relative remote path + preserving existing --into on poisoned fetch.
     let src256 = dir.path().join("src256");
@@ -421,4 +452,68 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
     let f_poison = run_bolt(&cli256, &["index", "fetch", "../remote256.git", &h1_s1, "--into", "refs/heads/pinned"]);
     assert_eq!(f_poison.status.code(), Some(2), "poisoned SHA-256 fetch must fail closed with exit 2");
     assert_eq!(git(&cli256, &["rev-parse", "refs/heads/pinned"]).trim(), s1, "existing --into ref must stay untouched on failed fetch");
+    assert!(!cli256.join(".git/FETCH_HEAD").exists(), "failed index fetch must not write .git/FETCH_HEAD");
+}
+
+#[test]
+fn index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement() {
+    let dir = TestDir::create("idx-v41-audit");
+
+    // 1. Empty repository: second `index update` reuses empty checkpoint as a clean no-op,
+    //    and `--ref refs/heads/main` is rejected (index refs confined under `refs/bolt/`).
+    let empty = dir.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    init_repo(&empty, "sha1");
+    let bad_ref = run_bolt(&empty, &["index", "update", "--ref", "refs/heads/main"]);
+    assert_eq!(bad_ref.status.code(), Some(1), "index update must confine --ref to refs/bolt/");
+    let e1 = run_bolt(&empty, &["index", "update", "--json"]);
+    assert!(e1.status.success(), "{}", String::from_utf8_lossy(&e1.stderr));
+    let e2 = run_bolt(&empty, &["index", "update", "--json"]);
+    assert!(e2.status.success(), "{}", String::from_utf8_lossy(&e2.stderr));
+    let ej2 = String::from_utf8_lossy(&e2.stdout);
+    assert!(ej2.contains("\"updated\":false"), "empty repo second update must be no-op: {ej2}");
+    assert!(ej2.contains("\"shards_written\":0"), "{ej2}");
+
+    // 2. `.gitattributes` `* text` + `core.autocrlf=true` MUST NOT corrupt binary GBIX shards (`--no-filters`).
+    let filt = dir.path().join("filt");
+    fs::create_dir_all(&filt).unwrap();
+    init_repo(&filt, "sha1");
+    git(&filt, &["config", "core.autocrlf", "true"]);
+    fs::write(filt.join(".git/info/attributes"), "* text eol=lf\n").unwrap();
+    for i in 1..=12 {
+        make_commit(&filt, "data.txt", &format!("commit {i}\n"), &format!("c{i}"));
+    }
+    let h1_tip = bolt_id(&filt, "HEAD", false);
+    let fu = run_bolt(&filt, &["index", "update"]);
+    assert!(fu.status.success(), "index update under * text failed: {}", String::from_utf8_lossy(&fu.stderr));
+    let fl = run_bolt(&filt, &["index", "lookup", &h1_tip, "--json"]);
+    assert!(fl.status.success(), "lookup after * text index build failed: {}", String::from_utf8_lossy(&fl.stderr));
+    assert!(String::from_utf8_lossy(&fl.stdout).contains("\"exact\":true"));
+
+    // 3. A remote branch literally named `bolt/index` (landing at `refs/remotes/origin/bolt/index`)
+    //    MUST NOT bypass `bolt.missing=error` or `fsck`!
+    let remote = dir.path().join("remote.git");
+    let up_src = dir.path().join("up-src");
+    let watcher = dir.path().join("watcher");
+    fs::create_dir_all(&up_src).unwrap();
+    fs::create_dir_all(&watcher).unwrap();
+    init_repo(&up_src, "sha1");
+    let plain_oid = make_commit(&up_src, "a.txt", "plain\n", "plain remote commit");
+    git(&up_src, &["branch", "bolt/index", &plain_oid]);
+    let init_r = git_raw(dir.path(), &["init", "--bare", "-q", "--object-format=sha1", remote.to_str().unwrap()], &[]);
+    assert!(init_r.status.success());
+    git(&up_src, &["push", "-q", remote.to_str().unwrap(), "refs/heads/bolt/index:refs/heads/bolt/index"]);
+
+    init_repo(&watcher, "sha1");
+    git(&watcher, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    assert!(run_bolt(&watcher, &["enable", "--local", "--missing", "error"]).status.success());
+    let mut r = GitRepo::open(Some(&watcher)).unwrap();
+    git(&watcher, &["fetch", "-q", "--no-tags", remote.to_str().unwrap(), &format!("{plain_oid}:refs/heads/local-seed")]);
+    let upd = git_bolt::hooks::RefUpdate {
+        refname: "refs/remotes/origin/bolt/index".to_owned(),
+        old_target: git_bolt::hooks::RefTarget::Delete,
+        target: git_bolt::hooks::RefTarget::Object(GitOid::from_hex_auto(&plain_oid).unwrap()),
+    };
+    let res = git_bolt::hooks::verify_ref_batch(&mut r, &[upd]);
+    assert!(res.is_err(), "remote branch `refs/remotes/origin/bolt/index` must NOT bypass bolt.missing=error");
 }

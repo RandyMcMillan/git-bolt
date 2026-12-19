@@ -268,6 +268,10 @@ impl VerifySession {
         self.cache.cached_commit_ids(oid)
     }
 
+    pub(crate) fn needs_replay(&self) -> bool {
+        self.cache.needs_replay()
+    }
+
     pub(crate) fn standalone(&mut self, repo: &mut GitRepo, ctx: &ContextKeys, kind: ObjKind, oid: &GitOid) -> Result<(), BoltError> {
         self.bind_repo(repo);
         hash_standalone_object(repo, ctx, kind, oid, &mut self.cache)?;

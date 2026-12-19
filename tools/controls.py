@@ -419,7 +419,7 @@ FRONTIER_CONTROLS = [
     ),
     (
         "frontier_forget_blob_observation", "src/chain/cache.rs",
-        "self.blobs.insert(*oid, d);", "// omit the observation",
+        "self.blobs.insert(*oid, BlobMemo::Computed(d));", "// omit the observation",
         "shallow_fallback_reobserves_a_cached_blob_without_skipping_its_tree",
     ),
     (
@@ -538,6 +538,18 @@ FRONTIER_CONTROLS = [
         "let _ = (prev, cur);",
         "index::tests::gbix_rejects_corrupt_unsorted_and_mismatched_headers",
     ),
+    (
+        "v41_blob_cut_records_cuts_hit", "src/chain/cache.rs",
+        "        if let Some(Fact::Blob(d)) = self.lookup(oid) {\n            self.cuts_hit.insert(*oid);\n            self.blobs.insert(*oid, BlobMemo::Cut(d));\n            return Some(d);\n        }",
+        "        if let Some(Fact::Blob(d)) = self.lookup(oid) {\n            return Some(d);\n        }",
+        "chain::cache::frontier_lean_conformance::blob_cut_records_cuts_hit_and_persist_stamp_skips_when_needs_replay",
+    ),
+    (
+        "v41_is_index_ref_rejects_remote_branch", "src/index.rs",
+        "pub fn is_index_ref(refname: &str) -> bool {\n    refname == DEFAULT_INDEX_REF\n}",
+        "pub fn is_index_ref(refname: &str) -> bool {\n    refname == DEFAULT_INDEX_REF || refname.ends_with(\"/bolt/index\")\n}",
+        "index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement",
+    ),
 ]
 
 
@@ -568,9 +580,9 @@ def main():
                 return 1
             command = ["cargo", "nextest", "run", "--locked"]
             if witness:
-                if witness.startswith(("cache::", "evidence::", "index::")):
+                if witness.startswith(("cache::", "evidence::", "index::", "chain::")):
                     command += ["--lib"]
-                elif name.startswith("index_"):
+                elif name.startswith(("index_", "v41_is_index_ref")):
                     command += ["--test", "index"]
                 elif name.startswith(("p7_", "ghsa_")):
                     command += ["--test", "prereg_v3_audit_regressions"]
