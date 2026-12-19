@@ -1,0 +1,57 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v4.1.0-r2",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v4.0.0+blake3-fbe780fa1040bc7bee333c4faf8864e51cc048f017c16a5495d1aaefb47bec67",
+  "candidate_commit": "1b2671e7fed63aef6607991fdbefef31a22d7ab3",
+  "candidate_bolt_id": "c3caf3747d7ec267757e94c6addb618b8d2b2a97071fc8a96eb2ae00956ec456",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p1-index-core",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/index.rs",
+        "src/lib.rs",
+        "src/chain/cache.rs"
+      ]
+    },
+    {
+      "name": "p2-index-cli-and-hooks",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "src/main.rs",
+        "src/hooks/events.rs",
+        "src/hooks/inspect.rs"
+      ]
+    },
+    {
+      "name": "p3-index-spec-and-tests",
+      "template": "prompt-template.txt",
+      "mode": "git-files",
+      "paths": [
+        "SPEC.md",
+        "tests/index.rs",
+        "tools/controls.py"
+      ]
+    }
+  ]
+}

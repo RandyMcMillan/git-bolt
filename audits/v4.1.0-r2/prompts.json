@@ -1,0 +1,93 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v4.1.0-r2",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v4.0.0+blake3-fbe780fa1040bc7bee333c4faf8864e51cc048f017c16a5495d1aaefb47bec67",
+  "candidate_commit": "1b2671e7fed63aef6607991fdbefef31a22d7ab3",
+  "candidate_bolt_id": "c3caf3747d7ec267757e94c6addb618b8d2b2a97071fc8a96eb2ae00956ec456",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "max_tokens": 64000
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 256000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2,
+      "resolved_budget": {
+        "max_tokens": 128000,
+        "min_output_tokens": 32000,
+        "reasoning": {
+          "effort": "high"
+        },
+        "reasoning_effort": "high"
+      }
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p1-index-core",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/index.rs",
+        "src/lib.rs",
+        "src/chain/cache.rs"
+      ],
+      "bytes": 84012,
+      "lines": 1893,
+      "sha256": "809bcc6f9195cb0742602236b9c68c6a77e1939267b5458421dba846fa6f4e02",
+      "blake3": "08db44a13b2a92eb20614aff013ac04fb7e50e09fe47214123ac27f28b2ba299"
+    },
+    {
+      "name": "p2-index-cli-and-hooks",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/main.rs",
+        "src/hooks/events.rs",
+        "src/hooks/inspect.rs"
+      ],
+      "bytes": 113442,
+      "lines": 2341,
+      "sha256": "95fd806d8e0180192e901a659976998624aecbce49090b0d1e6084cd7419d798",
+      "blake3": "14ceb3b6e5103cd3627ab7020e9acda0648cba72038f0ff6faf8c6597213ac40"
+    },
+    {
+      "name": "p3-index-spec-and-tests",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC.md",
+        "tests/index.rs",
+        "tools/controls.py"
+      ],
+      "bytes": 113753,
+      "lines": 1569,
+      "sha256": "c15532105ad332f8fe5acbe5b5212557df4a8c038a9155660a2739e30f658de3",
+      "blake3": "6d8923eb698fc5561f3bba90e89e739844b1785042bfc3cd16612bc0c5fbacf6"
+    }
+  ]
+}

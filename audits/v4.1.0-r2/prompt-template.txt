@@ -1,0 +1,44 @@
+You are conducting a defensive pre-release security, correctness, and specification-conformance audit of `git-bolt` (`{{RELEASE}}`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 collision resistance to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v4.1.0` is 100% backwards-compatible with `v4.0.0` and introduces the unobtrusive, deterministic `BLAKE3 -> native Git OID` commit lookup index (`refs/bolt/index`, `GBIX` v1) plus `GBFR` v4 `BlobMemo::{Computed,Cut}` replay hardening from `audits/v4.1.0/`:
+- **Unified 8-byte-header `GBIX` v1 wire & tree format (`SPEC.md §6.4`, `src/index.rs`):**
+  - 1-level flat `<00..ff>` root tree (`100644 blob` only; empty shards omitted; non-`<00..ff>` entries ignored by v1 readers for forward compatibility).
+  - Canonical deterministic orphan commit (`0 +0000` timestamps, fixed `git-bolt index v1` message, strictly `refs/heads/*` + `refs/tags/*`).
+  - 8-byte endianless shard header (`"GBIX"`, `version = 1`, `oid_len ∈ {20, 32}`, `shard_byte`, `flags = 0x00`), capped at `16 MiB`, `count = (len - 8) / stride >= 1`.
+  - Fixed-width rows (`52 B` SHA-1 / `64 B` SHA-256): `[blake3[1..32] (31 B)][git_oid (oid_len B)][kinds (1 B)]`, strictly ascending and unique on `(blake3[1..32], git_oid)`. `kinds` bitmask: `0x01`=H1, `0x02`=H3, `0x03`=both; v1 writers strictly emit `{1,2,3}`; v1 readers reject `0`, tolerate `0x04..0x80`, and filter by `(kinds & want_bit) != 0` before ambiguity detection and candidate capping (`MAX_CANDIDATES_PER_DIGEST = 8`).
+- **CLI & library surface (`src/index.rs`, `src/main.rs`):**
+  - `git bolt index update [--rebuild] [--json]`
+  - `git bolt index lookup <8..=64-hex|blake3:hex|blake3-v3:hex> [--hint-only] [--allow-shallow] [--strict] [--json]` (with Notebook fallback on `NotFound` for H1)
+  - `git bolt index fetch <remote-or-url> <64-hex|blake3:64-hex|blake3-v3:64-hex> [--into <ref>] [--strict] [--json]` (isolated hook-disabled scratch partial-clone fetch + offline `--into` fast-path)
+- **Hook, audit, and `GBFR` v4 frontier isolation (`src/hooks/events.rs`, `src/hooks/inspect.rs`, `src/chain/cache.rs`):**
+  - Strictly `refs/bolt/index` alone (never `refs/remotes/*/bolt/index` or any branch/tag) is skipped by `reference-transaction`, `fsck`, `coverage`, and `scan`.
+  - `BlobMemo::{Computed,Cut}` and `VerifySession::needs_replay()` guard before persisting frontier facts.
+
+Target under review:
+- Repository: {{REPOSITORY}}
+- Release candidate: {{RELEASE}}
+- Previous release tag: {{BASE_REF}}
+- Candidate commit: {{CANDIDATE_COMMIT}}
+- Canonical `git-bolt` BLAKE3 ID (H1): {{CANDIDATE_BOLT_ID}}
+- Partition: {{PARTITION_NAME}}
+
+### Defensive Design Assumptions & Properties to Review
+`refs/bolt/index` is strictly an **untrusted** lookup hint. A malicious or corrupted local or remote `refs/bolt/index` (poisoned OIDs, oversized/malformed/non-blob/symlink/duplicate tree entries, crafted `GBIX` shard bytes, reserved `kinds` bits, ambiguous prefixes, non-UTF-8 or control-character stderr/refnames, malicious remote Git hooks/submodules/ext-protocol/promisor config, `.gitattributes` filters, shallow clones, concurrent ref updates, or stale local checkpoints) MUST NEVER cause:
+1. Acceptance of an unverified or wrong-digest commit (or masking/downgrading exit `2`/`3`/`4` to exit `1`),
+2. Unbounded memory allocation, CPU DoS, subprocess hangs, or leaked zombie processes,
+3. Creation or modification of `--into` refs, `.git/FETCH_HEAD`, or target repo `promisor`/`partialclonefilter` config on failure,
+4. Bypass of `reference-transaction` hooks, `bolt.missing=error`, `fsck`, `coverage`, or `scan` via crafted branch/remote-tracking/symbolic refnames,
+5. Persistence of unverified `GBFR` v4 frontier facts or cross-cut replay bypasses,
+6. Divergence between `SPEC.md §6.4`, `src/index.rs`, `src/main.rs`, `tests/index.rs`, and `tools/controls.py`, or cross-platform failures across Linux, macOS, and Windows.
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and specification-conformance defects** (skip cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and quoting the offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE FILES FOR PARTITION {{PARTITION_NAME}} ===
+{{CONTEXT}}
