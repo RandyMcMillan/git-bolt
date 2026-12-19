@@ -1,0 +1,1435 @@
+You are conducting a defensive pre-release security, correctness, and specification-conformance audit of `git-bolt` (`v4.1.0`), an open-source Rust CLI and library (`#![forbid(unsafe_code)]`, sole direct runtime dependency `blake3-servil-core`) that adds 256-bit BLAKE3 collision resistance to ordinary SHA-1 and native SHA-256 Git repositories.
+
+`v4.0.0` is 100% wire-, tag-, `GBFR` v4 cache-, and Notebook-compatible with `v3.0.x`, while introducing:
+- Typed failure classification (`src/error.rs`: exit `0` ok, `1` policy/usage, `2` disagreement [`StatedDigest`, `NotebookRecord`, `TwoRecords`, `SeenTwice`, `DetectorRefused`], `3` damaged/unreadable own file [`OwnFiles`], `4` proved collision [`CollisionProof` via private `ProofWitness`]) and strict terminology hygiene (never calling unproved disagreements "collisions").
+- Automatic raw conflicting-object evidence capture (`src/evidence.rs`, `<notebook>/evidence/`), watched Git IDs, `git bolt evidence list|find`, and Git-backed exit-4 collision proof verification without ever deleting evidence.
+- Non-destructive Notebook recovery (`git bolt doctor --repair` and `--repair --set-aside-conflicts`, `src/notebook.rs`, `src/hooks/doctor.rs`) backed by `evidence/` snapshots and watch notes, plus `doctor` Notebook integrity checks.
+- Hash-pinned release installer (`install.sh`) and reproducible release artifact staging (`.github/workflows/release-artifacts.yml`).
+- The pre-`v4.0.0` simplicity & consistency pass (`#193`, `6c85a509`): shared `src/fsutil.rs`, retired 1.x SHA-1-only and `String`-error compatibility wrappers, unified `BoltError`/`EvidenceSink`/`GitRepo::shallow`/`Catalog::MAX_ENCODED_BYTES`/`HookInventory`.
+
+Target under review:
+- Repository: https://github.com/servil-software-factory/git-bolt
+- Release candidate: v4.1.0
+- Previous release tag: v4.0.0+blake3-fbe780fa1040bc7bee333c4faf8864e51cc048f017c16a5495d1aaefb47bec67
+- Candidate commit: 26db2fb7a6dec033256366b254aa72f2d14aead4
+- Canonical `git-bolt` BLAKE3 ID (H1): 24ff549396582a72797a6d5174aa8c8880c9026ba617529c864f2a07ea04ffa6
+- Partition: p3-index-spec-and-tests
+
+### Defensive Design Assumptions & Properties to Review
+`git-bolt` is designed so that colliding SHA-1 Git objects (including collisions that evade SHA1DC), malformed or unexpected commit/tree/tag/pack/loose/shallow/submodule objects, copied/reordered/duplicated `bolt-links` or legacy `bolt-*` headers, untrusted remote Git repositories or tags, damaged or conflicting local Notebook/evidence files, untrusted release download environments, and concurrent local Git operations or filesystem timestamp ticks cannot cause silent verification bypasses, false exit-4 collision claims, evidence loss, wrong exit codes, unintended writes under `--read-only`, or state corruption.
+
+Audit EVERY file in this partition carefully with fresh eyes — looking for concrete defects across:
+
+1. **Evidence capture, collision proofs, and exit-code honesty (`src/evidence.rs`, `src/error.rs`, `src/notebook.rs`, `src/hooks/doctor.rs`):** Any path that can forge or misclassify an exit-4 `CollisionProof` or exit-2 `DetectorRefused`, lose or overwrite evidence on disagreements, misclassify exit `0`/`1`/`2`/`3`/`4`, write to `evidence/` or the Notebook under `--read-only`, corrupt or lose valid records during `doctor --repair [--set-aside-conflicts]`, follow symlinks, or fail to verify/watch conflicting IDs.
+2. **v3 `bolt-links` soundness, `ClaimSet` sealing & H1/H3 isolation (`SPEC-v3.md`, `lean/GitBolt/Links.lean`):** Any path where H1 and H3 digests can be confused or substituted across profiles, where a contradictory or detached `bolt-links` observation escapes checking (including across `GBFR` v4 checkpoints or cross-branch cache reuse), where an intact copy/move/duplication falsely triggers a contradiction, where ambiguous gitlink contexts (`g=`) silently pick the wrong map, or where a shallow graft or unverified claim is promoted to a verified stamp.
+3. **Fail-closed verification, checkpoints & Notebook continuity (`GBFR` v4, `lean/GitBolt/Frontier.lean`):** Any path where a frontier checkpoint, blob fallback, or Notebook continuity trail can skip a real contradiction, hide a detached observation behind a cut, miss a loose/packed shadow or concurrent store edit, survive a racy timestamp (on Unix or Windows), leak unverified facts across repos/Notebooks, or reject a valid maximal catalog.
+4. **One-way v1/v2/v3 backward compatibility & spec conformance (`SPEC.md`, `SPEC-v3.md`):** Any discrepancy between canonical encoding/parsing/verification rules and code across SHA-1 and SHA-256 repos (tree modes, mixed v1/v2/v3/plain histories, non-UTF-8 paths/headers/refnames, bodyless commits, submodules/gitlinks, shallow grafts, `+blake3-` / `+blake3-v3-` refname pins, `Bolt-Tree` / `Bolt-Commit` anchor tags, and workflow YAML parsing).
+5. **Subprocess, filesystem, installer/release pipeline, concurrency, and OS boundaries (Linux, macOS, Windows):** Safe argv/flag/config passing, `GIT_*` environment isolation, symlink/path-containment validation, lock ordering/contention/partial writes, bounded memory/CPU on oversized or malformed inputs, signing/re-signing (`gpgsig`/`gpgsig-sha256`), shell injection/hash verification/atomic install safety in `install.sh` and `release-artifacts.yml`, and CLI flag parsing edge cases.
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, security, and defensive-integrity defects** (skip purely cosmetic style nits and ignore intentional `v4.0.0` Rust library API removals).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and quoting the offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE FILES FOR PARTITION p3-index-spec-and-tests ===
+
+===== FILE: SPEC.md (337 lines) =====
+# Specification
+
+> Status: `git-bolt` `2.0` specification — canonicalization profile `git-bolt-blake3-v1` is stable and permanent (§0.1). See [README.md](README.md).
+
+For the new, one-way-compatible commit header format, see [the v3 specification](SPEC-v3.md). Historical labels and artifacts retain the exact meanings below.
+
+## How this spec is organized (four layers)
+
+This spec is written so machine-checked proofs (Lean 4) can link code to it. It has four layers:
+
+1. **Core canonical object model (§1–§2):** what `b3_blob`, `b3_tree`, and `b3_commit` *are* — pure functions of stored object bytes.
+2. **Overlay commitment & verifier spec (§3.1–§3.2, §5):** when a commit history *satisfies* a commitment — verifier soundness and completeness, stated in §5 in problem vocabulary (commits, trees, digests).
+3. **Hook & refname policy (§3.3–§4):** operational behavior (`reference-transaction`, `bolt.missing`, digest-pinned ref names).
+4. **Anchor, Notebook, and pin formats (§6):** the zero-commit-mutation formats that carry and record BLAKE3 digests outside commits.
+
+Canonical encodings, verification outcomes, coverage reporting, and explicitly stated operational caps are normative. Descriptions of traversal order, memoization, and session-cache organization are informative reference implementation details (also summarized in [DESIGN.md](DESIGN.md)) unless expressly marked otherwise. Two terms are kept distinct throughout: a **digest pin** is an expected `b3_commit` carried in a ref name (§4) or `--expect`; a **gitlink assertion** is a `bolt-gitlink` header's claimed submodule digest (§2.2).
+
+## 0. Conventions
+
+The key words MUST, MUST NOT, SHOULD, and MAY in this document are to be interpreted as in RFC 2119.
+
+Unless stated otherwise:
+
+- All hexadecimal encodings in commit headers, refs, and CLI inputs MUST use lowercase ASCII hex (`0`–`9`, `a`–`f`). Uppercase hex MUST be rejected.
+- Line endings in text headers and canonical commits are single ASCII line feeds (`0x0A`, `\n`).
+- `||` denotes byte concatenation.
+- `B3Digest` denotes a 32-byte BLAKE3 digest.
+- "Raw object bytes" means the exact uncompressed Git object payload stored under an object ID — excluding Git's object framing header (`<type> SP <decimal-size> NUL`), storage compression, and pack/delta encoding — never a pretty-printed rendering. Git computes its native SHA-1 or SHA-256 OID over the framing header concatenated with this payload; this specification hashes the payload alone unless expressly stated otherwise. This spec applies to both **SHA-1** (`extensions.objectFormat = sha1`) and **SHA-256** (`extensions.objectFormat = sha256`) Git object-format repositories; unrecognized object formats MUST be refused, not reinterpreted.
+
+### 0.1 Canonicalization profile (`git-bolt-blake3-v1`)
+
+This specification defines canonicalization profile **`git-bolt-blake3-v1`**, which pins:
+
+- The three `BLAKE3_derive_key` context strings in §1 (`"git-bolt 2026-11-28 file"`, `"git-bolt 2026-11-28 directory"`, and `"git-bolt 2026-11-28 commit"`);
+- The canonical blob, tree (including gitlink `0x01`/`0x02`/`0x03` tagging), and commit encodings in §2; and
+- The `bolt-tree` / `bolt-parent` / `bolt-gitlink` overlay interpretation in §3.
+
+**Header-token mapping and upgrade rules:**
+
+- The existing commit-header algorithm token **`blake3`** maps **permanently** to profile `git-bolt-blake3-v1`.
+- Any future incompatible change to canonical encoding, domain-separation strings, or overlay semantics MUST allocate a distinct profile identifier AND a distinct commit-header algorithm token (for example, `blake3-v2`).
+- Verifiers MUST check the header algorithm token before interpreting a commitment and MUST NOT conflate commitments from different profiles; a verifier that only implements `git-bolt-blake3-v1` treats headers carrying unknown algorithm tokens as unsupported rather than verifying them under `git-bolt-blake3-v1` rules.
+- Machine-readable conformance test vectors for `git-bolt-blake3-v1` (raw hex Git object payloads, object kinds, explicit `target_sha1`, expected canonical bytes, expected digests, and negative rejection cases) are published in [`vectors/v1.json`](vectors/v1.json) for SHA-1 repositories and in [`vectors/v1-sha256.json`](vectors/v1-sha256.json) for SHA-256 repositories, and verified in `tests/conformance.rs`. `v1-sha256.json` uses the same layout with `"object_format": "sha256"`, `target_oid`, and `objects[].oid` in place of `target_sha1` and `objects[].sha1`; a vector MAY name its `v1.json` counterpart in `sha1_vector` with `sha1_digest_relation` set to `equal` or `differs`, following §5.1 (digests agree unless kept bytes name native object IDs or an unasserted gitlink changes from `0x01 || sha1[20]` to `0x03 || sha256[32]`).
+
+### 0.2 Assumptions
+
+Every guarantee in this spec is conditional on exactly these assumptions — nothing else is taken as given:
+
+1. **Hash function:** BLAKE3 `derive_key` is a deterministic function of (context, input); all binding/uniqueness claims are conditional on its 256-bit collision and second-preimage resistance. (BLAKE3's compression function itself is verified separately in `blake3-servil`; it is not re-proved here.)
+2. **Object-store oracle:** object reads return the true bytes stored under the requested ID, with replace-refs disabled (`GIT_NO_REPLACE_OBJECTS=1` is a protocol requirement, not a hardening option) and no lazy-fetch substitution during a verification run.
+3. **Local shallow boundary:** the contents of `.git/shallow` are a local declaration by the repository owner; they are not authenticated by anything in this spec (see the weaker shallow guarantee in §5.1).
+
+## 1. Hash function and domain separation
+
+Every hash in git-bolt uses BLAKE3 `derive_key` mode (`BLAKE3_derive_key(context, input)`) with a 32-byte output.
+
+The date `2026-11-28` embedded in each context string is a fixed version label, not a release date or timestamp. Implementations MUST use these exact ASCII strings:
+
+| Constant | Context string | Input |
+|---|---|---|
+| `CTX_FILE` | `"git-bolt 2026-11-28 file"` | Raw blob bytes |
+| `CTX_DIR` | `"git-bolt 2026-11-28 directory"` | `CanonicalTree` bytes (§2.2) |
+| `CTX_COMMIT` | `"git-bolt 2026-11-28 commit"` | `CanonicalCommit` bytes (§2.3) |
+
+## 2. Canonical object model
+
+### 2.1 Blob (`b3_blob`)
+
+`b3_blob = BLAKE3_derive_key(CTX_FILE, raw_blob_bytes)`
+
+### 2.2 Tree (`CanonicalTree` and `b3_tree`)
+
+A `CanonicalTree` is the concatenation of zero or more sorted entries.
+
+Entry validation rules:
+
+- Mode: ASCII octal digits (`'0'`–`'7'`) representing a valid 16-bit POSIX mode (`<= 0o177777`) whose Git `canon_mode()` classification agrees with `git-bolt`. Leading `'0'` digits from stock Git trees MUST be stripped (for example, `040000` becomes `40000`). Valid modes are exact `40000` (directory), exact `160000` (gitlink / submodule), `S_IFREG` (`100000`–`107777`, including standard `100644`, `100755`, and historical `100664`), and `S_IFLNK` (`120000`–`127777`, including standard `120000`). Modes outside those exact classes — including modes whose Git `canon_mode()` classification differs (such as `0`, `644`, `10064`, or `1000000`) and non-canonical directory/gitlink permission bits (such as `40755` or `160755`) — MUST be rejected fail-closed as malformed.
+- Name: MUST be non-empty, MUST NOT be `.` or `..`, and MUST NOT contain `/` (`0x2F`) or NUL (`0x00`).
+- Sorting and uniqueness: entries MUST be strictly ascending under Git's tree sort order (raw byte comparison where directory entries with mode `40000` sort as if suffixed with `'/'`). Duplicate raw entry names MUST be rejected even when non-adjacent in sort order (for example, file `"a"`, file `"a.c"`, directory `"a"`).
+- Maximum recursion depth while traversing trees MUST be bounded at `4096`; cycles or deeper trees MUST be rejected.
+
+Each encoded entry has the form:
+
+- Blob (`mode != 40000` and `mode != 160000`):
+  `mode_ascii || 0x20 || name_bytes || 0x00 || b3_blob[32]`
+- Directory (`mode == 40000`):
+  `mode_ascii || 0x20 || name_bytes || 0x00 || b3_tree[32]`
+- Gitlink (`mode == 160000`), carrying a 1-byte tag before the target ID:
+  - Unmigrated legacy SHA-1 submodule: `160000 || 0x20 || name_bytes || 0x00 || 0x01 || sha1[20]`
+  - Resolved BLAKE3 submodule: `160000 || 0x20 || name_bytes || 0x00 || 0x02 || b3_commit[32]`
+  - Unmigrated SHA-256 submodule: `160000 || 0x20 || name_bytes || 0x00 || 0x03 || sha256[32]`
+
+How a verifier selects `0x01`/`0x03` vs. `0x02`: when computing the tree digest of a carrying commit, if the commit includes a `bolt-gitlink blake3 <sub_oid> <sub_b3>` header matching the gitlink's `<sub_oid>` (20-byte SHA-1 in SHA-1 repositories, 32-byte SHA-256 in SHA-256 repositories), the verifier MUST encode that entry with tag `0x02 || sub_b3`. Otherwise (including for all plain commits), the verifier MUST encode it with tag `0x01 || sha1[20]` in SHA-1 repositories or `0x03 || sha256[32]` in SHA-256 repositories.
+
+When writing `bolt-gitlink` headers for locally checked-out submodules, a writer MUST verify the submodule commit chain before recording `<sub_b3>` so a forged submodule header is never copied into the parent commit.
+
+`b3_tree = BLAKE3_derive_key(CTX_DIR, canonical_tree_bytes)`
+
+### 2.3 Commit (`CanonicalCommit` and `b3_commit`)
+
+A raw Git commit splits at the first `\n\n` into `header_bytes` and optional `body_bytes` (everything after `\n\n`). If `\n\n` is absent, `header_bytes` is the entire object and `body_bytes` is absent.
+
+Header validation rules (applied before canonicalization):
+
+- The first line of `header_bytes` MUST be `tree <git_oid>`. An empty `header_bytes`, a continuation line (beginning with ASCII space, `0x20`) before the `tree` line, or any other header before the `tree` line MUST be rejected.
+- `header_bytes` MUST NOT contain a second line beginning with `tree `.
+- Every `parent <git_oid>` line MUST directly follow the `tree` line or another `parent` line. A `parent ` line after any other line (for example, after `author` or `committer`) MUST be rejected: stock Git does not record such a line as a parent, so binding it into `b3_commit` would commit to a parent that Git does not see.
+- `<git_oid>` in `tree` and `parent` lines is the repository's native lowercase hexadecimal Git object ID (40 hex characters in SHA-1 repositories; 64 hex characters in SHA-256 repositories).
+
+A commit that fails these rules has no `b3_commit`: implementations MUST apply them before building a `CanonicalCommit`, and verifiers MUST reject such a commit as `malformed` (§3.1).
+
+A `CanonicalCommit` is constructed from `(b3_tree, ordered parent b3_commit list, raw_commit)` as follows:
+
+1. Emit `tree <64-hex b3_tree>\n`.
+2. For each parent in commit parent order, emit `parent <64-hex b3_parent>\n`.
+3. Scan `header_bytes` line by line (split on `\n`). Strip every header whose name (including its trailing space) is one of:
+   - `tree `
+   - `parent `
+   - `bolt-tree `
+   - `bolt-parent `
+   - `bolt-gitlink `
+   - `signet-tree ` and `signet-parent ` (headers written by the sibling `git-signet` tool)
+   - `gpgsig ` and `gpgsig-sha256 `
+   Along with each stripped header, strip all immediately following continuation lines beginning with ASCII space (`0x20`). As a byte transform, steps 3–5 are defined for any input: a continuation line appearing before any header line is not attached to any header and is copied unchanged, as is an otherwise empty header line. The transform itself checks no header semantics, which is why the header validation rules above come first; a commit that passed them starts with its `tree` line, so it never has a continuation line before its first header.
+4. Copy every remaining header line (such as `author`, `committer`, `encoding`, `mergetag`, and any other custom headers) and its continuation lines unchanged, each followed by `\n`. Note: `mergetag` headers are not stripped; if a commit embeds a signed SHA-1 merge tag, that raw `mergetag` block remains part of the canonical commit bytes.
+5. Body and trailing newline:
+   - If `body_bytes` is present (including empty `body_bytes = ""`), emit `\n` followed by `body_bytes` verbatim (preserving whether `body_bytes` ends with `\n` or not).
+   - If `body_bytes` is absent (no `\n\n` separator in `raw_commit`), `header_bytes.split('\n')` emits any trailing empty element as a blank line, and if at least one header line or parent line was emitted, strip the single trailing `\n`.
+
+Note on tree mode classification: exact octal mode `40000` is classified as a directory (`tree` object), exact octal mode `160000` is classified as a gitlink (submodule), `S_IFREG` (`100000`–`107777`) and `S_IFLNK` (`120000`–`127777`) modes are hashed as `blob` objects (failing closed if the target object is not a blob), and any other mode (which Git's `canon_mode()` classifies differently from a blob) MUST be rejected as malformed.
+
+Note on `bolt-gitlink` headers: every `bolt-gitlink` header on a carrying commit MUST match at least one `160000` gitlink entry in that commit's tree; unmatched `bolt-gitlink` headers are rejected as `malformed`.
+
+`b3_commit = BLAKE3_derive_key(CTX_COMMIT, canonical_commit_bytes)`
+
+## 3. Overlay headers and verification
+
+*Peeling, defined once:* `peel(obj)` follows annotated tag objects (validating each tag's declared target type against its target's actual type, rejecting cycles and chains longer than 64 tags) until a non-tag object; it is undefined (a peel error) on type mismatch, cycles, overlong chains, or missing objects. In commit-chain verification (§3.2), verification of a tag is verification of `peel(tag)` only; no tag-object field is bound by `b3_commit` (§5.1). (Signed anchor-tag verification additionally checks tag signatures, tag-name headers, and body trailers per §6.1.) The *order* of the verification walk (breadth-first, depth-first, or any other) cannot change any verification outcome or reported coverage set: outcomes are a function of the stored objects, the shallow set, and the expected digest (if any) alone.
+
+### 3.1 Commit headers
+
+In the rules below, `<git_oid>` is the repository's native lowercase hexadecimal Git object ID (40 hex characters in SHA-1 repositories; 64 hex characters in SHA-256 repositories). A commit is classified by its `bolt-*` headers:
+
+- Plain commit (`status: absent`): contains no `bolt-tree`, `bolt-parent`, or `bolt-gitlink` headers of any algorithm. (Under frozen `git-bolt-blake3-v1`, a `bolt-links` header is NOT a v1 overlay header: §2.3 copies it verbatim as ordinary commit bytes bound by H1, and a commit carrying only `bolt-links` has H1 status `absent`; see `SPEC-v3.md` for `git-bolt-blake3-v3`.)
+- Carrying commit (`status: verified` once checked): contains exactly one `bolt-tree blake3 <tree_oid> <64-hex b3_tree>` whose `<tree_oid>` equals the commit's `tree` line, one `bolt-parent blake3 <64-hex b3_parent>` line per `parent` line (in parent order), and zero or more `bolt-gitlink blake3 <sub_oid> <64-hex sub_b3>` lines (conflicting duplicate entries for the same `<sub_oid>` MUST be rejected).
+- Stale commit (`status: stale`): contains one `bolt-tree blake3 <tree_oid> <b3_tree>` whose `<tree_oid>` does NOT equal the commit's `tree` line, and whose `bolt-parent` count matches the commit's `parent` count. Repeating `<tree_oid>` lets verifiers distinguish a commit amended without the hook active (non-carrying in transparent mode, rejected by strict callers via `require_verified()`) from a corrupted tree.
+- Unsupported-only commit (`status: unsupported`): contains no `blake3` v1 headers, and one or more `bolt-tree`, `bolt-parent`, or `bolt-gitlink` headers whose algorithm token is valid ASCII graphic text other than `blake3` (for example, `blake3-v2`).
+
+**Mixed recognized and unrecognized headers:** If a commit carries BOTH `blake3` headers and companion `bolt-*` headers for one or more unrecognized algorithm tokens:
+- Any valid supported `blake3` commitment yields `status: verified` while reporting the unrecognized companion tokens separately (`unknown_companion_algorithms`), so a policy requiring `git-bolt-blake3-v1` may accept it or inspect companion tokens as needed.
+- Any malformed `blake3` header set (`status: malformed`) or digest mismatch (`status: digest_mismatch`) MUST fail EVEN WHEN unrecognized companion algorithm headers are also present.
+- Missing or unreadable Git objects MUST be reported as a store error distinct from `CommitmentStatus` so strict callers always distinguish incomplete verification from cryptographic or structural failures.
+
+The literal token `blake3` maps permanently to profile `git-bolt-blake3-v1` (§0.1); unrecognized algorithm payloads do not require UTF-8 validity, though their algorithm token itself MUST be non-empty ASCII graphic characters. Any `bolt-parent` or `bolt-gitlink` header without a `bolt-tree` header, duplicate `bolt-tree blake3` headers, or mismatched `bolt-parent` count (even on a stale commit) MUST be rejected as `malformed`.
+
+When commit stamping is enabled on a v1/v2 writer (historical behavior; v3 writers emit only `bolt-links blake3-v3` per `SPEC-v3.md`), inserting headers into a new local commit placed them immediately after the `committer ` header block (including any space-prefixed continuation lines, or at the end of headers if `committer ` is absent), replacing prior `bolt-*` headers while preserving unrelated headers intact. Already-carrying commits are left untouched without modifying or re-verifying any signature they carry. For non-carrying signed commits stamped by hooks with the default `bolt.resign = true`, git-bolt cryptographically verifies the native signature (`gpgsig` in SHA-1 repositories, `gpgsig-sha256` in SHA-256 repositories), inserts the stamp header, and re-signs with the same key (§5.2); when `bolt.resign = false`, a commit carries a foreign signature header, re-signing fails, or stamping is invoked via the non-resigning library API, the original commit bytes and signature coverage are preserved untouched. Annotated tag objects are never modified.
+
+### 3.2 Chain verification algorithm
+
+Starting from a target object (peeling up to 64 annotated tag layers, validating each tag's declared target type against the target object's actual type before classifying non-commits, and rejecting cycles):
+
+1. Maintain a fresh, memory-only memoization map for blobs, plain trees, and commits for the duration of the operation.
+2. Perform a post-order depth-first walk from `tip`:
+   - For a carrying commit:
+     a. Compute `actual_tree` from the commit's `tree` object using the commit's `bolt-gitlink` map (rejecting unmatched `bolt-gitlink` entries as `malformed`). If `actual_tree != expected_tree`, fail.
+     b. Compute and memoize `b3_commit` using `expected_tree` and `expected_parents`.
+     c. If `allow_shallow` is true and the commit's `<git_oid>` appears in `.git/shallow`, stop walking its parents (recording that a shallow graft was reached).
+     d. Otherwise, for each `(parent_oid, expected_parent_b3)` pair, compute `actual_parent_b3` (which walks any plain ancestor history once if the parent is not carrying) and fail if `actual_parent_b3 != expected_parent_b3`. Enqueue `parent_oid` if not yet visited.
+   - For a plain or stale commit: read its tree object to report legacy gitlink submodule coverage, and unless stopped at a permitted shallow graft, enqueue all `parent` commits to check whether any carrying commits exist deeper in history.
+3. If an expected BLAKE3 tip digest was supplied (via `--expect` or a refname pin) or explicitly requested by the caller, compute `tip`'s `b3_commit` if not yet memoized and fail if it differs.
+
+**Raw objects required & verification coverage reporting:**
+- Recomputing and verifying a commit requires reading: (a) every reachable commit object up to root commits (or `.git/shallow` grafts when `allow_shallow = true`), (b) every tree and subtree object of verified carrying commits (plus trees of plain ancestors when computing a parent digest), and (c) every blob object referenced by those trees. Missing or unreadable objects cause an explicit store error (incomplete verification).
+- Verification results report **ancestry coverage** per target tip (`CompleteToRoots` vs. `ShallowBoundary { grafts }`), including across shared multi-ref sessions (`VerifySession`) on cache hits and regardless of tip verification order.
+- Verification results report **submodule coverage** for the target commit's tree using three distinct counters:
+  1. Legacy gitlinks (Rust 1.x field `legacy_sha1_gitlinks`; JSON key `legacy_sha1_gitlinks` on SHA-1 repos and `legacy_sha256_gitlinks` on SHA-256 repos): `mode 160000` entries encoded with legacy `0x01 || sha1[20]` or `0x03 || sha256[32]` (partial coverage — no BLAKE3 binding).
+  2. `asserted_blake3_gitlinks`: `mode 160000` entries encoded with `0x02 || sub_b3` bound in the verified superproject tree via `bolt-gitlink`, without inspecting the submodule's own raw objects.
+  3. `verified_submodules`: submodules whose own raw objects were independently verified locally against `sub_b3` (via `verify_checked_out_submodules` / `git bolt check --verify-submodules`).
+
+### 3.3 `reference-transaction` hook and `bolt.missing` policy
+
+In the `prepared` phase, Git passes lines of the form `<old_id> <new_id> <refname>` separated by exact ASCII spaces (`0x20`) on stdin (capped at 64 MiB), where `<old_id>` and `<new_id>` are each either a lowercase hex `<git_oid>` matching the repository's object format (40 hex for SHA-1, 64 hex for SHA-256) or `ref:<non-empty-target>`. Malformed lines or format mismatches MUST fail the transaction. (*Note:* when `bolt.notebook = true`, the hook also records and checks every verified commit, tree, and blob in the session — plus direct tree/blob refs — against the local Notebook per §6.2.)
+
+Read `bolt.missing` verbatim from repository config (stripping only Git's trailing line terminator; surrounding whitespace is rejected). Default is `ignore`; valid values are `ignore`, `warn`, and `error`; any other value fails. For each update whose target changes to a non-zero object ID:
+
+1. Extract any optional digest pin from `<refname>` (§4).
+2. In a non-bare repository, local/operational refs are `HEAD`, `AUTO_MERGE`, names ending in `_HEAD` with no `/`, `refs/heads/*`, `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/rewritten/*`, and `refs/jj/*`. No other refs are local/operational. This distinction affects only the missing-header policy in step 5, not digest pins or chain verification.
+3. Peel the target object to a commit. If peeling reports a non-commit target (`NotACommit`), fail if a digest pin is present and otherwise ignore. Any other peel error (such as a tag type mismatch, tag cycle, or missing object) MUST fail.
+4. Run chain verification (§3.2) with `allow_shallow = true`. A plain tip does not exempt its ancestors from verification, even for a local branch with `bolt.missing = ignore`. A previous Notebook observation of a Git object ID alone is not evidence that verification can stop there.
+5. If the peeled tip commit is not a carrying commit and the ref is NOT a local/operational ref (that is, any remote-tracking ref `refs/remotes/*`, tag `refs/tags/*`, `refs/replace/*`, or any ref in a bare repository):
+   - `ignore`: allow.
+   - `warn`: print a warning to stderr and allow.
+   - `error`: abort the transaction.
+
+## 4. Optional digest-pinned ref names
+
+To parse an optional commit pin from a ref name:
+
+1. Split the ref name on `'/'` into path segments, and split each segment on `'.'` or `'+'` into tokens.
+2. For any token starting with `"blake3-"`, let `payload` be the remainder:
+   - If `payload` is exactly 64 ASCII hex characters, decode it strictly as lowercase hex (rejecting uppercase). If multiple pins appear in the same ref name and disagree, reject.
+   - Otherwise, reject as a malformed pin if `payload` has length `>= 8` consisting exclusively of ASCII hex digits, OR begins with `>= 8` ASCII hex digits followed by `'-'`, `'~'`, `'^'`, `'@'`, or `':'`, OR has length `>= 40` with no `'-'` separator (catching truncated/mistyped hashes while allowing descriptive hyphenated branch names such as `blake3-migrate-hashing-subsystem-to-new-streaming-api`).
+3. If a valid pin was found and the ref string contains `'^'`, `'~'`, or `".."`, reject as an ambiguous revision walk. Digest-pinned refs MUST be direct refs (symbolic targets under a pinned refname are rejected).
+
+When enforced on an annotated tag ref (such as `refs/tags/v1.0+blake3-<64-hex>`), the pin binds the peeled target commit's `b3_commit` ID.
+
+## 5. What a Git Bolt commitment binds (and reliance boundaries)
+
+A verified `b3_commit` digest supports specific content-integrity claims and leaves other security claims outside its scope. Integrators MUST understand this boundary so they do not over-rely on a commit digest for claims that require separate authenticated evidence.
+
+### 5.1 Commit scope, replacement, stripped headers, and tag peeling
+
+Given a verified `b3_commit = H`:
+
+- **Bound by `H` (256-bit BLAKE3 collision resistance):**
+  - Every blob in the commit's tree (`CTX_FILE`) and the complete sorted directory hierarchy (`CTX_DIR`), including normalized octal file modes and validated non-duplicate entry names (§2.1–§2.2).
+  - The ordered list of parent commits (`parent <64-hex b3_parent>`), recursively binding ancestor trees and commits down to the root commits — **except** where verification stops at a `.git/shallow` graft under `allow_shallow = true` (use `--no-shallow` to require roots). A shallow graft yields a strictly **weaker guarantee**: the graft commit's own tree and headers remain bound, but its ancestry below the graft is explicitly *not* covered, and missing parent objects are acceptable if and only if the graft commit itself is listed in `.git/shallow` (whose contents are a local, unauthenticated declaration; §0.2). When `allow_shallow = true` encounters a plain shallow graft below a carrying commit, that branch's `bolt-parent` edge cannot be recomputed above the graft; callers requiring complete parent-edge verification across plain history MUST pass `--no-shallow`.
+  - Every non-stripped commit header verbatim (`author`, `committer`, `encoding`, `change-id`, `mergetag`, and any other unstripped custom header) and the exact raw commit message body bytes, including whether a trailing `\n` is present (§2.3). Note that `mergetag` is **not** stripped, so any embedded signed SHA-1 merge tag remains part of `CanonicalCommit`.
+  - Submodule gitlink entries (`mode 160000`), with an explicit coverage distinction:
+    - If a matching `bolt-gitlink blake3 <sub_oid> <sub_b3>` header is present, the canonical tree encodes `0x02 || sub_b3`. Verifying the superproject alone proves that `b3_tree` commits to that **asserted** `<sub_b3>` value; it does **not** verify the submodule's own raw objects unless the submodule repository is independently checked out and verified.
+    - Otherwise (plain commits or submodules without a `bolt-gitlink` header), the canonical tree encodes `0x01 || sha1[20]` (SHA-1 repositories) or `0x03 || sha256[32]` (SHA-256 repositories), binding only the unmigrated Git submodule commit ID.
+- **NOT bound by `H`:**
+  - **Raw Git `tree` and `parent` IDs:** these are replaced by `b3_tree` and `b3_parent` in `CanonicalCommit`. Any two raw Git commit objects whose canonical trees, ordered parent `b3_commit`s, non-stripped headers, and message bodies agree map to the same `b3_commit` (for example, a plain commit and its `bolt-tree`/`bolt-parent`-carrying counterpart, or a SHA-1 repository migrated to SHA-256 without unasserted submodules; note that an unasserted submodule changes from `0x01 || sha1[20]` to `0x03 || sha256[32]` across object formats, and adding or removing a `bolt-gitlink` assertion changes legacy `0x01`/`0x03` to `0x02 || b3_commit`).
+  - **Overlay headers:** `bolt-tree`, `bolt-parent`, `bolt-gitlink`, `signet-tree`, and `signet-parent` (and their continuation lines) are stripped by exact header-name prefix regardless of algorithm token. Adding or removing `bolt-tree`, `bolt-parent`, `signet-tree`, or `signet-parent` headers never changes `b3_commit` (provided the commit remains otherwise valid and its effective tree/parent digests are unchanged). Adding, removing, or modifying a `bolt-gitlink` header changes `b3_tree` and `b3_commit` whenever it changes the effective gitlink assertion map for a referenced submodule OID (§2.2); adding or removing an identical duplicate assertion leaves that map unchanged, while conflicting duplicate assertions are malformed. Under frozen `git-bolt-blake3-v1`, `bolt-links` is **not** stripped and remains part of `CanonicalCommit` (`SPEC-v3.md`).
+  - **Signature headers:** `gpgsig` and `gpgsig-sha256` (and their continuation lines) are stripped. An unsigned commit, a GPG-signed commit, and an SSH-signed commit by a different key share the exact same `b3_commit`.
+  - **Annotated tag objects:** `peel_to_commit` peels up to 64 annotated tag layers to the target commit (§3.2). Consequently, `b3_commit` binds **none** of an annotated tag's own fields — not the tag name, tagger identity, tag timestamp, tag message, or tag signature. Even on a digest-pinned annotated tag (`refs/tags/v1.0+blake3-<64-hex>`), the pin binds the peeled target commit's `b3_commit`, not the tag object wrapper.
+
+### 5.2 Binding independent signature and approval evidence to the same raw commit
+
+Because `b3_commit` strips `gpgsig` and `gpgsig-sha256`, it proves content integrity only — never signer identity, key identity, or human/CI approval. Integrators combining `git-bolt` with signatures or approvals have two distinct patterns with different security properties:
+
+1. **Direct BLAKE3 attestation (recommended):** Sign an explicit, domain-separated statement (for example, an in-toto/DSSE attestation, release manifest, multisig approval, or post-quantum signature) that binds the **signer/key identity**, any **policy claims** (§5.3), and **`b3_commit = H`**. On verification, check the signature against `H` and locally recompute `b3_commit` from the **exact raw commit and tree objects** consumed by the build or deployment. Because the signature directly covers 256-bit BLAKE3 `H`, even a complete SHA-1 collision break cannot substitute different canonical content covered by the profile (noting that raw commits differing only in omitted headers such as `gpgsig` share `H`, and legacy `0x01` gitlinks bind only the submodule SHA-1; a consumer requiring literal raw-object byte identity can additionally authenticate a digest of the exact raw commit bytes and verify it against the bytes consumed).
+2. **Legacy commit signature (`gpgsig` / `gpgsig-sha256`) on the raw commit:** Stock Git signatures sign raw commit bytes (excluding the signature header itself). Because multiple distinct raw commits (e.g., signed vs. unsigned or carrying) can share one `b3_commit`, and because mutable refnames can move between steps, a verifier MUST NOT resolve a ref name separately for signature verification and digest verification. Instead, read the raw commit bytes **once** by immutable object ID, verify the signature against those exact raw commit bytes, and compute/verify `b3_commit` from those **same raw commit bytes**. When a hook stamps a non-carrying signed commit under the default `bolt.resign = true`, `git-bolt` cryptographically verifies the native signature (`gpgsig` in SHA-1 repositories; `gpgsig-sha256` in SHA-256 repositories), inserts its commitment header (`bolt-links blake3-v3` on v3 writers; `bolt-tree`/`bolt-parent`/`bolt-gitlink` on historical v1/v2 writers), and re-signs with the same key so the new signature covers the inserted commitment as well; when a commit is already carrying, `bolt.resign = false`, re-signing fails, or the commit carries a foreign signature header (`gpgsig-sha256` in a SHA-1 repo or `gpgsig` in a SHA-256 repo), `git-bolt` leaves the original commit bytes and existing signature coverage unchanged.
+
+### 5.3 Separate claims requiring authenticated bindings
+
+`b3_commit` does **not** bind any of the following claims; any policy enforcing them MUST supply separate authenticated evidence binding the claim together with `b3_commit`:
+
+- **Repository identity:** `b3_commit` contains no repository URL, organization, or tenant identifier. A verified commit from an attacker's fork or an unrelated repository produces the identical `b3_commit` (cross-repository replay). Likewise, `signed-tag <owner/repo>` (§6.3) delegates signature verification to stock `git verify-tag` with no per-repository key scoping: any key Git is configured to accept (`gpg.ssh.allowedSignersFile`, OpenPGP keys, or X.509 certificates) can satisfy `signed-tag` across repositories unless the caller separates signers into separate Git configurations or CI jobs.
+- **Branch identity:** `b3_commit` contains no branch name (`main` vs. `staging` vs. `experimental`) and provides no monotonicity or rollback prevention on mutable branches.
+- **Release-tag identity:** `b3_commit` contains no tag name, version string, or annotated tag metadata. An adversary who controls an unsigned Git host can rename `v1.0.0-rc1+blake3-<H>` to `v1.0.0+blake3-<H>` and `git-bolt` will still verify `H`.
+- **Ordered-stack and review approval:** Although `b3_commit` commits to the ordered parent DAG, it does not attest which base commit a reviewer inspected, whether each commit in an ordered stack was individually approved for a target branch, or whether CI passed. Furthermore, server-side **Squash and Merge** synthesizes a new commit with a different `b3_commit` (retaining only `b3_tree` equivalence, not commit-chain continuity).
+
+**Digest-bound tags (`<tag>+blake3-<64-hex>`):** For releases, dependency pins, and CI pipelines operating over stock Git hosts, digest-bound tags such as `v1.2.3+blake3-<64-hex>` (§4, [ADVANCED.md](ADVANCED.md#4-digest-bound-tags-tagblake3-64-hex)) are valid Git tag names and valid SemVer build metadata, require zero server changes, and are checked by the `reference-transaction` hook during `git fetch` as well as by `git bolt verify`, `git bolt verify history` (alias `check`), and `git bolt fsck` even while a repository stays in default `bolt.missing = ignore` mode. For signed releases with plain SemVer names, see §6.1; a name pin and a `Bolt-Commit:` trailer MUST agree when both are present (§6.1 rule 4). Be explicit about the reliance boundary: `git-bolt` enforces that the fetched commit matches `<64-hex>`, while reliance on the mapping from `(repository, release version)` to the string `v1.2.3+blake3-<64-hex>` comes from whichever authenticated channel delivered that tag string (such as a signed release announcement, signed attestation, or pinned manifest).
+
+### 5.4 Local-inspection scope vs. claims about a host
+
+A `git-bolt` verification run describes **only the exact objects read from the local object store during that invocation** (bounded by `.git/shallow` grafts when `allow_shallow = true` and excluding uninspected submodule repositories).
+
+Passing `git bolt verify history` (alias `check`) or `git bolt fsck` locally makes **no claim** about:
+
+- What a remote Git host serves to other clients (split-view / equivocation attacks);
+- What the host serves at a later time (time-of-check/time-of-use ref changes or rollbacks); or
+- Whether the local store was modified between a fetch and a subsequent build unless verification runs over the exact commit/tree consumed by the build.
+
+Any claim about what a remote host serves requires authenticated evidence from that host or independent observers — such as host-signed ref advertisements/receipts, host-issued OIDC/SLSA build provenance, or an append-only transparency log / multi-vantage witness monitoring advertised refs.
+
+## 6. Anchors & Notebook formats (v2.0, zero commit mutation)
+
+The canonical `git-bolt-blake3-v1` object digests (§1–§2) are unchanged and work identically on plain untouched Git repositories without `bolt-*` commit headers. Version 2.0 layers three strictly parsed text formats over those exact digests:
+
+### 6.1 Signed BLAKE3 anchor tags (`Bolt-Tree:` and `Bolt-Commit:`)
+
+An annotated or signed Git tag object carries its canonical single-commit tree digest and full-history commit digest as trailer lines in the tag message body (strictly before any signature armor delimiter `-----BEGIN `):
+
+```text
+Bolt-Tree: blake3:<64-lowercase-hex>
+Bolt-Commit: blake3:<64-lowercase-hex>
+```
+
+Normative verification rules:
+1. Ignore all bytes at and after the first line starting with `-----BEGIN ` (so unsigned text appended after signature armor cannot spoof or inject a trailer).
+2. Duplicate `Bolt-Tree:` or duplicate `Bolt-Commit:` lines before signature armor, or any malformed line, MUST be rejected.
+3. The tag object's signed `tag <name>` header MUST exactly equal the ref name stripped of `refs/tags/` (rejecting server-side tag-rename spoofing).
+4. If the tag name ALSO carries a §4 digest pin (`+blake3-<64-hex>`, `/blake3-<64-hex>`, or `.blake3-<64-hex>`), it commits strictly to `b3_commit` and MUST agree with `Bolt-Commit:` when present (and in shallow `--tree-only` mode MUST be accompanied by a matching signed `Bolt-Commit:` body trailer).
+5. In default full-history verification, recompute `b3_tree` (when `Bolt-Tree:` is present) and `b3_commit` (when `Bolt-Commit:` or a §4 name pin is present) of the peeled target commit (§2) and verify exact equality. In shallow `--tree-only` mode, `Bolt-Tree:` MUST be present and match the freshly computed `b3_tree`.
+6. Signature verification delegates directly to Git's native `git verify-tag` (supporting SSH, OpenPGP, and X.509 via the user's or CI runner's Git configuration; `git-bolt` owns no key files). Signatures are checked on exact immutable tag OIDs before parsing trailers so unsigned or unauthorized decoy tags cannot DoS a valid signed tag.
+
+### 6.2 Local append-only observation Notebook (`# git-bolt-notebook-v1`)
+
+A 256-way sharded directory of UTF-8 TSV files (default `~/.local/share/git-bolt/notebook/<00..ff>.tsv`, shard selected by the first byte of `<git-oid>`, mode `0700` dir / `0600` files on Unix; explicit single `.tsv` files are also supported):
+
+```text
+# git-bolt-notebook-v1
+<kind>\t<git-oid>\t<64-lowercase-hex-blake3>
+```
+
+where `<kind>` is one of `blob`, `tree`, or `commit`, and `<git-oid>` is 40 lowercase hex (SHA-1) or 64 lowercase hex (SHA-256). Blank lines and `#`-prefixed comments after line 1 are ignored; truncated 0-byte existing files MUST be rejected. Duplicate `<git-oid>` rows with either a different BLAKE3 digest or a different `<kind>` (cross-type OID reuse) MUST be rejected as a disagreement (exit `2`; only two distinct objects hashed by Git to one Git ID constitute proof of a hash collision, exit `4`). Concurrent writers MUST acquire an exclusive OS directory advisory lock, reload and verify all touched shards BEFORE writing any shard (failing atomically with zero partial writes on collision), and refuse symlink targets.
+
+### 6.3 External pin policy (`.bolt/policy`) and lockfile (`.bolt/pins.lock`)
+
+Workflow YAML files (`.github/workflows/*.yml`) are strictly read-only — `git-bolt` never writes into workflow YAML. Default `.bolt/policy`, `.bolt/pins.lock`, and `.github/workflows` paths are resolved relative to the repository worktree root.
+
+- **Policy file (`.bolt/policy`, header `# git-bolt-policy-v2`):** Human-authored line-oriented policy:
+  ```text
+  # git-bolt-policy-v2
+  unlisted = error | ignore
+  signed-tag <owner/repo> [tree|commit]
+  pin <owner/repo> [tree|commit]
+  ```
+  - `unlisted` defaults to `error`; duplicate `unlisted`, duplicate `signed-tag <repo>`, duplicate `pin <repo>`, or unknown directives MUST fail closed.
+  - Scope defaults to `tree` (fast `--depth=1` `b3_tree` verification via `git ls-remote --tags` + ephemeral shallow fetch); `commit` (or CLI `--full-history`) requires full-history `b3_commit` verification back to root. `verify pins` and `lock` share the exact same effective scope derivation (elevating to `commit` whenever either `pin <repo> commit` or `signed-tag <repo> commit` applies across any active policy layer).
+  - `signed-tag` delegates signature verification directly to Git's native `git verify-tag` (zero key files or signer paths inside `.bolt/`).
+  - Optional personal policy layers (`.git/bolt/policy` and `$XDG_CONFIG_HOME/git-bolt/policy`, enabled via `--personal`) compose with `.bolt/policy` by **additive AND** (a personal layer can only tighten requirements, never weaken repo policy).
+- **Lockfile (`.bolt/pins.lock`, header `# git-bolt-pins-v2`):** Machine-maintained strict UTF-8 TSV:
+  ```text
+  # git-bolt-pins-v2
+  <repo-spec>\t<git-oid>\t(tree|commit):blake3:<64-lowercase-hex>
+  ```
+  where `<repo-spec>` is `owner/repo` (case-insensitive, normalized to ASCII lowercase and resolved via `--github-base` or CLI `--map`) by default; raw URL remotes (`https://`, `http://`, `ssh://`, `file://`) require explicit opt-in via `--allow-custom-remotes` or CLI `--map`. Empty files, symlinks, non-regular files, and conflicting entries for the same `(repo-spec, git-oid)` MUST be rejected. `git bolt lock` MUST refuse to overwrite an existing `(repo-spec, git-oid)` with a different digest at its recorded scope (exit code `2`), MUST refuse to downgrade a `commit`-scoped entry to `tree`, and MUST preserve standalone repository entries (entries whose `<repo-spec>` is not rewritten by any scanned workflow, including signed-only repositories) while pruning obsolete SHAs of lock-governed workflow repositories on Dependabot bumps, and `verify pins` enforces policy rules against standalone entries identically to workflow entries.
+- **Workflow `uses:` parser:** Tracks non-`uses:` YAML block scalars (`run: |`, including sequence-item headers `- name: |`) cleanly while failing closed on floating refs (unless ignored by `unlisted = ignore`), bare CR / Unicode line separators / C0 control characters, `${{` expressions inside `uses:`, and unsupported `uses:` forms (flow mappings/sequences `{ uses: ... }` / `[ { uses: ... } ]`, quoted `"uses":`/`'uses':`, explicit mapping keys `? uses`, block scalars `|`/`>`, empty multi-line `uses:`, or anchors/tags/aliases).
+
+### 6.4 Unobtrusive `BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`, `GBIX` v1)
+
+An optional, strictly **untrusted** 256-way sharded binary commit index stored as a Git commit under a hidden non-branch ref (default `refs/bolt/index`, invisible to working trees and default `git clone` refspecs). It maps **commits only** — once a commit's native SHA-1 or SHA-256 Git OID is resolved, stock Git fetches and addresses its trees and blobs natively and `git-bolt` verifies every byte.
+
+- **Tree layout (strictly 2 levels):**
+  - Root tree contains at most two `040000 tree` entries: `h1` (mapping canonical H1 commit digests, §2) and/or `h3` (mapping canonical `blake3-v3` commit digests, `SPEC-v3.md`).
+  - Each family tree contains at most 256 `100644 blob` entries named `<00..ff>` (two lowercase hex characters matching byte `0` of the BLAKE3 digest; empty shards are omitted). Any non-blob entry, symlink, unexpected directory, or duplicate shard name MUST be rejected.
+- **Shard binary format (`GBIX` v1, big-endian, capped at `16 MiB` per shard):**
+  ```text
+  bytes  0..4  : magic = "GBIX"
+  byte   4     : version = 1
+  byte   5     : oid_len = 20 (SHA-1) or 32 (SHA-256)
+  byte   6     : kind = 1 (H1) or 3 (H3)
+  byte   7     : shard_byte = 0x00..=0xff (MUST equal the <00..ff> shard filename)
+  bytes  8..12 : count = u32 big-endian record count
+  bytes 12..16 : reserved = 0u32 (MUST be zero)
+  bytes 16..   : `count` fixed-width records of length `31 + oid_len` bytes:
+                   [ blake3[1..32] (31 bytes) ] [ git_oid (oid_len bytes) ]
+  ```
+- **Normative validation & security rules:**
+  1. Readers MUST enforce exact byte length `16 + count * (31 + oid_len)`, bounded `<= 16 MiB` reads (via bounded `git cat-file --batch` checking object type `blob` and declared size before allocating), `oid_len` matching the repository object format, `kind` and `shard_byte` matching the requested shard path, `reserved == 0`, and **strict lexicographic ascending row order** with zero duplicates across all `count` rows.
+  2. Prefix lookups accept `8..=64` lowercase hex characters (even or odd length) and MUST fail closed on ambiguous prefixes matching more than one distinct BLAKE3 digest. Remote `index fetch` MUST require a full 64-hex (256-bit) digest.
+  3. **Untrusted hint boundary:** Neither local `index lookup` (default) nor remote `index fetch` may ever accept an unverified hint as valid. Every locally available candidate commit MUST be cryptographically verified against the requested 256-bit BLAKE3 digest (`--no-shallow` by default); any cryptographic disagreement MUST fail closed with exit `2` (`StatedDigest`), must never be masked by a subsequent operational error, and must never create or modify any target `--into` ref.
+  4. **Incremental build consistency:** `index update` MUST refuse shallow clones, separate trusted local incremental checkpoints from untrusted published refs, automatically rebuild whenever reachable history shrinks (branch/tag deletion or rewind) so incremental updates and clean `--rebuild` produce identical shard maps, and publish atomically via compare-and-swap `git update-ref --no-deref <ref> <new> <old-or-zeros>`.
+  5. **Hook & audit isolation:** `refs/bolt/index` (and `refs/remotes/*/bolt/index`) is skipped by `reference-transaction`, `fsck`, `coverage`, and `scan` so maintaining or fetching an index never breaks user branch policies. Remote `index fetch` runs partial-clone index fetches (`--depth=1 --filter=blob:none`) inside an isolated, hook-disabled scratch repository and never mutates the target repository's `promisor` / `partialclonefilter` configuration.
+
+
+===== FILE: tests/index.rs (424 lines) =====
+//! Integration and adversarial security tests for `git bolt index` (`refs/bolt/index`, GBIX v1).
+
+include!("../tools/require_nextest.rs");
+
+use git_bolt::git::{GitOid, GitRepo, ObjectFormat, resolve_real_git};
+use git_bolt::index::{DEFAULT_INDEX_REF, IndexKind, encode_shard};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const NULL_CFG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TestDir(PathBuf);
+impl TestDir {
+    fn create(label: &str) -> Self {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("git-bolt-index-{label}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn git_raw(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(resolve_real_git().unwrap());
+    cmd.current_dir(dir).args(args).env("GIT_CONFIG_GLOBAL", NULL_CFG).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = git_raw(dir, args, &[]);
+    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn git_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
+    let out = git_raw(dir, args, extra_env);
+    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn init_repo(dir: &Path, fmt: &str) {
+    git(dir, &["init", "-q", "-b", "main", &format!("--object-format={fmt}")]);
+    git(dir, &["config", "user.name", "Test User"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+}
+
+fn make_commit(dir: &Path, file: &str, contents: &str, msg: &str) -> String {
+    fs::write(dir.join(file), contents).unwrap();
+    git(dir, &["add", file]);
+    git(dir, &["commit", "-q", "-m", msg]);
+    git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn run_bolt_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_git-bolt"));
+    cmd.current_dir(dir).args(args).env("GIT_CONFIG_GLOBAL", NULL_CFG).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().unwrap()
+}
+
+fn run_bolt(dir: &Path, args: &[&str]) -> Output {
+    run_bolt_env(dir, args, &[])
+}
+
+fn ls_tree_blobs(repo: &Path, rev: &str) -> BTreeMap<String, String> {
+    let out = git(repo, &["ls-tree", "-r", "--full-tree", rev]);
+    let mut map = BTreeMap::new();
+    for line in out.lines() {
+        if let Some((meta, path)) = line.split_once('\t') {
+            let parts: Vec<&str> = meta.split_whitespace().collect();
+            if parts.len() == 3 {
+                map.insert(path.to_owned(), parts[2].to_owned());
+            }
+        }
+    }
+    map
+}
+
+fn bolt_id(repo: &Path, rev: &str, v3: bool) -> String {
+    let args: Vec<&str> = if v3 { vec!["id", "--v3", rev] } else { vec!["id", rev] };
+    let out = run_bolt(repo, &args);
+    assert!(out.status.success(), "git bolt id failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[test]
+fn index_update_incremental_noop_and_lookup_in_sha1_and_sha256() {
+    for fmt in ["sha1", "sha256"] {
+        let dir = TestDir::create(&format!("idx-{fmt}"));
+        let repo = dir.path();
+        init_repo(repo, fmt);
+
+        let mut oids = Vec::new();
+        for i in 1..=4 {
+            let oid = make_commit(repo, "f.txt", &format!("v{i}\n"), &format!("commit {i}"));
+            if i >= 3 {
+                let mut r = GitRepo::open(Some(repo)).unwrap();
+                let cur = GitOid::from_hex_auto(&oid).unwrap();
+                let stamped = git_bolt::chain::add_blake3_headers_to_commit(&mut r, &cur).unwrap();
+                git(repo, &["update-ref", "HEAD", &stamped.to_hex()]);
+                oids.push(stamped.to_hex());
+            } else {
+                oids.push(oid);
+            }
+        }
+
+        // 1. Full build (zero working-tree clutter).
+        let out1 = run_bolt(repo, &["index", "update", "--json"]);
+        assert!(out1.status.success(), "index update failed: {}", String::from_utf8_lossy(&out1.stderr));
+        let j1 = String::from_utf8_lossy(&out1.stdout);
+        assert!(j1.contains("\"updated\":true"), "{j1}");
+        assert!(j1.contains("\"incremental\":false"), "{j1}");
+        assert!(j1.contains("\"total_h1\":4"), "{j1}");
+        assert!(j1.contains("\"total_h3\":4"), "{j1}");
+        assert!(git(repo, &["status", "--porcelain"]).trim().is_empty(), "working tree must stay untouched");
+
+        let blobs_before = ls_tree_blobs(repo, DEFAULT_INDEX_REF);
+        assert!(!blobs_before.is_empty());
+
+        // 2. Immediate re-run is an instant no-op.
+        let out2 = run_bolt(repo, &["index", "update", "--json"]);
+        assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+        let j2 = String::from_utf8_lossy(&out2.stdout);
+        assert!(j2.contains("\"updated\":false"), "{j2}");
+        assert!(j2.contains("\"shards_written\":0"), "{j2}");
+
+        // 3. Add 1 new commit -> incremental update touches ONLY the 1 dirty h1 shard + 1 dirty h3 shard.
+        let c5 = make_commit(repo, "f.txt", "v5\n", "commit 5");
+        let h1_c5 = bolt_id(repo, &c5, false);
+        let h3_c5 = bolt_id(repo, &c5, true);
+        let h1_shard_c5 = format!("h1/{}", &h1_c5[..2]);
+        let h3_shard_c5 = format!("h3/{}", &h3_c5["blake3-v3:".len()..][..2]);
+
+        let out3 = run_bolt(repo, &["index", "update", "--json"]);
+        assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
+        let j3 = String::from_utf8_lossy(&out3.stdout);
+        assert!(j3.contains("\"updated\":true"), "{j3}");
+        assert!(j3.contains("\"incremental\":true"), "{j3}");
+        assert!(j3.contains("\"new_commits\":1"), "{j3}");
+        assert!(j3.contains("\"shards_written\":2"), "{j3}");
+        assert!(j3.contains("\"total_h1\":5"), "{j3}");
+
+        let blobs_after = ls_tree_blobs(repo, DEFAULT_INDEX_REF);
+        for (path, old_blob) in &blobs_before {
+            if path != &h1_shard_c5 && path != &h3_shard_c5 {
+                assert_eq!(blobs_after.get(path), Some(old_blob), "untouched shard {path} must keep identical Git blob OID");
+            }
+        }
+        let parents = git(repo, &["rev-list", "--parents", "-n", "1", DEFAULT_INDEX_REF]);
+        assert_eq!(parents.split_whitespace().count(), 1, "default index commit must be orphan");
+
+        // 4. --append creates a linear parent link to the previous index commit.
+        let prev_idx = git(repo, &["rev-parse", DEFAULT_INDEX_REF]).trim().to_owned();
+        let _c6 = make_commit(repo, "f.txt", "v6\n", "commit 6");
+        let out_app = run_bolt(repo, &["index", "update", "--append"]);
+        assert!(out_app.status.success(), "{}", String::from_utf8_lossy(&out_app.stderr));
+        let parents_app = git(repo, &["rev-list", "--parents", "-n", "1", DEFAULT_INDEX_REF]);
+        let parts: Vec<&str> = parents_app.split_whitespace().collect();
+        assert_eq!(parts.len(), 2, "--append index commit must have 1 parent");
+        assert_eq!(parts[1], prev_idx);
+
+        // 5. Lookup exact H1, exact blake3-v3 H3, and unambiguous 10-hex prefix.
+        let look_h1 = run_bolt(repo, &["index", "lookup", &h1_c5, "--json"]);
+        assert!(look_h1.status.success(), "{}", String::from_utf8_lossy(&look_h1.stderr));
+        let lj1 = String::from_utf8_lossy(&look_h1.stdout);
+        assert!(lj1.contains(&format!("\"git_oid\":\"{c5}\"")), "{lj1}");
+        assert!(lj1.contains("\"verified\":true"), "{lj1}");
+
+        let look_h3 = run_bolt(repo, &["index", "lookup", &h3_c5]);
+        assert!(look_h3.status.success(), "{}", String::from_utf8_lossy(&look_h3.stderr));
+        assert_eq!(String::from_utf8_lossy(&look_h3.stdout).trim(), c5);
+
+        let look_prefix = run_bolt(repo, &["index", "lookup", &h1_c5[..10]]);
+        assert!(look_prefix.status.success(), "{}", String::from_utf8_lossy(&look_prefix.stderr));
+        assert_eq!(String::from_utf8_lossy(&look_prefix.stdout).trim(), c5);
+
+        let look_miss = run_bolt(repo, &["index", "lookup", &"0".repeat(64)]);
+        assert_eq!(look_miss.status.code(), Some(1));
+    }
+}
+
+#[test]
+fn index_fetch_untagged_commit_from_remote_and_rejects_poisoned_index() {
+    let dir = TestDir::create("idx-fetch");
+    let src = dir.path().join("src");
+    let bare = dir.path().join("remote.git");
+    let client = dir.path().join("client");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&client).unwrap();
+
+    init_repo(&src, "sha1");
+    let c1 = make_commit(&src, "a.txt", "one\n", "first commit");
+    let c2 = make_commit(&src, "a.txt", "two\n", "second commit");
+    let c3 = make_commit(&src, "a.txt", "three\n", "third commit");
+
+    let h1_c1 = bolt_id(&src, &c1, false);
+    let h3_c2 = bolt_id(&src, &c2, true);
+
+    assert!(run_bolt(&src, &["index", "update"]).status.success());
+    let init_bare = git_raw(dir.path(), &["init", "--bare", "-q", bare.to_str().unwrap()], &[]);
+    assert!(init_bare.status.success());
+    git(&bare, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&src, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&src, &["push", "-q", "origin", "HEAD:refs/heads/main", "refs/bolt/index:refs/bolt/index"]);
+
+    init_repo(&client, "sha1");
+    let f1 = run_bolt(&client, &["index", "fetch", bare.to_str().unwrap(), &h1_c1, "--into", "refs/heads/got-h1", "--json"]);
+    assert!(f1.status.success(), "index fetch H1 failed: {}", String::from_utf8_lossy(&f1.stderr));
+    let fj1 = String::from_utf8_lossy(&f1.stdout);
+    assert!(fj1.contains(&format!("\"git_oid\":\"{c1}\"")), "{fj1}");
+    assert!(fj1.contains("\"partial_clone\":true"), "expected partial-clone single-shard fetch: {fj1}");
+    assert_eq!(git(&client, &["rev-parse", "refs/heads/got-h1"]).trim(), c1);
+
+    let f2 = run_bolt(&client, &["index", "fetch", bare.to_str().unwrap(), &h3_c2, "--into", "refs/heads/got-h3"]);
+    assert!(f2.status.success(), "index fetch H3 failed: {}", String::from_utf8_lossy(&f2.stderr));
+    assert_eq!(git(&client, &["rev-parse", "refs/heads/got-h3"]).trim(), c2);
+
+    // Adversarial test: poison remote refs/bolt/index so h1_c1 points to c3 instead of c1!
+    let dig_c1: [u8; 32] = git_bolt::hex::decode_lower_hex::<32>(&h1_c1).unwrap();
+    let poisoned_shard = encode_shard(ObjectFormat::Sha1, IndexKind::H1, dig_c1[0], &[(dig_c1, GitOid::from_hex_auto(&c3).unwrap())]).unwrap();
+    let shard_file = dir.path().join("poisoned-shard");
+    fs::write(&shard_file, &poisoned_shard).unwrap();
+    let blob_oid = git(&bare, &["hash-object", "-w", shard_file.to_str().unwrap()]).trim().to_owned();
+    let h1_tree_in = format!("100644 blob {blob_oid}\t{:02x}\n", dig_c1[0]);
+    let mut mkt = Command::new(resolve_real_git().unwrap()).current_dir(&bare).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    mkt.stdin.take().unwrap().write_all(h1_tree_in.as_bytes()).unwrap();
+    let h1_tree = String::from_utf8(mkt.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
+    let root_in = format!("040000 tree {h1_tree}\th1\n");
+    let mut mkt2 = Command::new(resolve_real_git().unwrap()).current_dir(&bare).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    mkt2.stdin.take().unwrap().write_all(root_in.as_bytes()).unwrap();
+    let root_tree = String::from_utf8(mkt2.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
+    let bad_commit = git_env(
+        &bare,
+        &["commit-tree", &root_tree, "-m", "poisoned index"],
+        &[("GIT_AUTHOR_NAME", "attacker"), ("GIT_AUTHOR_EMAIL", "a@example.com"), ("GIT_COMMITTER_NAME", "attacker"), ("GIT_COMMITTER_EMAIL", "a@example.com")],
+    )
+    .trim()
+    .to_owned();
+    git(&bare, &["update-ref", DEFAULT_INDEX_REF, &bad_commit]);
+
+    let client2 = dir.path().join("client2");
+    fs::create_dir_all(&client2).unwrap();
+    init_repo(&client2, "sha1");
+    let f_bad = run_bolt(&client2, &["index", "fetch", bare.to_str().unwrap(), &h1_c1, "--into", "refs/heads/must-not-exist"]);
+    assert_eq!(
+        f_bad.status.code(),
+        Some(2),
+        "poisoned remote index must fail closed with exit 2 (StatedDigest), got {:?}: {}",
+        f_bad.status.code(),
+        String::from_utf8_lossy(&f_bad.stderr)
+    );
+    let check_ref = git_raw(&client2, &["rev-parse", "--verify", "refs/heads/must-not-exist"], &[]);
+    assert!(!check_ref.status.success(), "--into ref must NOT be created when verification fails");
+
+    git(&src, &["fetch", "-q", "origin", "+refs/bolt/index:refs/bolt/index"]);
+    let look_bad = run_bolt(&src, &["index", "lookup", &h1_c1]);
+    assert_eq!(look_bad.status.code(), Some(2), "poisoned local index must fail closed with exit 2");
+    let look_hint = run_bolt(&src, &["index", "lookup", &h1_c1, "--hint-only"]);
+    assert!(look_hint.status.success());
+    assert_eq!(String::from_utf8_lossy(&look_hint.stdout).trim(), c3);
+}
+
+#[test]
+fn index_unobtrusive_with_hooks_fsck_coverage_scan_and_notebook_fallback() {
+    let dir = TestDir::create("idx-hooks");
+    let repo = dir.path().join("repo");
+    let nb = dir.path().join("notebook");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo, "sha1");
+
+    let c1 = make_commit(&repo, "x.txt", "hello\n", "first");
+    let mut r = GitRepo::open(Some(&repo)).unwrap();
+    let stamped = git_bolt::chain::add_blake3_headers_to_commit(&mut r, &GitOid::from_hex_auto(&c1).unwrap()).unwrap();
+    git(&repo, &["update-ref", "HEAD", &stamped.to_hex()]);
+    let h1 = bolt_id(&repo, "HEAD", false);
+
+    let env = [("GIT_BOLT_NOTEBOOK", nb.to_str().unwrap())];
+    assert!(run_bolt_env(&repo, &["enable", "--local", "--missing", "error"], &env).status.success());
+    let upd = run_bolt_env(&repo, &["index", "update"], &env);
+    assert!(upd.status.success(), "index update under bolt.missing=error failed: {}", String::from_utf8_lossy(&upd.stderr));
+    let fsck = run_bolt_env(&repo, &["fsck"], &env);
+    assert!(fsck.status.success(), "fsck with refs/bolt/index failed: {}", String::from_utf8_lossy(&fsck.stderr));
+    let cov = run_bolt_env(&repo, &["coverage"], &env);
+    assert!(cov.status.success(), "coverage with refs/bolt/index failed: {}", String::from_utf8_lossy(&cov.stderr));
+    assert!(!String::from_utf8_lossy(&cov.stdout).contains("refs/bolt/index"), "coverage must exclude refs/bolt/index");
+    let scan = run_bolt_env(&repo, &["scan"], &env);
+    assert!(scan.status.success(), "scan with refs/bolt/index failed: {}", String::from_utf8_lossy(&scan.stderr));
+
+    git(&repo, &["update-ref", "-d", DEFAULT_INDEX_REF]);
+    let look_nb = run_bolt_env(&repo, &["index", "lookup", &h1[..12], "--json"], &env);
+    assert!(look_nb.status.success(), "notebook fallback failed: {}", String::from_utf8_lossy(&look_nb.stderr));
+    let out = String::from_utf8_lossy(&look_nb.stdout);
+    assert!(out.contains(&stamped.to_hex()), "{out}");
+    assert!(out.contains("\"verified\":true"), "{out}");
+    assert!(out.contains("notebook "), "{out}");
+}
+
+#[test]
+fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_and_missing_local() {
+    // 1. Branch deletion / history rewind oracle: incremental update MUST produce the exact same
+    //    root tree as a clean --rebuild (no stale entries left behind).
+    let dir = TestDir::create("idx-rule2");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo, "sha1");
+    let c1 = make_commit(&repo, "f.txt", "1\n", "c1");
+    let c2 = make_commit(&repo, "f.txt", "2\n", "c2");
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    let c_side = make_commit(&repo, "side.txt", "side\n", "c_side");
+    let h1_side = bolt_id(&repo, &c_side, false);
+    git(&repo, &["checkout", "-q", "main"]);
+
+    assert!(run_bolt(&repo, &["index", "update"]).status.success());
+    assert!(run_bolt(&repo, &["index", "lookup", &h1_side]).status.success());
+
+    // Delete side branch and rewind main back to c1 (shrinking reachable history).
+    git(&repo, &["branch", "-D", "side"]);
+    git(&repo, &["reset", "--hard", "-q", &c1]);
+    let upd_after_shrink = run_bolt(&repo, &["index", "update", "--json"]);
+    assert!(upd_after_shrink.status.success(), "{}", String::from_utf8_lossy(&upd_after_shrink.stderr));
+    let j_shrink = String::from_utf8_lossy(&upd_after_shrink.stdout);
+    assert!(j_shrink.contains("\"incremental\":false"), "shrunk reachability must trigger rebuild: {j_shrink}");
+    assert!(j_shrink.contains("\"total_h1\":1"), "stale commits must be pruned: {j_shrink}");
+    let tree_after_shrink = git(&repo, &["rev-parse", "refs/bolt/index^{tree}"]).trim().to_owned();
+    assert!(!run_bolt(&repo, &["index", "lookup", &h1_side]).status.success(), "deleted branch commit must be absent");
+
+    // Oracle check: clean --rebuild produces bit-for-bit identical root tree!
+    assert!(run_bolt(&repo, &["index", "update", "--rebuild"]).status.success());
+    let tree_after_rebuild = git(&repo, &["rev-parse", "refs/bolt/index^{tree}"]).trim().to_owned();
+    assert_eq!(tree_after_shrink, tree_after_rebuild, "incremental and clean rebuild root trees must match bit-for-bit");
+    let _ = c2;
+
+    // 2. Default lookup MUST NOT return unverified success when the commit is missing locally.
+    let only_idx = dir.path().join("only-idx");
+    fs::create_dir_all(&only_idx).unwrap();
+    init_repo(&only_idx, "sha1");
+    git(&only_idx, &["fetch", "-q", repo.to_str().unwrap(), "+refs/bolt/index:refs/bolt/index"]);
+    let h1_c1 = bolt_id(&repo, &c1, false);
+    let def_look = run_bolt(&only_idx, &["index", "lookup", &h1_c1]);
+    assert!(!def_look.status.success(), "default lookup must fail when hinted commit is not locally verifiable");
+    let hint_look = run_bolt(&only_idx, &["index", "lookup", &h1_c1, "--hint-only"]);
+    assert!(hint_look.status.success(), "--hint-only should still inspect unverified hint");
+    assert_eq!(String::from_utf8_lossy(&hint_look.stdout).trim(), c1);
+
+    // 3. Shallow repo refuses `index update` cleanly.
+    let shallow_clone = dir.path().join("shallow");
+    let repo_str = repo.to_str().unwrap();
+    let file_url = if cfg!(windows) { format!("file:///{}", repo_str.replace('\\', "/")) } else { format!("file://{repo_str}") };
+    git(dir.path(), &["clone", "-q", "--depth=1", &file_url, shallow_clone.to_str().unwrap()]);
+    let sh_upd = run_bolt(&shallow_clone, &["index", "update"]);
+    assert!(!sh_upd.status.success(), "shallow repo must refuse index update");
+
+    // 4. SHA-256 remote fetch + relative remote path + preserving existing --into on poisoned fetch.
+    let src256 = dir.path().join("src256");
+    let bare256 = dir.path().join("remote256.git");
+    let cli256 = dir.path().join("cli256");
+    fs::create_dir_all(&src256).unwrap();
+    fs::create_dir_all(&cli256).unwrap();
+    init_repo(&src256, "sha256");
+    let s1 = make_commit(&src256, "s.txt", "one\n", "s1");
+    let s2 = make_commit(&src256, "s.txt", "two\n", "s2");
+    let h1_s1 = bolt_id(&src256, &s1, false);
+    let h3_s2 = bolt_id(&src256, &s2, true);
+    assert!(run_bolt(&src256, &["index", "update"]).status.success());
+    let init_b = git_raw(dir.path(), &["init", "--bare", "-q", "--object-format=sha256", bare256.to_str().unwrap()], &[]);
+    assert!(init_b.status.success());
+    git(&bare256, &["config", "uploadpack.allowFilter", "true"]);
+    git(&bare256, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    git(&src256, &["push", "-q", bare256.to_str().unwrap(), "HEAD:refs/heads/main", "refs/bolt/index:refs/bolt/index"]);
+
+    init_repo(&cli256, "sha256");
+    // Use a RELATIVE path `../remote256.git` from inside `cli256`!
+    let f_rel = run_bolt(&cli256, &["index", "fetch", "../remote256.git", &h1_s1, "--into", "refs/heads/pinned", "--json"]);
+    assert!(f_rel.status.success(), "SHA-256 relative remote fetch failed: {}", String::from_utf8_lossy(&f_rel.stderr));
+    assert_eq!(git(&cli256, &["rev-parse", "refs/heads/pinned"]).trim(), s1);
+
+    let f_h3 = run_bolt(&cli256, &["index", "fetch", "../remote256.git", &h3_s2, "--into", "refs/heads/pinned-h3"]);
+    assert!(f_h3.status.success(), "SHA-256 H3 fetch failed: {}", String::from_utf8_lossy(&f_h3.stderr));
+    assert_eq!(git(&cli256, &["rev-parse", "refs/heads/pinned-h3"]).trim(), s2);
+
+    // Poison remote256 refs/bolt/index so h1_s1 -> s2, and verify existing `refs/heads/pinned` stays at s1!
+    let dig_s1: [u8; 32] = git_bolt::hex::decode_lower_hex::<32>(&h1_s1).unwrap();
+    let bad_shard = encode_shard(ObjectFormat::Sha256, IndexKind::H1, dig_s1[0], &[(dig_s1, GitOid::from_hex_auto(&s2).unwrap())]).unwrap();
+    let sf = dir.path().join("bad256-shard");
+    fs::write(&sf, &bad_shard).unwrap();
+    let b_oid = git(&bare256, &["hash-object", "-w", sf.to_str().unwrap()]).trim().to_owned();
+    let mut m1 = Command::new(resolve_real_git().unwrap()).current_dir(&bare256).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    m1.stdin.take().unwrap().write_all(format!("100644 blob {b_oid}\t{:02x}\n", dig_s1[0]).as_bytes()).unwrap();
+    let t_h1 = String::from_utf8(m1.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
+    let mut m2 = Command::new(resolve_real_git().unwrap()).current_dir(&bare256).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    m2.stdin.take().unwrap().write_all(format!("040000 tree {t_h1}\th1\n").as_bytes()).unwrap();
+    let t_root = String::from_utf8(m2.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
+    let bad_c = git_env(
+        &bare256,
+        &["commit-tree", &t_root, "-m", "poisoned"],
+        &[("GIT_AUTHOR_NAME", "a"), ("GIT_AUTHOR_EMAIL", "a@e"), ("GIT_COMMITTER_NAME", "a"), ("GIT_COMMITTER_EMAIL", "a@e")],
+    )
+    .trim()
+    .to_owned();
+    git(&bare256, &["update-ref", DEFAULT_INDEX_REF, &bad_c]);
+
+    let f_poison = run_bolt(&cli256, &["index", "fetch", "../remote256.git", &h1_s1, "--into", "refs/heads/pinned"]);
+    assert_eq!(f_poison.status.code(), Some(2), "poisoned SHA-256 fetch must fail closed with exit 2");
+    assert_eq!(git(&cli256, &["rev-parse", "refs/heads/pinned"]).trim(), s1, "existing --into ref must stay untouched on failed fetch");
+}
+
+
+===== FILE: tools/controls.py (627 lines) =====
+#!/usr/bin/env python3
+"""Planted-fault verification controls for git-bolt."""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+CONTROLS = [
+    (
+        "skip_bolt_tree_compare",
+        "src/chain/verify/walk.rs",
+        "if actual_tree != expected_tree {",
+        "if false && actual_tree != expected_tree {",
+    ),
+    (
+        "skip_bolt_parent_compare",
+        "src/chain/verify/walk.rs",
+        "&& actual_p != *exp_p",
+        "&& false && actual_p != *exp_p",
+    ),
+    (
+        "ignore_missing_error_policy",
+        "src/hooks/mod.rs",
+        'MissingPolicy::Error => Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),',
+        "MissingPolicy::Error => Ok(None),",
+    ),
+    (
+        "ignore_malformed_ref_tx_line",
+        "src/hooks/events.rs",
+        'return Err("malformed reference-transaction record: missing second ASCII space".into());',
+        "continue;",
+    ),
+    (
+        "disable_no_shallow_enforcement",
+        "src/chain/verify/walk.rs",
+        "let is_graft = allow_shallow && repo.is_shallow_graft(&oid);",
+        "let is_graft = repo.is_shallow_graft(&oid);",
+    ),
+    (
+        "allow_conflicting_expect_pin",
+        "src/hooks/inspect.rs",
+        '    let want_dig = agree(pin_dig, expected_digest.copied(), |a, b| {\n        format!("conflicting BLAKE3 expectations: ref/anchor pins {}, --expect requests {}", to_hex(a), to_hex(b))\n    })\n    .map_err(BoltError::policy)?;',
+        "    let want_dig = expected_digest.copied().or(pin_dig);",
+    ),
+    (
+        "ignore_cache_checksum_check",
+        "src/cache.rs",
+        "if compute_cache_checksum(body).as_slice() != stored_checksum {",
+        "if false && compute_cache_checksum(body).as_slice() != stored_checksum {",
+    ),
+    (
+        "skip_signer_identity_match",
+        "src/sign.rs",
+        "if orig_id != new_id {",
+        "if false && orig_id != new_id {",
+    ),
+    (
+        "skip_gpg_like_wire_validate",
+        "src/sign.rs",
+        "validate_openpgp_wire(armor)?;",
+        "let _ = armor;",
+    ),
+    (
+        "skip_orig_sig_verify",
+        "src/sign.rs",
+        'verify_sig_identity(fmt, &program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)',
+        'Ok::<Vec<u8>, String>(Vec::new())',
+    ),
+    (
+        "skip_tip_digest_compare",
+        "src/chain/verify.rs",
+        "(Some(exp), Some(actual)) if actual != exp => (",
+        "(Some(exp), Some(actual)) if false && actual != exp => (",
+    ),
+    (
+        "skip_unmatched_gitlink_reject",
+        "src/chain/hash.rs",
+        "if need_digest && matched_gitlinks.len() != gitlinks.len() {",
+        "if false && need_digest && matched_gitlinks.len() != gitlinks.len() {",
+    ),
+    (
+        "skip_dup_tree_entry_reject",
+        "src/canonical.rs",
+        "if !self.seen_names.insert(name) {",
+        "if false && !self.seen_names.insert(name) {",
+    ),
+    (
+        "skip_tag_type_check",
+        "src/chain/hash.rs",
+        "if let Some(exp) = expected_kind\n            && kind != exp",
+        "if false && let Some(exp) = expected_kind\n            && kind != exp",
+    ),
+    (
+        "skip_dup_bolt_tree_reject",
+        "src/chain/parse.rs",
+        "if st.tree_claim.is_some() {",
+        "if false && st.tree_claim.is_some() {",
+    ),
+    (
+        "ignore_git_dir_in_ref_tx",
+        "src/hooks/mod.rs",
+        "Some(gd) => GitRepo::open_with_git_dir(std::path::Path::new(&gd)),",
+        "Some(_) => GitRepo::open(None),",
+    ),
+    (
+        "skip_notebook_collision_reject",
+        "src/notebook.rs",
+        "if !found.is_empty() {",
+        "if false && !found.is_empty() {",
+    ),
+    (
+        "skip_anchor_tag_rename_reject",
+        "src/anchor.rs",
+        "if inner_name != bare {",
+        "if false && inner_name != bare {",
+    ),
+    (
+        "skip_pin_mismatch_reject",
+        "src/pins/mod.rs",
+        "if observed_dig != lock_ent.digest {",
+        "if false && observed_dig != lock_ent.digest {",
+    ),
+    (
+        "skip_signed_tag_pin_verify",
+        "src/pins/mod.rs",
+        "if !task.signed_layers.is_empty() {",
+        "if false && !task.signed_layers.is_empty() {",
+    ),
+    # Kinds of finding, their first lines and exit codes (#185).
+    (
+        "damaged_own_file_exits_as_policy",
+        "src/error.rs",
+        "            Self::OwnFiles => 3,",
+        "            Self::OwnFiles => 1,",
+    ),
+    (
+        "two_records_reported_as_damage",
+        "src/notebook.rs",
+        ".map_err(|_| BoltError::two_records(nb.two_records(lineno, kind, oid, b3)))?;",
+        ".map_err(|_| BoltError::own_files(nb.two_records(lineno, kind, oid, b3)))?;",
+    ),
+    (
+        "notebook_record_reported_as_a_second_read",
+        "src/notebook.rs",
+        "found.push(if recorded.is_none() {",
+        "found.push(if true {",
+    ),
+    (
+        "first_line_of_a_finding_not_printed",
+        "src/main.rs",
+        'eprintln!("git-bolt: error: {}", err.report());',
+        'eprintln!("git-bolt: error: {}", err.message());',
+    ),
+    (
+        "pin_policy_lines_stand_under_the_stated_digest_line",
+        "src/pins/mod.rs",
+        'stated.extend(other.into_iter().map(|l| format!("also: {l}")));',
+        "stated.extend(other);",
+    ),
+    # Evidence store and collision proof core (#185 part 2).
+    (
+        "prove_accepts_identical_bytes",
+        "src/evidence.rs",
+        "if side_a.kind == side_b.kind && same_bytes {",
+        "if false && side_a.kind == side_b.kind && same_bytes {",
+    ),
+    (
+        "prove_accepts_different_git_ids",
+        "src/evidence.rs",
+        "if oid_a != oid_b {",
+        "if false && oid_a != oid_b {",
+    ),
+    (
+        "evidence_save_truncates_oversized_object",
+        "src/evidence.rs",
+        "if next > max_bytes {",
+        "if false && next > max_bytes {",
+    ),
+    (
+        "proof_exits_as_disagreement_not_4",
+        "src/error.rs",
+        "            Self::CollisionProof(_) => 4,",
+        "            Self::CollisionProof(_) => 2,",
+    ),
+    (
+        "detector_refusal_not_recognized",
+        "src/evidence.rs",
+        'lower.contains("sha1 collision found with ") || lower.contains("appears to be part of a collision attack")',
+        "false && !lower.is_empty()",
+    ),
+    (
+        "notebook_disagreement_skips_evidence_save",
+        "src/notebook.rs",
+        "evidence::capture_disagreeing_objects(repo, notebook_path, f.err, &oids, read_only)",
+        "{ let _ = (repo, notebook_path, oids, read_only); f.err }",
+    ),
+    (
+        "unsaved_evidence_still_advises_pruning",
+        "src/evidence.rs",
+        "if !any_unsaved && any_saved {",
+        "if true || (!any_unsaved && any_saved) {",
+    ),
+    (
+        "watched_id_not_checked_on_scan",
+        "src/notebook.rs",
+        "evidence::check_watched_in_repo(repo, notebook_path, read_only)?;",
+        "let _ = (notebook_path, read_only);",
+    ),
+    (
+        "pin_disagreement_skips_evidence_save",
+        "src/pins/mod.rs",
+        "Some(raw) => match evidence::capture_raw_object_bytes(ev_dir, &real_git, hit.commit_oid, ObjKind::Commit, raw, read_only) {",
+        "Some(raw) => match Ok::<String, BoltError>({ let _ = (ev_dir, &real_git, hit.commit_oid, raw, read_only); String::new() }) {",
+    ),
+    (
+        "existing_corrupt_evidence_accepted_as_saved",
+        "src/evidence.rs",
+        "verify_existing_matches(dest, expected_len, expected_b3, max_bytes)?;",
+        "let _ = (dest, expected_len, expected_b3, max_bytes);",
+    ),
+    (
+        "truncated_batch_stream_published_as_evidence",
+        "src/evidence.rs",
+        "if let Some(exp) = expected_len\n        && total != exp",
+        "if let Some(exp) = expected_len\n        && false && total != exp",
+    ),
+    (
+        "post_hash_file_mutation_ignored",
+        "src/evidence.rs",
+        "if post_a.len != side_a.len || post_a.raw_blake3 != side_a.raw_blake3 {",
+        "if false && post_a.len != side_a.len {",
+    ),
+    (
+        "read_only_still_writes_evidence",
+        "src/evidence.rs",
+        'if read_only {\n            let reason = "read-only mode".to_owned();',
+        'if false && read_only {\n            let reason = "read-only mode".to_owned();',
+    ),
+    (
+        "find_skips_preexisting_evidence_pairs",
+        "src/evidence.rs",
+        "for i in 0..objs.len() {",
+        "for i in 0..0 {",
+    ),
+    # `git bolt doctor --repair` (#181).
+    (
+        "repair_drops_a_conflicting_pair",
+        "src/notebook.rs",
+        "if salvaged.conflicts.is_empty() {",
+        "if true || salvaged.conflicts.is_empty() {",
+    ),
+    (
+        "repair_backup_lacks_the_damaged_bytes",
+        "src/notebook.rs",
+        "let written = f.write_all(raw).and_then(|()| f.sync_all())",
+        "let written = f.sync_all()",
+    ),
+    # `git bolt doctor --repair --set-aside-conflicts` (#184).
+    (
+        "set_aside_keeps_conflicting_winner",
+        "src/notebook.rs",
+        "nb.entries.remove(&oid);",
+        "let _ = &oid;",
+    ),
+    (
+        "set_aside_skips_watch_note",
+        "src/notebook.rs",
+        "crate::evidence::save_watch_note(&ev_dir, oid, &note)?;",
+        "let _ = (&ev_dir, oid, &note);",
+    ),
+    (
+        "set_aside_allowed_without_repair",
+        "src/main.rs",
+        "if set_aside && !repair {",
+        "if false && set_aside && !repair {",
+    ),
+    (
+        "repair_keeps_no_record",
+        "src/notebook.rs",
+        "let salvaged = Self::salvage(&raw);",
+        "let mut salvaged = Self::salvage(&raw);\n        salvaged.kept = Self::default();",
+    ),
+    # v4 simplicity pass regressions (doctor Notebook integrity, scan sibling error kinds, catalog bound).
+    (
+        "doctor_ignores_corrupt_notebook",
+        "src/hooks/doctor.rs",
+        "match Notebook::count_entries_at(&nb_path) {\n                    Ok(_) => {}",
+        "match Ok::<usize, crate::error::BoltError>(0) {\n                    Ok(_) => {}",
+    ),
+    (
+        "scan_loses_untouched_shard_error_kind",
+        "src/notebook.rs",
+        "if !shard_errors.is_empty() {\n                return Err(MergeFailure::from_err(BoltError::join(shard_errors)));\n            }",
+        "if !shard_errors.is_empty() {\n                return Err(MergeFailure::from_err(BoltError::policy(BoltError::join(shard_errors).message())));\n            }",
+    ),
+    (
+        "catalog_max_encoded_bytes_too_small",
+        "src/cache/catalog.rs",
+        "pub(super) const MAX_ENCODED_BYTES: u64 = (4 + HOT * (MAX_OID_BYTES + Fact::MAX_ENCODED_BYTES) + 4 + RUNS * (1 + 4 + Page::ENCODED_BYTES)) as u64;",
+        "pub(super) const MAX_ENCODED_BYTES: u64 = 16 * 1024;",
+    ),
+    (
+        "repair_replaces_an_unreadable_file",
+        "src/notebook.rs",
+        'Err(e) => return Some(Repair::Refused(format!("{e}{}", owner_and_mode(file)))),',
+        "Err(_) => {\n                let _ = fs::remove_file(file);\n                Vec::new()\n            }",
+    ),
+    (
+        "repair_rewrites_a_file_that_loads",
+        "src/notebook.rs",
+        "if Self::parse_reader_bounded(Cursor::new(&raw), MAX_NOTEBOOK_BYTES).is_ok() {",
+        "if false {",
+    ),
+]
+
+
+# Each new control has a specific runtime witness. Require that test to
+# fail, not an unrelated failure, compilation error, or empty selection.
+FRONTIER_CONTROLS = [
+    (
+        "frontier_plain_as_stamped", "src/chain/cache.rs",
+        "Some(Fact::Plain(d, h3, n, c)) => (d, h3, n, 0, c, ClosedStamp::Plain),", "Some(Fact::Plain(d, h3, n, c)) => (d, h3, n, 0, c, ClosedStamp::Legacy),",
+        "plain_is_not_stamped_policies_and_rejected_transactions_still_apply",
+    ),
+    (
+        "frontier_lose_gitlink_coverage", "src/chain/cache.rs",
+        "Fact::Tree(d, m.height, m.legacy_gitlinks)", "Fact::Tree(d, m.height, 0)",
+        "cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping",
+    ),
+    (
+        "frontier_skip_parent_check", "src/chain/links.rs",
+        "if measured != self.digest {", "if false && measured != self.digest {",
+        "stamped_parent_checks_hold_across_a_plain_tip_and_a_warm_cut",
+    ),
+    (
+        "frontier_ignore_manifest_checksum", "src/cache/frontier.rs",
+        "if hash_with_context_key(CONTEXT, body).as_slice() != sum {", "if false && hash_with_context_key(CONTEXT, body).as_slice() != sum {",
+        "shallow_and_repacked_history_do_not_reuse_an_old_generation",
+    ),
+    (
+        "frontier_ignore_page_checksum", "src/cache/catalog.rs",
+        "if hash_with_context_key(CONTEXT, &bytes) != page.checksum {", "if false && hash_with_context_key(CONTEXT, &bytes) != page.checksum {",
+        "same_tip_empty_commit_and_changed_path_do_only_new_work",
+    ),
+    (
+        "frontier_ignore_overlap", "src/cache/frontier.rs",
+        "if pack_contains(&mut index, oid)? {", "if false && pack_contains(&mut index, oid)? {",
+        "added_loose_copy_of_packed_object_forces_full_verification",
+    ),
+    (
+        "frontier_ignore_pack_bytes", "src/cache/frontier.rs",
+        "fresh.is_none() || fresh != *d", "fresh.is_none() && fresh != *d",
+        "metadata_refresh_requires_unchanged_pack_bytes_and_index",
+    ),
+    (
+        "frontier_ignore_index_identity", "src/cache/frontier.rs",
+        "live.hash == p.hash && live.idx_fp == p.idx_fp", "live.hash == p.hash",
+        "metadata_refresh_requires_unchanged_pack_bytes_and_index",
+    ),
+    (
+        "frontier_ignore_pack_mapping", "src/cache/frontier.rs",
+        "mapping != prior.mapping", "false",
+        "catalog_rotation_keeps_the_base_and_recent_work",
+    ),
+    (
+        "frontier_accept_unbacked_input", "src/cache/frontier.rs",
+        "if matches!(self.sources, Sources::Uncovered) {", "if false && matches!(self.sources, Sources::Uncovered) {",
+        "virtual_tree_not_in_the_sealed_store_is_not_published",
+    ),
+    (
+        "frontier_ignore_removed_dependency", "src/cache/frontier.rs",
+        "prior.loose.keys().any(|k| !files.loose.contains_key(k))", "false",
+        "warm_loose_tree_missing_blob_cannot_hide_behind_commit",
+    ),
+    (
+        "frontier_ignore_concurrent_storage_change", "src/notebook/continuity.rs",
+        "if !store_covered() {", "if false && !store_covered() {",
+        "changed_store_during_verification_replays_before_recording",
+    ),
+    (
+        "frontier_ignore_notebook_change", "src/notebook/continuity.rs",
+        "if !covered {", "if false && !covered {",
+        "changed_notebook_is_replayed_and_a_previous_match_cannot_hide_a_conflict",
+    ),
+    (
+        "frontier_ignore_history_checksum", "src/notebook/continuity.rs",
+        "if hash_with_context_key(CTX, body).as_slice() != tag {", "if false && hash_with_context_key(CTX, body).as_slice() != tag {",
+        "sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold",
+    ),
+    (
+        "frontier_skip_same_tick_comparison", "src/cache.rs",
+        "(self.ctime_sec, self.ctime_nsec) < cutoff", "(self.ctime_sec, self.ctime_nsec) <= cutoff",
+        "cache::frontier::only_prior_ticks_on_the_same_device_can_skip_file_bytes",
+    ),
+    (
+        "frontier_accept_any_valid_trail", "src/notebook/continuity.rs",
+        "Some(t) => t.latest.digest == mark.digest || t.earlier.contains(&mark.digest),", "Some(_) => true,",
+        "sharing_a_notebook_preserves_coverage_but_a_different_one_starts_cold",
+    ),
+    (
+        "frontier_skip_new_pack_against_loose", "src/cache/frontier.rs",
+        "if !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {",
+        "if false && !extra.is_empty() && !ObjectIndex::check_disjoint(&extra, &files.loose) {",
+        "disjoint_new_pack_reuses_history_but_overlapping_pack_does_not",
+    ),
+    (
+        "frontier_skip_comparing_pack_copies", "src/cache/frontier.rs",
+        "                copies.verify(common)?;", "                drop(copies);",
+        "normal_thin_fetch_with_a_local_delta_base_does_not_disable_future_hits",
+    ),
+    (
+        "frontier_ignore_duplicate_bytes", "src/cache/copies.rs",
+        "*e.get() == raw,", "e.get().0 == raw.0,",
+        "cache::copies::duplicate_names_require_equal_kind_and_raw_bytes",
+    ),
+    (
+        "frontier_forget_blob_observation", "src/chain/cache.rs",
+        "self.blobs.insert(*oid, d);", "// omit the observation",
+        "shallow_fallback_reobserves_a_cached_blob_without_skipping_its_tree",
+    ),
+    (
+        "reverse_plain_merge_order", "src/chain/verify/walk.rs",
+        "h1.push(actual_p);", "h1.insert(0, actual_p);",
+        "reference::independent_reference_matches_cold_warm_and_shallow_merges",
+    ),
+    (
+        "ignore_loose_names_over_budget", "src/cache.rs",
+        "check_locations(&index, names.iter(),", "check_locations(&index, std::iter::empty(),",
+        "cache::tests::idx_parser_rejects_malformed_inputs_and_loose_shadow_marks_ambiguous",
+    ),
+    ("v3_skip_check", "src/chain/links.rs", "if measured != self.digest {", "if false && measured != self.digest {", "copied_observations_follow_names_not_slots"),
+    ("v3_conflict", "src/chain/links.rs", "if prior.digest != claim.digest {", "if false && prior.digest != claim.digest {", "detached_claims_meet_later_or_earlier_without_fetching"),
+    ("v3_lost_claims", "src/chain/links.rs", "pending.commits.insert(id, claim);", "let _ = claim;", "detached_claims_meet_later_or_earlier_without_fetching"),
+    ("v3_kind", "src/chain/links.rs", "if cache.saw_tree(&id) || cache.saw_blob(&id) {", "if false {", "actual_subtrees_and_direct_refs_are_in_scope_but_unknown_names_are_not"),
+    ("v3_parent_order", "src/chain/links.rs", "self.parents.iter().map(|p| p.0).eq(parsed.parents.iter().copied())", "self.parents.len() == parsed.parents.len()", "copied_observations_follow_names_not_slots"),
+    ("v3_duplicate_records", "src/chain/links.rs", "let aligned = matches!(records, [r] if r.matches(parsed));", "let aligned = records.iter().any(|r| r.matches(parsed));", "copied_observations_follow_names_not_slots"),
+    ("v3_sorted_gitlinks", "src/chain/links.rs", "prev >= sub", "prev > sub", "reject_bad_v3_grammar_without_reinterpreting_other_headers"),
+    ("v3_continuations", "src/chain/links.rs", "if continued {", "if false && continued {", "reject_bad_v3_grammar_without_reinterpreting_other_headers"),
+    ("v3_context", "src/chain/links.rs", "if maps.all(|map| map == first) { SelectedTreeMap::Named(first) } else { SelectedTreeMap::Ambiguous }", "SelectedTreeMap::Named(first)", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
+    ("v3_tree_scope", "src/chain/links.rs", "records.iter().filter(|r| r.tree.0 == tree)", "records.iter()", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
+    ("v3_type_labels", "src/canonical.rs", "(v3 && is_links_header(line))", "is_links_header(line)", "emits_only_new_links_and_preserves_labels"),
+    ("v3_expected_digest", "src/hooks/inspect.rs", "if &actual != expected {", "if false && &actual != expected {", "emits_only_new_links_and_preserves_labels"),
+    ("v3_legacy_downgrade", "src/chain/hash.rs", "if legacy_pins.keys().any(|id| !out.contains_key(id)) {", "if false {", "submodule_context_is_part_of_the_tree_key_but_never_a_verified_checkout"),
+    ("v3_partial_parent", "src/chain/verify/walk.rs", "if i.links.parents[idx] == ParentCoverage::Unchecked {", "if true {", "copied_observations_follow_names_not_slots"),
+    ("v3_detached_replay", "src/hooks/events.rs", "if memo.needs_replay() {\n            continue;\n        }", "let _ = memo.needs_replay();", "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict"),
+    ("v3_unpinned_ref_label", "src/hex.rs", "if let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "if false && let Some(after_v) = payload.strip_prefix(['v', 'V']) {", "emits_only_new_links_and_preserves_labels"),
+    (
+        "storage_only_as_covered", "src/cache/frontier.rs",
+        "scope == super::Scope::Storage || mark.is_some()", "true",
+        "storage_only_checkpoints_do_not_imply_notebook_coverage",
+    ),
+    (
+        "v3_shallow_stale_mislabeled_partial", "src/hooks/inspect.rs",
+        "if report.status == CommitmentStatus::Stale && links.is_some_and(|l| l.status() == LinkStatus::Partial) {",
+        "if report.status == CommitmentStatus::Stale && report.shallow_boundary_hit() {",
+        "shallow_distinguishes_legacy_stale_from_partial_v3_and_typed_exit_codes",
+    ),
+    (
+        "p7_yaml_unclosed_flow_quote", "src/pins/policy.rs",
+        'return Err("multi-line or unclosed quoted YAML scalar in flow collection is not supported");',
+        "break;",
+        "p7_yaml_flow_run_job_apostrophe_and_multiline_quote_bypasses",
+    ),
+    (
+        "frontier_drop_sealed_claims", "src/chain/verify/walk.rs",
+        "prior_claims.merge_from(rc)?;",
+        "let _ = rc;",
+        "cached_legacy_coverage_still_resolves_checked_out_submodules_when_stamping",
+    ),
+    (
+        "ghsa_reject_discrepant_tree_mode", "src/canonical.rs",
+        "mode_val <= 0o177777 && matches!(mode_val & 0o170000, 0o100000 | 0o120000)",
+        "mode_val != 0o040000 && mode_val != 0o160000",
+        "ghsa_7ppm_tree_mode_classification_and_shallow_id_tree_v3",
+    ),
+    (
+        "r2_cross_cut_open_claims_replay", "src/chain/cache.rs",
+        "return self.prior_claims.any_subject_in(|oid| f.may_contain_oid(oid));",
+        "return false;",
+        "r2_cross_cut_open_claims_trigger_replay_and_catch_contradiction",
+    ),
+    (
+        "r2_standalone_prior_claims", "src/chain/verify.rs",
+        "obs.merge_from(&self.cache.prior_claims)?;",
+        "let _ = &self.cache.prior_claims;",
+        "r2_standalone_tree_ref_reconciles_against_prior_claims",
+    ),
+    (
+        "r2_inspect_revision_tag_anchors", "src/hooks/inspect.rs",
+        "let (kind, commit_oid, tree_pin, pin_dig) = crate::anchor::peel_ref_with_anchors(repo, &full_ref, &oid, true)?;",
+        "let (kind, commit_oid, tree_pin, pin_dig) = (ObjKind::Commit, peel_to_commit_oid(repo, &oid)?, Option::<B3Digest>::None, crate::hex::extract_blake3_pin_from_refname(&full_ref).map_err(BoltError::policy)?);",
+        "r2_inspect_revision_enforces_bolt_tree_and_bolt_commit_tag_anchors",
+    ),
+    (
+        "hook_post_commit_honor_git_dir", "src/hooks/events.rs",
+        "    // Honor Git's `GIT_DIR` in hook context (matching `reference-transaction`) so commits in\n    // detached `--git-dir`/`--work-tree` repositories (e.g., bare dotfiles repos) stamp the\n    // target repository and never rewrite an unrelated enclosing checkout.\n    let mut repo = open_repo_for_hook()?;",
+        "    let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;",
+        "audit_post_commit_honors_git_dir_for_sha256_and_bare_worktree_without_touching_enclosing_repo",
+    ),
+    # v4.0.0 pre-registered 3-family audit remediation controls.
+    (
+        "v4_tree_cut_replays_prior_claims", "src/chain/cache.rs",
+        "self.cuts_hit.insert(*oid);\n        self.trees.insert(*oid, TreeMemo::Cut(memo));",
+        "self.trees.insert(*oid, TreeMemo::Cut(memo));",
+        "v4_p8_tree_cut_replays_detached_prior_claims",
+    ),
+    (
+        "v4_hex_pin_double_hyphen_rejected", "src/hex.rs",
+        "payload.split(['~', '^', '@', ':', '-']).any(|seg| seg.len() >= 40 && seg.bytes().all(|b| b.is_ascii_hexdigit()))",
+        "false",
+        "v4_pin_tokens_cli_flags_future_notebook_empty_join_and_refresh_state",
+    ),
+    (
+        "v4_full_history_rejects_tree_lock_under_unlisted_ignore", "src/pins/mod.rs",
+        "if req_scope == PinScope::Commit && le.scope == PinScope::Tree && !policy.is_signed_only() {",
+        "if req_scope == PinScope::Commit && le.scope == PinScope::Tree && policy.needs_lock() {",
+        "v4_p5_full_history_enforces_commit_scope_under_unlisted_ignore",
+    ),
+    (
+        "v4_strict_compare_keeps_proof_past_later_error", "src/evidence.rs",
+        'if strict_errors {\n                    findings.push(BoltError::own_files(format!("compare saved evidence for {}: {e}", oid.to_hex())));\n                }',
+        'if strict_errors {\n                    return Some(BoltError::own_files(format!("compare saved evidence for {}: {e}", oid.to_hex())));\n                }',
+        "evidence::tests::strict_comparison_preserves_exit_4_proof_when_later_pair_errors",
+    ),
+    (
+        "index_fetch_verifies_candidate_digest", "src/index.rs",
+        "let verified_oid = match verify_candidates_locally(repo, query.kind, &digest, &candidates, opts.depth.is_none(), opts.strict) {",
+        "let verified_oid = match Ok::<GitOid, BoltError>(candidates[0]) {",
+        "index_fetch_untagged_commit_from_remote_and_rejects_poisoned_index",
+    ),
+    (
+        "index_gbix_rejects_unsorted_shard", "src/index.rs",
+        "if prev >= cur {\n            return Err(BoltError::policy(format!(\"GBIX shard {shard_byte:02x} is unsorted or contains duplicate entries at row {i}\")));\n        }",
+        "let _ = (prev, cur);",
+        "index::tests::gbix_rejects_corrupt_unsorted_and_mismatched_headers",
+    ),
+]
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="git-bolt-controls-")
+    try:
+        work = os.path.join(tmp, "repo")
+        shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git", "target", "__pycache__"))
+        target_dir = os.path.join(tmp, "target")
+        env = os.environ.copy()
+        env["CARGO_TARGET_DIR"] = target_dir
+        env["CARGO_PROFILE_TEST_OPT_LEVEL"] = "0"
+
+        base = subprocess.run(["cargo", "nextest", "run", "--locked", "--no-fail-fast"], cwd=work, env=env, capture_output=True, text=True)
+        if base.returncode != 0:
+            print("FAIL: clean baseline did not pass!", file=sys.stderr)
+            print(base.stdout, file=sys.stderr)
+            print(base.stderr, file=sys.stderr)
+            return 1
+
+        caught = 0
+        cases = [(*case, None) for case in CONTROLS] + FRONTIER_CONTROLS
+        for name, rel_path, old, new, witness in cases:
+            full = os.path.join(work, rel_path)
+            orig = open(full).read()
+            if orig.count(old) != 1:
+                print(f"FAIL: control {name}: pattern appeared {orig.count(old)} times in {rel_path}", file=sys.stderr)
+                return 1
+            command = ["cargo", "nextest", "run", "--locked"]
+            if witness:
+                if witness.startswith(("cache::", "evidence::", "index::")):
+                    command += ["--lib"]
+                elif name.startswith("index_"):
+                    command += ["--test", "index"]
+                elif name.startswith(("p7_", "ghsa_")):
+                    command += ["--test", "prereg_v3_audit_regressions"]
+                elif name.startswith("r2_"):
+                    command += ["--test", "prereg_v3_r2_audit_regressions"]
+                elif name.startswith("v4_"):
+                    command += ["--test", "prereg_v4_audit_regressions"]
+                elif name.startswith("hook_post_commit_"):
+                    command += ["--test", "audit_hardening"]
+                elif name.startswith("v3_") and witness != "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict":
+                    command += ["--test", "links"]
+                else:
+                    command += ["--test", "frontier"]
+                command += ["-E", f"test(={witness})"]
+            open(full, "w").write(orig.replace(old, new, 1))
+            try:
+                res = subprocess.run(command, cwd=work, env=env, capture_output=True, text=True)
+            finally:
+                open(full, "w").write(orig)
+
+            if res.returncode == 0:
+                print(f"FAIL: planted fault {name} was NOT caught!", file=sys.stderr)
+                return 1
+            if res.returncode != 100 or "failed" not in (res.stdout + res.stderr):
+                print(f"FAIL: planted fault {name} exited {res.returncode} (expected 100):\n{res.stdout}\n{res.stderr}", file=sys.stderr)
+                return 1
+            if witness and f"test {witness} ... FAILED" not in res.stdout + res.stderr:
+                print(f"FAIL: control {name}: expected failure of {witness}:\n{res.stdout}\n{res.stderr}", file=sys.stderr)
+                return 1
+            if name == "ignore_git_dir_in_ref_tx":
+                exe_name = "git-bolt.exe" if os.name == "nt" else "git-bolt"
+                mut_bin = os.path.join(target_dir, "debug", exe_name)
+                if not os.path.isfile(mut_bin):
+                    print(f"FAIL: mutated binary missing at {mut_bin}", file=sys.stderr)
+                    return 1
+                smoke = subprocess.run([sys.executable, os.path.join(work, "tools", "smoke_user_env.py"), "--bin", mut_bin], cwd=work, env=env, capture_output=True, text=True)
+                smoke_out = smoke.stdout + smoke.stderr
+                if smoke.returncode == 0:
+                    print("FAIL: clean-$HOME smoke suite did NOT catch planted fault ignore_git_dir_in_ref_tx!", file=sys.stderr)
+                    return 1
+                if "[1/11] global enable + SHA-1 commits: OK" not in smoke_out or "reference-transaction hook" not in smoke_out or "clone-from-non-repo" not in smoke_out:
+                    print(f"FAIL: smoke suite failed for an unrelated reason on ignore_git_dir_in_ref_tx:\n{smoke_out}", file=sys.stderr)
+                    return 1
+            caught += 1
+            print(f"  CAUGHT ({caught}/{len(cases)}): {name}", flush=True)
+
+        print(f"PASS: all {caught}/{len(cases)} planted faults caught.")
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
