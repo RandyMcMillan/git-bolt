@@ -73,7 +73,7 @@ impl FailureKind {
             )),
             Self::OwnFiles => Some((
                 "ONE OF GIT-BOLT'S OWN FILES IS DAMAGED OR CANNOT BE READ",
-                "This says nothing about your repository. `git bolt doctor` reports the state of git-bolt's files, and `git bolt doctor --repair` repairs a damaged Notebook file.",
+                "This says nothing about your repository. `git bolt doctor` reports the state of git-bolt's files, and `git bolt doctor --repair` repairs a damaged Notebook file. To get past it meanwhile, set `GIT_BOLT_NO_NOTEBOOK=1` for one command or run `git bolt disable` (`--local` if you enabled git-bolt for one repository).",
             )),
         }
     }

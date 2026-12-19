@@ -550,6 +550,12 @@ FRONTIER_CONTROLS = [
         "pub fn is_index_ref(refname: &str) -> bool {\n    refname == INDEX_REF || refname.ends_with(\"/bolt/index\")\n}",
         "index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement",
     ),
+    (
+        "own_files_error_without_switches", "src/error.rs",
+        " To get past it meanwhile, set `GIT_BOLT_NO_NOTEBOOK=1` for one command or run `git bolt disable` (`--local` if you enabled git-bolt for one repository).",
+        "",
+        "an_emptied_shard_gets_a_recovery_hint_and_doctor_fails",
+    ),
 ]
 
 
@@ -590,6 +596,8 @@ def main():
                     command += ["--test", "prereg_v3_r2_audit_regressions"]
                 elif name.startswith("v4_"):
                     command += ["--test", "prereg_v4_audit_regressions"]
+                elif name.startswith("own_files_"):
+                    command += ["--test", "damaged_notebook"]
                 elif name.startswith("hook_post_commit_"):
                     command += ["--test", "audit_hardening"]
                 elif name.startswith("v3_") and witness != "detached_v3_observation_replays_a_warm_checkpoint_and_catches_conflict":
