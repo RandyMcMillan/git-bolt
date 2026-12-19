@@ -1,0 +1,230 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v4.1.0",
+  "candidate_commit": "26db2fb7a6dec033256366b254aa72f2d14aead4",
+  "parallel_wall_clock_seconds": 1404.37,
+  "runs": [
+    {
+      "model": "anthropic/claude-fable-5.2",
+      "partition": "p1-index-core",
+      "attempt": 1,
+      "prompt_sha256": "aa40000838a46c2735f2d4690b1d034392ed344801aab4ff458cf759a899d0de",
+      "raw_file": "raw/anthropic_claude-fable-5.2--p1-index-core.raw.md",
+      "raw_sha256": "907d883ee8a8f1415dac74239766d4f71510581d7c489a77401f1d2a20689253",
+      "raw_blake3": "e883fba54ffc7509b48f98c7c69cf7674549f4b8e0ef8d30983740f3616c8130",
+      "response_id": "gen-1797652709-zCMfeOfIGGyZ7irRIUTf",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "max_tokens": 64000
+      },
+      "started_utc": "2026-12-19T03:58:29Z",
+      "finished_utc": "2026-12-19T04:06:27Z",
+      "elapsed_seconds": 477.47,
+      "prompt_tokens": 39990,
+      "completion_tokens": 47402,
+      "reasoning_tokens": 40952,
+      "cost_usd": 2.216
+    },
+    {
+      "model": "anthropic/claude-fable-5.2",
+      "partition": "p2-index-cli-and-hooks",
+      "attempt": 1,
+      "prompt_sha256": "47e8fe8beda353cfe8981f76f7694066dde712ce14502f3511fd12133cc46e20",
+      "raw_file": "raw/anthropic_claude-fable-5.2--p2-index-cli-and-hooks.raw.md",
+      "raw_sha256": "c0ed920d81720d92dd1007141835aff47dbc1d3241641c5608745c51407a7d55",
+      "raw_blake3": "53ff682c331ece24b1d56be521ce8f22aff4743456a93d56ce5b53f9b9f69cd4",
+      "response_id": "gen-1797653187-e7cyEbYJ46Tw1eHkyOfF",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "max_tokens": 64000
+      },
+      "started_utc": "2026-12-19T04:06:27Z",
+      "finished_utc": "2026-12-19T04:14:45Z",
+      "elapsed_seconds": 497.71,
+      "prompt_tokens": 48729,
+      "completion_tokens": 50338,
+      "reasoning_tokens": 45612,
+      "cost_usd": 2.403352
+    },
+    {
+      "model": "anthropic/claude-fable-5.2",
+      "partition": "p3-index-spec-and-tests",
+      "attempt": 1,
+      "prompt_sha256": "a1c1832fa67d9b90093c060b82274cd75342096e5df084afe6ae01b2e16ab379",
+      "raw_file": "raw/anthropic_claude-fable-5.2--p3-index-spec-and-tests.raw.md",
+      "raw_sha256": "4546638bb6345f6e5b7c5dbeaee25ea4be686d6f07841727acb326ea1c8f89a1",
+      "raw_blake3": "190c69b6d2bc06a3c895c2760fb6743637aaccf4740d5212ba5d8163ecd5f706",
+      "response_id": "gen-1797653685-UAk8bijjN7gMGGYmCc75",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "max_tokens": 64000
+      },
+      "started_utc": "2026-12-19T04:14:45Z",
+      "finished_utc": "2026-12-19T04:21:54Z",
+      "elapsed_seconds": 429.15,
+      "prompt_tokens": 45280,
+      "completion_tokens": 43565,
+      "reasoning_tokens": 36623,
+      "cost_usd": 2.10484
+    },
+    {
+      "model": "google/gemini-4-neon",
+      "partition": "p1-index-core",
+      "attempt": 1,
+      "prompt_sha256": "aa40000838a46c2735f2d4690b1d034392ed344801aab4ff458cf759a899d0de",
+      "raw_file": "raw/google_gemini-4-neon--p1-index-core.raw.md",
+      "raw_sha256": "9de4e858e42af667b11691609c650dd8a8879aec606919295ff4c9f19295fe11",
+      "raw_blake3": "e8ffd81c4c58f2b717874003a347779eaf216366ea0f180893faecbfd544a2bf",
+      "response_id": "gen-1797652710-E11JSJXWJYeDLArrNhKI",
+      "finish_reason": "stop",
+      "max_tokens_sent": 256000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-19T03:58:29Z",
+      "finished_utc": "2026-12-19T04:04:30Z",
+      "elapsed_seconds": 360.83,
+      "prompt_tokens": 28473,
+      "completion_tokens": 50631,
+      "reasoning_tokens": 46667,
+      "cost_usd": 0.844884
+    },
+    {
+      "model": "google/gemini-4-neon",
+      "partition": "p2-index-cli-and-hooks",
+      "attempt": 1,
+      "ceiling_recovery_triggered": true,
+      "prompt_sha256": "47e8fe8beda353cfe8981f76f7694066dde712ce14502f3511fd12133cc46e20",
+      "raw_file": "raw/google_gemini-4-neon--p2-index-cli-and-hooks.attempt1.raw.md",
+      "raw_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "raw_blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "response_id": "gen-1797653070-g7ZLW2eSmrfVEI1gyIUp",
+      "finish_reason": "length",
+      "max_tokens_sent": 256000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-19T04:04:30Z",
+      "finished_utc": "2026-12-19T04:13:19Z",
+      "elapsed_seconds": 528.39,
+      "prompt_tokens": 34492,
+      "completion_tokens": 65536,
+      "reasoning_tokens": 65536,
+      "cost_usd": 1.086516
+    },
+    {
+      "model": "google/gemini-4-neon",
+      "partition": "p2-index-cli-and-hooks",
+      "attempt": 2,
+      "recovery_from_attempt": 1,
+      "prompt_sha256": "47e8fe8beda353cfe8981f76f7694066dde712ce14502f3511fd12133cc46e20",
+      "raw_file": "raw/google_gemini-4-neon--p2-index-cli-and-hooks.raw.md",
+      "raw_sha256": "ffbf6308f86008197f05a0d87c63b4ba922927e637ac3bc77cd76773989f24b5",
+      "raw_blake3": "6fa25493066ad3b20fba1182af9ef8390d7aaf1b8263f514b2d61e3de18c30f9",
+      "response_id": "gen-1797653599-wiUE41xyVQoJPbskPLIj",
+      "finish_reason": "stop",
+      "max_tokens_sent": 512000,
+      "reasoning_sent": {
+        "effort": "medium"
+      },
+      "started_utc": "2026-12-19T04:13:19Z",
+      "finished_utc": "2026-12-19T04:17:03Z",
+      "elapsed_seconds": 224.37,
+      "prompt_tokens": 34492,
+      "completion_tokens": 24297,
+      "reasoning_tokens": 24289,
+      "cost_usd": 0.467931
+    },
+    {
+      "model": "google/gemini-4-neon",
+      "partition": "p3-index-spec-and-tests",
+      "attempt": 1,
+      "prompt_sha256": "a1c1832fa67d9b90093c060b82274cd75342096e5df084afe6ae01b2e16ab379",
+      "raw_file": "raw/google_gemini-4-neon--p3-index-spec-and-tests.raw.md",
+      "raw_sha256": "363b84103296ee3b6db3888bbc95125c335f1d9cd7605de68a7b7e6e36aceed5",
+      "raw_blake3": "c1b6cd2f74882b332ffd199a539f9e74f166034649d7b871b172922a8b54aae9",
+      "response_id": "gen-1797653823-7kPOLqLfUx30vch8RORs",
+      "finish_reason": "stop",
+      "max_tokens_sent": 256000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-19T04:17:03Z",
+      "finished_utc": "2026-12-19T04:18:46Z",
+      "elapsed_seconds": 102.87,
+      "prompt_tokens": 31568,
+      "completion_tokens": 13016,
+      "reasoning_tokens": 12622,
+      "cost_usd": 0.289944
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "p1-index-core",
+      "attempt": 1,
+      "prompt_sha256": "aa40000838a46c2735f2d4690b1d034392ed344801aab4ff458cf759a899d0de",
+      "raw_file": "raw/openai_gpt-6.3-astra--p1-index-core.raw.md",
+      "raw_sha256": "eee3f0b292793e5db2352638e8144e370f3dfcf8bbb687eb7f6294f4a8768c28",
+      "raw_blake3": "c5f571cd7811e29cb032c28a2975495e4f7afd23b6ffbc855e1e36dc57a18b95",
+      "response_id": "gen-1797652710-kI0NJy7rCfpeUZzd0dG5",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-19T03:58:29Z",
+      "finished_utc": "2026-12-19T03:59:30Z",
+      "elapsed_seconds": 60.91,
+      "prompt_tokens": 23782,
+      "completion_tokens": 3127,
+      "reasoning_tokens": 931,
+      "cost_usd": 0.362894
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "p2-index-cli-and-hooks",
+      "attempt": 1,
+      "prompt_sha256": "47e8fe8beda353cfe8981f76f7694066dde712ce14502f3511fd12133cc46e20",
+      "raw_file": "raw/openai_gpt-6.3-astra--p2-index-cli-and-hooks.raw.md",
+      "raw_sha256": "285e1109a626fc8d7c3adb595d1ae8704865fb0183711ba250c8f2f235995020",
+      "raw_blake3": "2b2523ea6b1b5e03635d5a0d79f3670431ffec7d6a521a9509580116fb3c7d6c",
+      "response_id": "gen-1797652770-4mNMLhhGcvUJUVxkZEBM",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-19T03:59:30Z",
+      "finished_utc": "2026-12-19T04:00:11Z",
+      "elapsed_seconds": 41.14,
+      "prompt_tokens": 29134,
+      "completion_tokens": 2105,
+      "reasoning_tokens": 589,
+      "cost_usd": 0.375534
+    },
+    {
+      "model": "openai/gpt-6.3-astra",
+      "partition": "p3-index-spec-and-tests",
+      "attempt": 1,
+      "prompt_sha256": "a1c1832fa67d9b90093c060b82274cd75342096e5df084afe6ae01b2e16ab379",
+      "raw_file": "raw/openai_gpt-6.3-astra--p3-index-spec-and-tests.raw.md",
+      "raw_sha256": "0a7349a6e46004b3549f35e0d3640e3db5ba6b26b7a440fdba0d6bb781d6cbd3",
+      "raw_blake3": "4e9475d9477a5bd14c54ff51a88f9ecb3a696cb39ce2a9576d7b61d568ce2507",
+      "response_id": "gen-1797652812-ZvhKRysL0r3uv5b3qqHI",
+      "finish_reason": "stop",
+      "max_tokens_sent": 128000,
+      "reasoning_sent": {
+        "effort": "high"
+      },
+      "started_utc": "2026-12-19T04:00:11Z",
+      "finished_utc": "2026-12-19T04:01:20Z",
+      "elapsed_seconds": 68.39,
+      "prompt_tokens": 27686,
+      "completion_tokens": 4144,
+      "reasoning_tokens": 914,
+      "cost_usd": 0.442614
+    }
+  ]
+}
