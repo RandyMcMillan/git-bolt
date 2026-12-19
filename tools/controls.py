@@ -528,15 +528,15 @@ FRONTIER_CONTROLS = [
     ),
     (
         "index_fetch_verifies_candidate_digest", "src/index.rs",
-        "let verified_oid = match verify_candidates_locally(repo, query.kind, &digest, &candidates, opts.depth.is_none(), opts.strict) {",
+        "let verified_oid = match verify_candidates_locally(repo, query.kind, &digest, &candidates, true, opts.strict, false) {",
         "let verified_oid = match Ok::<GitOid, BoltError>(candidates[0]) {",
-        "index_fetch_untagged_commit_from_remote_and_rejects_poisoned_index",
+        "index_fetch_untagged_commit_from_remote_offline_idempotency_and_rejects_poisoned_index",
     ),
     (
         "index_gbix_rejects_unsorted_shard", "src/index.rs",
-        "if prev >= cur {\n            return Err(BoltError::policy(format!(\"GBIX shard {shard_byte:02x} is unsorted or contains duplicate entries at row {i}\")));\n        }",
-        "let _ = (prev, cur);",
-        "index::tests::gbix_rejects_corrupt_unsorted_and_mismatched_headers",
+        "if prev_key >= cur_key {\n                return Err(BoltError::policy(format!(\"GBIX shard {shard_byte:02x} is unsorted or has duplicate key at row {i}\")));\n            }",
+        "let _ = (prev_key, cur_key);",
+        "index::tests::gbix_rejects_corrupt_empty_unsorted_zero_kinds_and_mismatched_headers",
     ),
     (
         "v41_blob_cut_records_cuts_hit", "src/chain/cache.rs",
@@ -546,8 +546,8 @@ FRONTIER_CONTROLS = [
     ),
     (
         "v41_is_index_ref_rejects_remote_branch", "src/index.rs",
-        "pub fn is_index_ref(refname: &str) -> bool {\n    refname == DEFAULT_INDEX_REF\n}",
-        "pub fn is_index_ref(refname: &str) -> bool {\n    refname == DEFAULT_INDEX_REF || refname.ends_with(\"/bolt/index\")\n}",
+        "pub fn is_index_ref(refname: &str) -> bool {\n    refname == INDEX_REF\n}",
+        "pub fn is_index_ref(refname: &str) -> bool {\n    refname == INDEX_REF || refname.ends_with(\"/bolt/index\")\n}",
         "index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement",
     ),
 ]

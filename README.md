@@ -147,9 +147,9 @@ git bolt index lookup <8..64-hex|blake3-v3:hex>      # resolve & cryptographical
 git bolt index fetch <remote-or-url> <64-hex|blake3-v3:64-hex> --into refs/heads/fetched
 ```
 
-- **Unobtrusive:** `refs/bolt/index` touches no working-tree files, causes no merge conflicts, is invisible to default `git clone` / `git pull` / `git log`, and is skipped by `git-bolt` hooks, `fsck`, `coverage`, and `scan`.
-- **Nearly costless:** indexes **commits only** (`51 B`/commit for SHA-1, `63 B`/commit for SHA-256), updates only dirty shards on incremental runs, and `index fetch` downloads only the index trees plus the **one** matching shard blob (`--depth=1 --filter=blob:none`) before fetching the target commit.
-- **Strictly untrusted lookup hint:** `index lookup` (default, with zero-config fallback to your local Notebook for H1 when no `refs/bolt/index` exists) and `index fetch` always verify the resolved commit cryptographically against the requested 256-bit BLAKE3 digest and fail closed with exit `2` if a remote or local index lies — never creating or moving `--into`. See [SPEC.md §6.4](SPEC.md#64-unobtrusive-blake3--git-oid-commit-lookup-index-refsboltindex-gbix-v1).
+- **Unobtrusive & deterministic:** `refs/bolt/index` touches no working-tree files, causes no merge conflicts, is invisible to default `git clone` / `git pull` / `git log`, is skipped by `git-bolt` hooks/`fsck`/`coverage`/`scan`, and produces a bit-for-bit deterministic orphan commit (`0 +0000`) for any set of branches and tags.
+- **Nearly costless:** indexes **commits only** in a flat 1-level `<00..ff>` tree with an 8-byte endianless `GBIX` v1 header (`52 B`/row SHA-1, `64 B`/row SHA-256; plain commits where `H1 == H3` share a single row via `kinds = 0x03`), updates only dirty shards incrementally, and `index fetch` downloads only the root tree plus the **one** matching shard blob (`--depth=1 --filter=blob:none`) before fetching the target commit (or succeeds offline when `--into` already verifies locally).
+- **Strictly untrusted lookup hint:** `index lookup` (default, with zero-config fallback to your local Notebook for H1 when absent or not yet indexed) and `index fetch` always verify the resolved commit cryptographically against the requested 256-bit BLAKE3 digest and fail closed with exit `2` if a remote or local index lies — never creating or moving `--into`. See [SPEC.md §6.4](SPEC.md#64-unobtrusive-blake3--git-oid-commit-lookup-index-refsboltindex-gbix-v1).
 
 ## Protect GitHub Actions pins
 

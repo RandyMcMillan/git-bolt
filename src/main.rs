@@ -15,7 +15,7 @@ use git_bolt::hooks::{
     format_inspection_human, format_inspection_json, format_links_human, fsck_repo, inspect_revision_links, run_post_commit_hook, run_post_merge_hook,
     run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report, status_report_json,
 };
-use git_bolt::index::{DEFAULT_INDEX_REF, FetchOptions, IndexQuery, LookupOptions, UpdateOptions, fetch_by_blake3, lookup_index, update_index};
+use git_bolt::index::{FetchOptions, INDEX_REF, IndexQuery, LookupOptions, UpdateOptions, fetch_index, lookup_index, update_index};
 use git_bolt::notebook::{Notebook, RepairMode, parse_fetch_head_oids, scan_repo_to_path, scan_repo_to_path_in_session};
 use git_bolt::pins::{
     DEFAULT_LOCKFILE_REL, DEFAULT_POLICY_REL, LockEntry, PinOptions, PinVerifyReport, PolicyLayer, UnlistedPolicy, collect_workflow_files,
@@ -88,7 +88,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         }
         "evidence" => evidence::EVIDENCE_HELP,
         "index" => {
-            "usage:\n  git bolt index update [--ref <ref>] [--rebuild] [--append] [--json]\n  git bolt index lookup <8..64-hex|blake3-v3:hex> [--ref <ref>] [--hint-only] [--allow-shallow] [--json]\n  git bolt index fetch <remote-or-url> <64-hex|blake3-v3:64-hex> [--ref <ref>] [--into <ref>] [--depth <n>] [--strict] [--json]\n\nBuild, query, and fetch via an unobtrusive 256-way sharded BLAKE3 -> Git commit index (`refs/bolt/index`, GBIX v1).\nThe index is strictly an untrusted lookup hint; `lookup` and `fetch` verify candidates against the requested 256-bit BLAKE3 digest.\n"
+            "usage:\n  git bolt index update [--rebuild] [--json]\n  git bolt index lookup <8..=64-hex|blake3:hex|blake3-v3:hex> [--hint-only] [--allow-shallow] [--strict] [--json]\n  git bolt index fetch <remote-or-url> <64-hex|blake3:64-hex|blake3-v3:64-hex> [--into <ref>] [--strict] [--json]\n\nBuild, query, and fetch via an unobtrusive, deterministic 256-way sharded BLAKE3 -> Git commit index (`refs/bolt/index`, GBIX v1).\nThe index is strictly an untrusted lookup hint; `lookup` and `fetch` verify candidates against the requested 256-bit BLAKE3 digest.\n"
         }
         "check" => "usage: git bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow] [--strict|--strict-v3] [--verify-submodules] [--json]\n",
         "verify history" => {
@@ -1359,27 +1359,25 @@ fn cmd_index(args: &[String]) -> CliResult {
         print!("{}", subcommand_help("index").unwrap());
         return Ok(());
     }
+    let rest = &args[1..];
+    if matches!(args[0].as_str(), "update" | "lookup" | "fetch") && rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        print!("{}", subcommand_help("index").unwrap());
+        return Ok(());
+    }
     match args[0].as_str() {
-        "update" => cmd_index_update(&args[1..]),
-        "lookup" => cmd_index_lookup(&args[1..]),
-        "fetch" => cmd_index_fetch(&args[1..]),
+        "update" => cmd_index_update(rest),
+        "lookup" => cmd_index_lookup(rest),
+        "fetch" => cmd_index_fetch(rest),
         other => Err(BoltError::policy(format!("unknown index subcommand {other:?} (expected update, lookup, or fetch)"))),
     }
 }
 
 fn cmd_index_update(args: &[String]) -> CliResult {
-    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        print!("{}", subcommand_help("index").unwrap());
-        return Ok(());
-    }
     let mut opts = UpdateOptions::default();
     let mut json = false;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
+    for arg in args {
         match arg.as_str() {
-            "--ref" => opts.index_ref = next_value_arg(&mut it, "--ref", "refname").map_err(BoltError::policy)?.to_owned(),
             "--rebuild" => opts.rebuild = true,
-            "--append" => opts.append = true,
             "--json" => json = true,
             other => return Err(BoltError::policy(format!("unknown option for `index update`: {other}"))),
         }
@@ -1388,72 +1386,62 @@ fn cmd_index_update(args: &[String]) -> CliResult {
     let sum = update_index(&mut repo, &opts)?;
     if json {
         println!(
-            "{{\"index_ref\":{},\"index_commit\":{},\"updated\":{},\"incremental\":{},\"total_h1\":{},\"total_h3\":{},\"new_commits\":{},\"shards_written\":{},\"total_shards\":{},\"total_bytes\":{}}}",
-            index_json_str(&sum.index_ref),
+            "{{\"index_ref\":{},\"index_commit\":{},\"updated\":{},\"incremental\":{},\"new_commits\":{},\"shards_written\":{},\"total_shards\":{}}}",
+            index_json_str(INDEX_REF),
             index_json_str(&sum.index_commit.to_hex()),
             sum.updated,
             sum.incremental,
-            sum.total_h1,
-            sum.total_h3,
             sum.new_commits,
             sum.shards_written,
             sum.total_shards,
-            sum.total_bytes,
         );
     } else if !sum.updated {
-        println!(
-            "OK {} up to date ({} H1, {} H3 commit(s) across {} shard(s), {} bytes)",
-            sum.index_ref, sum.total_h1, sum.total_h3, sum.total_shards, sum.total_bytes
-        );
+        println!("OK {INDEX_REF} up to date ({}, {} shard(s))", sum.index_commit.to_hex(), sum.total_shards);
     } else {
         let mode = if sum.incremental { "incremental" } else { "full" };
         println!(
-            "OK {} ({mode}): {} H1, {} H3 commit(s) (+{} new, {} shard(s) written / {} total, {} bytes)",
-            sum.index_ref, sum.total_h1, sum.total_h3, sum.new_commits, sum.shards_written, sum.total_shards, sum.total_bytes
+            "OK {INDEX_REF} ({mode}): {} (+{} commit(s), {} shard(s) written / {} total)",
+            sum.index_commit.to_hex(),
+            sum.new_commits,
+            sum.shards_written,
+            sum.total_shards
         );
     }
     Ok(())
 }
 
 fn cmd_index_lookup(args: &[String]) -> CliResult {
-    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        print!("{}", subcommand_help("index").unwrap());
-        return Ok(());
-    }
     let mut opts = LookupOptions::default();
     let mut json = false;
-    let mut query_raw: Option<String> = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
+    let mut query_raw: Option<&str> = None;
+    for arg in args {
         match arg.as_str() {
-            "--ref" => {
-                opts.index_ref = next_value_arg(&mut it, "--ref", "refname").map_err(BoltError::policy)?.to_owned();
-                opts.explicit_ref = true;
-            }
             "--hint-only" => opts.hint_only = true,
             "--allow-shallow" => opts.allow_shallow = true,
+            "--strict" => opts.strict = true,
             "--json" => json = true,
             other if other.starts_with('-') => return Err(BoltError::policy(format!("unknown option for `index lookup`: {other}"))),
             other => {
                 if query_raw.is_some() {
                     return Err(BoltError::policy(format!("unexpected extra argument for `index lookup`: {other}")));
                 }
-                query_raw = Some(other.to_owned());
+                query_raw = Some(other);
             }
         }
     }
-    let raw = query_raw.ok_or_else(|| BoltError::policy("usage: git bolt index lookup <8..64-hex|blake3-v3:hex> [--ref <ref>] [--hint-only] [--json]"))?;
-    let query = IndexQuery::parse(&raw)?;
+    let raw = query_raw.ok_or_else(|| {
+        BoltError::policy("usage: git bolt index lookup <8..=64-hex|blake3:hex|blake3-v3:hex> [--hint-only] [--allow-shallow] [--strict] [--json]")
+    })?;
+    let query = IndexQuery::parse(raw)?;
     let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
     let res = lookup_index(&mut repo, &query, &opts)?;
-    let b3_str = res.kind.format_digest(&res.digest);
     if json {
         println!(
             "{{\"git_oid\":{},\"kind\":{},\"blake3\":{},\"source\":{},\"verified\":{},\"exact\":{}}}",
             index_json_str(&res.git_oid.to_hex()),
             index_json_str(res.kind.label()),
-            index_json_str(&b3_str),
-            index_json_str(&res.source),
+            index_json_str(&git_bolt::hex::to_hex(&res.digest)),
+            index_json_str(res.source.label()),
             res.verified,
             res.exact,
         );
@@ -1464,56 +1452,46 @@ fn cmd_index_lookup(args: &[String]) -> CliResult {
 }
 
 fn cmd_index_fetch(args: &[String]) -> CliResult {
-    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        print!("{}", subcommand_help("index").unwrap());
-        return Ok(());
-    }
     let mut opts = FetchOptions::default();
     let mut json = false;
-    let mut positionals: Vec<String> = Vec::new();
+    let mut positionals: Vec<&str> = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--ref" => opts.index_ref = next_value_arg(&mut it, "--ref", "refname").map_err(BoltError::policy)?.to_owned(),
             "--into" => opts.into_ref = Some(next_value_arg(&mut it, "--into", "target refname").map_err(BoltError::policy)?.to_owned()),
-            "--depth" => {
-                let raw = next_value_arg(&mut it, "--depth", "positive integer").map_err(BoltError::policy)?;
-                let d: u32 = raw.parse().map_err(|_| BoltError::policy(format!("invalid --depth {raw:?}: expected positive integer")))?;
-                if d == 0 {
-                    return Err(BoltError::policy("--depth must be at least 1"));
-                }
-                opts.depth = Some(d);
-            }
             "--strict" => opts.strict = true,
             "--json" => json = true,
             other if other.starts_with('-') => return Err(BoltError::policy(format!("unknown option for `index fetch`: {other}"))),
-            other => positionals.push(other.to_owned()),
+            other => positionals.push(other),
         }
     }
     if positionals.len() != 2 {
-        return Err(BoltError::policy(format!(
-            "usage: git bolt index fetch <remote-or-url> <64-hex|blake3-v3:64-hex> [--ref {DEFAULT_INDEX_REF}] [--into <ref>] [--depth <n>] [--strict] [--json]"
-        )));
+        return Err(BoltError::policy(
+            "usage: git bolt index fetch <remote-or-url> <64-hex|blake3:64-hex|blake3-v3:64-hex> [--into <ref>] [--strict] [--json]",
+        ));
     }
-    let query = IndexQuery::parse(&positionals[1])?;
+    let query = IndexQuery::parse(positionals[1])?;
     let mut repo = GitRepo::open(None).map_err(BoltError::policy)?;
-    let res = fetch_by_blake3(&mut repo, &positionals[0], &query, &opts)?;
-    let b3_str = res.kind.format_digest(&res.digest);
+    let res = fetch_index(&mut repo, positionals[0], &query, &opts)?;
     if json {
         let into_json = res.into_ref.as_deref().map_or_else(|| "null".to_owned(), index_json_str);
         println!(
             "{{\"git_oid\":{},\"kind\":{},\"blake3\":{},\"into_ref\":{},\"shard_bytes\":{},\"partial_clone\":{}}}",
             index_json_str(&res.git_oid.to_hex()),
             index_json_str(res.kind.label()),
-            index_json_str(&b3_str),
+            index_json_str(&git_bolt::hex::to_hex(&res.digest)),
             into_json,
             res.shard_bytes,
-            res.used_partial_clone,
+            res.partial_clone,
         );
-    } else if let Some(into) = &res.into_ref {
-        println!("OK {} -> {} ({b3_str}, shard {} bytes)", into, res.git_oid.to_hex(), res.shard_bytes);
     } else {
-        println!("OK {} ({b3_str}, shard {} bytes)", res.git_oid.to_hex(), res.shard_bytes);
+        let b3_str = res.kind.format_digest(&res.digest);
+        let note = if res.shard_bytes == 0 { "offline".to_owned() } else { format!("shard {} bytes", res.shard_bytes) };
+        if let Some(into) = &res.into_ref {
+            println!("OK {into} -> {} ({b3_str}, {note})", res.git_oid.to_hex());
+        } else {
+            println!("OK {} ({b3_str}, {note})", res.git_oid.to_hex());
+        }
     }
     Ok(())
 }

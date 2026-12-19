@@ -3,7 +3,7 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::git::{GitOid, GitRepo, ObjectFormat, resolve_real_git};
-use git_bolt::index::{DEFAULT_INDEX_REF, IndexKind, encode_shard};
+use git_bolt::index::{INDEX_REF, IndexRow, KIND_H1, encode_shard};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -132,8 +132,27 @@ fn bolt_id(repo: &Path, rev: &str, v3: bool) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+fn write_poisoned_index(bare: &Path, dir: &Path, fmt: ObjectFormat, claimed_digest: [u8; 32], fake_oid: &str) {
+    let bad_shard =
+        encode_shard(fmt, claimed_digest[0], &[IndexRow { digest: claimed_digest, oid: GitOid::from_hex_auto(fake_oid).unwrap(), kinds: KIND_H1 }]).unwrap();
+    let sf = dir.join(format!("poisoned-{:02x}", claimed_digest[0]));
+    fs::write(&sf, &bad_shard).unwrap();
+    let b_oid = git(bare, &["hash-object", "-w", sf.to_str().unwrap()]).trim().to_owned();
+    let mut mkt = Command::new(resolve_real_git().unwrap()).current_dir(bare).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    mkt.stdin.take().unwrap().write_all(format!("100644 blob {b_oid}\t{:02x}\n", claimed_digest[0]).as_bytes()).unwrap();
+    let root_tree = String::from_utf8(mkt.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
+    let bad_commit = git_env(
+        bare,
+        &["commit-tree", &root_tree, "-m", "poisoned index"],
+        &[("GIT_AUTHOR_NAME", "attacker"), ("GIT_AUTHOR_EMAIL", "a@example.com"), ("GIT_COMMITTER_NAME", "attacker"), ("GIT_COMMITTER_EMAIL", "a@example.com")],
+    )
+    .trim()
+    .to_owned();
+    git(bare, &["update-ref", INDEX_REF, &bad_commit]);
+}
+
 #[test]
-fn index_update_incremental_noop_and_lookup_in_sha1_and_sha256() {
+fn index_update_incremental_noop_determinism_and_lookup_in_sha1_and_sha256() {
     for fmt in ["sha1", "sha256"] {
         let dir = TestDir::create(&format!("idx-{fmt}"));
         let repo = dir.path();
@@ -153,32 +172,45 @@ fn index_update_incremental_noop_and_lookup_in_sha1_and_sha256() {
             }
         }
 
-        // 1. Full build (zero working-tree clutter).
+        // 1. Full build (flat 1-level <00..ff>, zero working-tree clutter, deterministic 0 +0000 commit).
         let out1 = run_bolt(repo, &["index", "update", "--json"]);
         assert!(out1.status.success(), "index update failed: {}", String::from_utf8_lossy(&out1.stderr));
         let j1 = String::from_utf8_lossy(&out1.stdout);
         assert!(j1.contains("\"updated\":true"), "{j1}");
         assert!(j1.contains("\"incremental\":false"), "{j1}");
-        assert!(j1.contains("\"total_h1\":4"), "{j1}");
-        assert!(j1.contains("\"total_h3\":4"), "{j1}");
+        assert!(j1.contains("\"new_commits\":4"), "{j1}");
         assert!(git(repo, &["status", "--porcelain"]).trim().is_empty(), "working tree must stay untouched");
 
-        let blobs_before = ls_tree_blobs(repo, DEFAULT_INDEX_REF);
+        let blobs_before = ls_tree_blobs(repo, INDEX_REF);
         assert!(!blobs_before.is_empty());
+        assert!(blobs_before.keys().all(|k| k.len() == 2 && !k.contains('/')), "root tree must be flat 1-level <00..ff>: {blobs_before:?}");
 
-        // 2. Immediate re-run is an instant no-op.
+        let raw_idx_commit = git(repo, &["cat-file", "commit", INDEX_REF]);
+        assert!(raw_idx_commit.contains("author git-bolt <git-bolt@localhost> 0 +0000\n"), "{raw_idx_commit}");
+        assert!(raw_idx_commit.contains("committer git-bolt <git-bolt@localhost> 0 +0000\n"), "{raw_idx_commit}");
+        assert!(raw_idx_commit.ends_with("\n\ngit-bolt index v1\n"), "{raw_idx_commit}");
+
+        // 2. Immediate re-run is an instant no-op, and --rebuild yields the EXACT same deterministic commit OID.
+        let idx_commit_1 = git(repo, &["rev-parse", INDEX_REF]).trim().to_owned();
         let out2 = run_bolt(repo, &["index", "update", "--json"]);
         assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
         let j2 = String::from_utf8_lossy(&out2.stdout);
         assert!(j2.contains("\"updated\":false"), "{j2}");
         assert!(j2.contains("\"shards_written\":0"), "{j2}");
 
-        // 3. Add 1 new commit -> incremental update touches ONLY the 1 dirty h1 shard + 1 dirty h3 shard.
+        let out_reb = run_bolt(repo, &["index", "update", "--rebuild", "--json"]);
+        assert!(out_reb.status.success(), "{}", String::from_utf8_lossy(&out_reb.stderr));
+        let j_reb = String::from_utf8_lossy(&out_reb.stdout);
+        assert!(j_reb.contains("\"updated\":false"), "deterministic rebuild on unchanged repo must be no-op: {j_reb}");
+        assert_eq!(git(repo, &["rev-parse", INDEX_REF]).trim(), idx_commit_1);
+
+        // 3. Add 1 plain commit on a plain branch off c2 (no bolt-links anywhere in ancestry -> H1 == H3 -> ONE shard with kinds = 0x03!).
+        git(repo, &["checkout", "-q", "-b", "plain", &oids[1]]);
         let c5 = make_commit(repo, "f.txt", "v5\n", "commit 5");
         let h1_c5 = bolt_id(repo, &c5, false);
         let h3_c5 = bolt_id(repo, &c5, true);
-        let h1_shard_c5 = format!("h1/{}", &h1_c5[..2]);
-        let h3_shard_c5 = format!("h3/{}", &h3_c5["blake3-v3:".len()..][..2]);
+        assert_eq!(h1_c5, &h3_c5["blake3-v3:".len()..]);
+        let shard_c5 = h1_c5[..2].to_owned();
 
         let out3 = run_bolt(repo, &["index", "update", "--json"]);
         assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
@@ -186,42 +218,44 @@ fn index_update_incremental_noop_and_lookup_in_sha1_and_sha256() {
         assert!(j3.contains("\"updated\":true"), "{j3}");
         assert!(j3.contains("\"incremental\":true"), "{j3}");
         assert!(j3.contains("\"new_commits\":1"), "{j3}");
-        assert!(j3.contains("\"shards_written\":2"), "{j3}");
-        assert!(j3.contains("\"total_h1\":5"), "{j3}");
+        assert!(j3.contains("\"shards_written\":1"), "plain commit H1==H3 must dirty only ONE shard: {j3}");
 
-        let blobs_after = ls_tree_blobs(repo, DEFAULT_INDEX_REF);
+        let blobs_after = ls_tree_blobs(repo, INDEX_REF);
         for (path, old_blob) in &blobs_before {
-            if path != &h1_shard_c5 && path != &h3_shard_c5 {
+            if path != &shard_c5 {
                 assert_eq!(blobs_after.get(path), Some(old_blob), "untouched shard {path} must keep identical Git blob OID");
             }
         }
-        let parents = git(repo, &["rev-list", "--parents", "-n", "1", DEFAULT_INDEX_REF]);
-        assert_eq!(parents.split_whitespace().count(), 1, "default index commit must be orphan");
+        let parents = git(repo, &["rev-list", "--parents", "-n", "1", INDEX_REF]);
+        assert_eq!(parents.split_whitespace().count(), 1, "index commit must always be an orphan");
 
-        // 4. --append creates a linear parent link to the previous index commit.
-        let prev_idx = git(repo, &["rev-parse", DEFAULT_INDEX_REF]).trim().to_owned();
-        let _c6 = make_commit(repo, "f.txt", "v6\n", "commit 6");
-        let out_app = run_bolt(repo, &["index", "update", "--append"]);
-        assert!(out_app.status.success(), "{}", String::from_utf8_lossy(&out_app.stderr));
-        let parents_app = git(repo, &["rev-list", "--parents", "-n", "1", DEFAULT_INDEX_REF]);
-        let parts: Vec<&str> = parents_app.split_whitespace().collect();
-        assert_eq!(parts.len(), 2, "--append index commit must have 1 parent");
-        assert_eq!(parts[1], prev_idx);
-
-        // 5. Lookup exact H1, exact blake3-v3 H3, and unambiguous 10-hex prefix.
+        // 4. Lookup exact H1, exact blake3-v3 H3 (bare 64-hex in JSON!), unambiguous 10-hex prefix, --strict, and conflicting flags.
         let look_h1 = run_bolt(repo, &["index", "lookup", &h1_c5, "--json"]);
         assert!(look_h1.status.success(), "{}", String::from_utf8_lossy(&look_h1.stderr));
         let lj1 = String::from_utf8_lossy(&look_h1.stdout);
         assert!(lj1.contains(&format!("\"git_oid\":\"{c5}\"")), "{lj1}");
+        assert!(lj1.contains(&format!("\"blake3\":\"{h1_c5}\"")), "{lj1}");
+        assert!(lj1.contains("\"source\":\"index\""), "{lj1}");
         assert!(lj1.contains("\"verified\":true"), "{lj1}");
 
-        let look_h3 = run_bolt(repo, &["index", "lookup", &h3_c5]);
+        let look_h3 = run_bolt(repo, &["index", "lookup", &h3_c5, "--json"]);
         assert!(look_h3.status.success(), "{}", String::from_utf8_lossy(&look_h3.stderr));
-        assert_eq!(String::from_utf8_lossy(&look_h3.stdout).trim(), c5);
+        let lj3 = String::from_utf8_lossy(&look_h3.stdout);
+        assert!(lj3.contains("\"kind\":\"blake3-v3\""), "{lj3}");
+        assert!(lj3.contains(&format!("\"blake3\":\"{}\"", h3_c5.strip_prefix("blake3-v3:").unwrap())), "JSON blake3 must be bare 64-hex: {lj3}");
+
+        let conflict = run_bolt(repo, &["index", "lookup", &h1_c5, "--hint-only", "--strict"]);
+        assert_eq!(conflict.status.code(), Some(1), "--hint-only --strict must fail closed");
 
         let look_prefix = run_bolt(repo, &["index", "lookup", &h1_c5[..10]]);
         assert!(look_prefix.status.success(), "{}", String::from_utf8_lossy(&look_prefix.stderr));
         assert_eq!(String::from_utf8_lossy(&look_prefix.stdout).trim(), c5);
+
+        let strict_plain = run_bolt(repo, &["index", "lookup", &h1_c5, "--strict"]);
+        assert_eq!(strict_plain.status.code(), Some(1), "plain commit must fail --strict lookup");
+        let h3_c4 = bolt_id(repo, &oids[3], true);
+        let strict_stamped = run_bolt(repo, &["index", "lookup", &h3_c4, "--strict"]);
+        assert!(strict_stamped.status.success(), "stamped commit must pass --strict lookup");
 
         let look_miss = run_bolt(repo, &["index", "lookup", &"0".repeat(64)]);
         assert_eq!(look_miss.status.code(), Some(1));
@@ -229,7 +263,7 @@ fn index_update_incremental_noop_and_lookup_in_sha1_and_sha256() {
 }
 
 #[test]
-fn index_fetch_untagged_commit_from_remote_and_rejects_poisoned_index() {
+fn index_fetch_untagged_commit_from_remote_offline_idempotency_and_rejects_poisoned_index() {
     let dir = TestDir::create("idx-fetch");
     let src = dir.path().join("src");
     let bare = dir.path().join("remote.git");
@@ -261,32 +295,20 @@ fn index_fetch_untagged_commit_from_remote_and_rejects_poisoned_index() {
     assert!(fj1.contains("\"partial_clone\":true"), "expected partial-clone single-shard fetch: {fj1}");
     assert_eq!(git(&client, &["rev-parse", "refs/heads/got-h1"]).trim(), c1);
 
+    // Offline idempotent fast-path: repeating fetch into an already-verified --into succeeds with 0 shard bytes,
+    // even against a nonexistent remote path!
+    let f1_again = run_bolt(&client, &["index", "fetch", "/nonexistent-offline-remote.git", &h1_c1, "--into", "refs/heads/got-h1", "--json"]);
+    assert!(f1_again.status.success(), "offline idempotent fast-path failed: {}", String::from_utf8_lossy(&f1_again.stderr));
+    let fj_again = String::from_utf8_lossy(&f1_again.stdout);
+    assert!(fj_again.contains("\"shard_bytes\":0"), "expected 0 shard bytes on offline hit: {fj_again}");
+
     let f2 = run_bolt(&client, &["index", "fetch", bare.to_str().unwrap(), &h3_c2, "--into", "refs/heads/got-h3"]);
     assert!(f2.status.success(), "index fetch H3 failed: {}", String::from_utf8_lossy(&f2.stderr));
     assert_eq!(git(&client, &["rev-parse", "refs/heads/got-h3"]).trim(), c2);
 
     // Adversarial test: poison remote refs/bolt/index so h1_c1 points to c3 instead of c1!
     let dig_c1: [u8; 32] = git_bolt::hex::decode_lower_hex::<32>(&h1_c1).unwrap();
-    let poisoned_shard = encode_shard(ObjectFormat::Sha1, IndexKind::H1, dig_c1[0], &[(dig_c1, GitOid::from_hex_auto(&c3).unwrap())]).unwrap();
-    let shard_file = dir.path().join("poisoned-shard");
-    fs::write(&shard_file, &poisoned_shard).unwrap();
-    let blob_oid = git(&bare, &["hash-object", "-w", shard_file.to_str().unwrap()]).trim().to_owned();
-    let h1_tree_in = format!("100644 blob {blob_oid}\t{:02x}\n", dig_c1[0]);
-    let mut mkt = Command::new(resolve_real_git().unwrap()).current_dir(&bare).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    mkt.stdin.take().unwrap().write_all(h1_tree_in.as_bytes()).unwrap();
-    let h1_tree = String::from_utf8(mkt.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
-    let root_in = format!("040000 tree {h1_tree}\th1\n");
-    let mut mkt2 = Command::new(resolve_real_git().unwrap()).current_dir(&bare).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    mkt2.stdin.take().unwrap().write_all(root_in.as_bytes()).unwrap();
-    let root_tree = String::from_utf8(mkt2.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
-    let bad_commit = git_env(
-        &bare,
-        &["commit-tree", &root_tree, "-m", "poisoned index"],
-        &[("GIT_AUTHOR_NAME", "attacker"), ("GIT_AUTHOR_EMAIL", "a@example.com"), ("GIT_COMMITTER_NAME", "attacker"), ("GIT_COMMITTER_EMAIL", "a@example.com")],
-    )
-    .trim()
-    .to_owned();
-    git(&bare, &["update-ref", DEFAULT_INDEX_REF, &bad_commit]);
+    write_poisoned_index(&bare, dir.path(), ObjectFormat::Sha1, dig_c1, &c3);
 
     let client2 = dir.path().join("client2");
     fs::create_dir_all(&client2).unwrap();
@@ -311,7 +333,7 @@ fn index_fetch_untagged_commit_from_remote_and_rejects_poisoned_index() {
 }
 
 #[test]
-fn index_unobtrusive_with_hooks_fsck_coverage_scan_and_notebook_fallback() {
+fn index_unobtrusive_with_hooks_fsck_coverage_scan_and_notebook_fallback_on_not_found() {
     let dir = TestDir::create("idx-hooks");
     let repo = dir.path().join("repo");
     let nb = dir.path().join("notebook");
@@ -336,19 +358,32 @@ fn index_unobtrusive_with_hooks_fsck_coverage_scan_and_notebook_fallback() {
     let scan = run_bolt_env(&repo, &["scan"], &env);
     assert!(scan.status.success(), "scan with refs/bolt/index failed: {}", String::from_utf8_lossy(&scan.stderr));
 
-    git(&repo, &["update-ref", "-d", DEFAULT_INDEX_REF]);
+    // Add a fresh local commit WITHOUT refreshing refs/bolt/index: Notebook fallback resolves it on NotFound!
+    let c2 = make_commit(&repo, "x.txt", "fresh\n", "second");
+    let mut r2 = GitRepo::open(Some(&repo)).unwrap();
+    let stamped2 = git_bolt::chain::add_blake3_headers_to_commit(&mut r2, &GitOid::from_hex_auto(&c2).unwrap()).unwrap();
+    git(&repo, &["update-ref", "HEAD", &stamped2.to_hex()]);
+    let h1_c2 = bolt_id(&repo, "HEAD", false);
+    assert!(run_bolt_env(&repo, &["scan"], &env).status.success());
+
+    let look_fresh = run_bolt_env(&repo, &["index", "lookup", &h1_c2[..12], "--json"], &env);
+    assert!(look_fresh.status.success(), "notebook fallback on NotFound failed: {}", String::from_utf8_lossy(&look_fresh.stderr));
+    let out_fresh = String::from_utf8_lossy(&look_fresh.stdout);
+    assert!(out_fresh.contains(&stamped2.to_hex()), "{out_fresh}");
+    assert!(out_fresh.contains("\"source\":\"notebook\""), "{out_fresh}");
+
+    // Also works when refs/bolt/index is absent completely.
+    git(&repo, &["update-ref", "-d", INDEX_REF]);
     let look_nb = run_bolt_env(&repo, &["index", "lookup", &h1[..12], "--json"], &env);
     assert!(look_nb.status.success(), "notebook fallback failed: {}", String::from_utf8_lossy(&look_nb.stderr));
     let out = String::from_utf8_lossy(&look_nb.stdout);
     assert!(out.contains(&stamped.to_hex()), "{out}");
     assert!(out.contains("\"verified\":true"), "{out}");
-    assert!(out.contains("notebook "), "{out}");
+    assert!(out.contains("\"source\":\"notebook\""), "{out}");
 }
 
 #[test]
 fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_and_missing_local() {
-    // 1. Branch deletion / history rewind oracle: incremental update MUST produce the exact same
-    //    root tree as a clean --rebuild (no stale entries left behind).
     let dir = TestDir::create("idx-rule2");
     let repo = dir.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -370,17 +405,17 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
     assert!(upd_after_shrink.status.success(), "{}", String::from_utf8_lossy(&upd_after_shrink.stderr));
     let j_shrink = String::from_utf8_lossy(&upd_after_shrink.stdout);
     assert!(j_shrink.contains("\"incremental\":false"), "shrunk reachability must trigger rebuild: {j_shrink}");
-    assert!(j_shrink.contains("\"total_h1\":1"), "stale commits must be pruned: {j_shrink}");
-    let tree_after_shrink = git(&repo, &["rev-parse", "refs/bolt/index^{tree}"]).trim().to_owned();
+    assert!(j_shrink.contains("\"new_commits\":1"), "stale commits must be pruned: {j_shrink}");
+    let commit_after_shrink = git(&repo, &["rev-parse", INDEX_REF]).trim().to_owned();
     assert!(!run_bolt(&repo, &["index", "lookup", &h1_side]).status.success(), "deleted branch commit must be absent");
 
-    // Oracle check: clean --rebuild produces bit-for-bit identical root tree!
+    // Oracle check: clean --rebuild produces the EXACT same deterministic commit OID!
     assert!(run_bolt(&repo, &["index", "update", "--rebuild"]).status.success());
-    let tree_after_rebuild = git(&repo, &["rev-parse", "refs/bolt/index^{tree}"]).trim().to_owned();
-    assert_eq!(tree_after_shrink, tree_after_rebuild, "incremental and clean rebuild root trees must match bit-for-bit");
+    let commit_after_rebuild = git(&repo, &["rev-parse", INDEX_REF]).trim().to_owned();
+    assert_eq!(commit_after_shrink, commit_after_rebuild, "incremental and clean rebuild commit OIDs must match bit-for-bit");
     let _ = c2;
 
-    // 2. Default lookup MUST NOT return unverified success when the commit is missing locally.
+    // Default lookup MUST NOT return unverified success when the commit is missing locally.
     let only_idx = dir.path().join("only-idx");
     fs::create_dir_all(&only_idx).unwrap();
     init_repo(&only_idx, "sha1");
@@ -392,7 +427,7 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
     assert!(hint_look.status.success(), "--hint-only should still inspect unverified hint");
     assert_eq!(String::from_utf8_lossy(&hint_look.stdout).trim(), c1);
 
-    // 3. Shallow repo refuses `index update` cleanly.
+    // Shallow repo refuses `index update` cleanly.
     let shallow_clone = dir.path().join("shallow");
     let repo_str = repo.to_str().unwrap();
     let file_url = if cfg!(windows) { format!("file:///{}", repo_str.replace('\\', "/")) } else { format!("file://{repo_str}") };
@@ -400,7 +435,7 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
     let sh_upd = run_bolt(&shallow_clone, &["index", "update"]);
     assert_eq!(sh_upd.status.code(), Some(1), "shallow repo must refuse index update with exit 1");
 
-    // 4. SHA-256 remote fetch + relative remote path + preserving existing --into on poisoned fetch.
+    // SHA-256 remote fetch + relative remote path + preserving existing --into on poisoned fetch.
     let src256 = dir.path().join("src256");
     let bare256 = dir.path().join("remote256.git");
     let cli256 = dir.path().join("cli256");
@@ -419,7 +454,6 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
     git(&src256, &["push", "-q", bare256.to_str().unwrap(), "HEAD:refs/heads/main", "refs/bolt/index:refs/bolt/index"]);
 
     init_repo(&cli256, "sha256");
-    // Use a RELATIVE path `../remote256.git` from inside `cli256`!
     let f_rel = run_bolt(&cli256, &["index", "fetch", "../remote256.git", &h1_s1, "--into", "refs/heads/pinned", "--json"]);
     assert!(f_rel.status.success(), "SHA-256 relative remote fetch failed: {}", String::from_utf8_lossy(&f_rel.stderr));
     assert_eq!(git(&cli256, &["rev-parse", "refs/heads/pinned"]).trim(), s1);
@@ -428,30 +462,14 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
     assert!(f_h3.status.success(), "SHA-256 H3 fetch failed: {}", String::from_utf8_lossy(&f_h3.stderr));
     assert_eq!(git(&cli256, &["rev-parse", "refs/heads/pinned-h3"]).trim(), s2);
 
-    // Poison remote256 refs/bolt/index so h1_s1 -> s2, and verify existing `refs/heads/pinned` stays at s1!
+    // Poison remote256 refs/bolt/index so h1_s1 -> s2, and try fetching h1_s1 into refs/heads/pinned-h3 (which holds s2):
+    // must fail closed with exit 2 and leave refs/heads/pinned-h3 untouched at s2!
     let dig_s1: [u8; 32] = git_bolt::hex::decode_lower_hex::<32>(&h1_s1).unwrap();
-    let bad_shard = encode_shard(ObjectFormat::Sha256, IndexKind::H1, dig_s1[0], &[(dig_s1, GitOid::from_hex_auto(&s2).unwrap())]).unwrap();
-    let sf = dir.path().join("bad256-shard");
-    fs::write(&sf, &bad_shard).unwrap();
-    let b_oid = git(&bare256, &["hash-object", "-w", sf.to_str().unwrap()]).trim().to_owned();
-    let mut m1 = Command::new(resolve_real_git().unwrap()).current_dir(&bare256).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    m1.stdin.take().unwrap().write_all(format!("100644 blob {b_oid}\t{:02x}\n", dig_s1[0]).as_bytes()).unwrap();
-    let t_h1 = String::from_utf8(m1.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
-    let mut m2 = Command::new(resolve_real_git().unwrap()).current_dir(&bare256).args(["mktree"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    m2.stdin.take().unwrap().write_all(format!("040000 tree {t_h1}\th1\n").as_bytes()).unwrap();
-    let t_root = String::from_utf8(m2.wait_with_output().unwrap().stdout).unwrap().trim().to_owned();
-    let bad_c = git_env(
-        &bare256,
-        &["commit-tree", &t_root, "-m", "poisoned"],
-        &[("GIT_AUTHOR_NAME", "a"), ("GIT_AUTHOR_EMAIL", "a@e"), ("GIT_COMMITTER_NAME", "a"), ("GIT_COMMITTER_EMAIL", "a@e")],
-    )
-    .trim()
-    .to_owned();
-    git(&bare256, &["update-ref", DEFAULT_INDEX_REF, &bad_c]);
+    write_poisoned_index(&bare256, dir.path(), ObjectFormat::Sha256, dig_s1, &s2);
 
-    let f_poison = run_bolt(&cli256, &["index", "fetch", "../remote256.git", &h1_s1, "--into", "refs/heads/pinned"]);
+    let f_poison = run_bolt(&cli256, &["index", "fetch", "../remote256.git", &h1_s1, "--into", "refs/heads/pinned-h3"]);
     assert_eq!(f_poison.status.code(), Some(2), "poisoned SHA-256 fetch must fail closed with exit 2");
-    assert_eq!(git(&cli256, &["rev-parse", "refs/heads/pinned"]).trim(), s1, "existing --into ref must stay untouched on failed fetch");
+    assert_eq!(git(&cli256, &["rev-parse", "refs/heads/pinned-h3"]).trim(), s2, "existing --into ref must stay untouched on failed fetch");
     assert!(!cli256.join(".git/FETCH_HEAD").exists(), "failed index fetch must not write .git/FETCH_HEAD");
 }
 
@@ -459,13 +477,11 @@ fn index_rule2_regressions_rewind_oracle_sha256_fetch_relative_remote_shallow_an
 fn index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinement() {
     let dir = TestDir::create("idx-v41-audit");
 
-    // 1. Empty repository: second `index update` reuses empty checkpoint as a clean no-op,
-    //    and `--ref refs/heads/main` is rejected (index refs confined under `refs/bolt/`).
     let empty = dir.path().join("empty");
     fs::create_dir_all(&empty).unwrap();
     init_repo(&empty, "sha1");
-    let bad_ref = run_bolt(&empty, &["index", "update", "--ref", "refs/heads/main"]);
-    assert_eq!(bad_ref.status.code(), Some(1), "index update must confine --ref to refs/bolt/");
+    let bad_flag = run_bolt(&empty, &["index", "update", "--ref", "refs/heads/main"]);
+    assert_eq!(bad_flag.status.code(), Some(1), "unknown --ref option must be rejected");
     let e1 = run_bolt(&empty, &["index", "update", "--json"]);
     assert!(e1.status.success(), "{}", String::from_utf8_lossy(&e1.stderr));
     let e2 = run_bolt(&empty, &["index", "update", "--json"]);
@@ -474,7 +490,6 @@ fn index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinem
     assert!(ej2.contains("\"updated\":false"), "empty repo second update must be no-op: {ej2}");
     assert!(ej2.contains("\"shards_written\":0"), "{ej2}");
 
-    // 2. `.gitattributes` `* text` + `core.autocrlf=true` MUST NOT corrupt binary GBIX shards (`--no-filters`).
     let filt = dir.path().join("filt");
     fs::create_dir_all(&filt).unwrap();
     init_repo(&filt, "sha1");
@@ -490,8 +505,6 @@ fn index_v41_audit_regressions_remote_branch_filters_empty_repo_and_ref_confinem
     assert!(fl.status.success(), "lookup after * text index build failed: {}", String::from_utf8_lossy(&fl.stderr));
     assert!(String::from_utf8_lossy(&fl.stdout).contains("\"exact\":true"));
 
-    // 3. A remote branch literally named `bolt/index` (landing at `refs/remotes/origin/bolt/index`)
-    //    MUST NOT bypass `bolt.missing=error` or `fsck`!
     let remote = dir.path().join("remote.git");
     let up_src = dir.path().join("up-src");
     let watcher = dir.path().join("watcher");
