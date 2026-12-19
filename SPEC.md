@@ -309,3 +309,29 @@ Workflow YAML files (`.github/workflows/*.yml`) are strictly read-only — `git-
   ```
   where `<repo-spec>` is `owner/repo` (case-insensitive, normalized to ASCII lowercase and resolved via `--github-base` or CLI `--map`) by default; raw URL remotes (`https://`, `http://`, `ssh://`, `file://`) require explicit opt-in via `--allow-custom-remotes` or CLI `--map`. Empty files, symlinks, non-regular files, and conflicting entries for the same `(repo-spec, git-oid)` MUST be rejected. `git bolt lock` MUST refuse to overwrite an existing `(repo-spec, git-oid)` with a different digest at its recorded scope (exit code `2`), MUST refuse to downgrade a `commit`-scoped entry to `tree`, and MUST preserve standalone repository entries (entries whose `<repo-spec>` is not rewritten by any scanned workflow, including signed-only repositories) while pruning obsolete SHAs of lock-governed workflow repositories on Dependabot bumps, and `verify pins` enforces policy rules against standalone entries identically to workflow entries.
 - **Workflow `uses:` parser:** Tracks non-`uses:` YAML block scalars (`run: |`, including sequence-item headers `- name: |`) cleanly while failing closed on floating refs (unless ignored by `unlisted = ignore`), bare CR / Unicode line separators / C0 control characters, `${{` expressions inside `uses:`, and unsupported `uses:` forms (flow mappings/sequences `{ uses: ... }` / `[ { uses: ... } ]`, quoted `"uses":`/`'uses':`, explicit mapping keys `? uses`, block scalars `|`/`>`, empty multi-line `uses:`, or anchors/tags/aliases).
+
+### 6.4 Unobtrusive `BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`, `GBIX` v1)
+
+An optional, strictly **untrusted** 256-way sharded binary commit index stored as a Git commit under a hidden non-branch ref (default `refs/bolt/index`, invisible to working trees and default `git clone` refspecs). It maps **commits only** — once a commit's native SHA-1 or SHA-256 Git OID is resolved, stock Git fetches and addresses its trees and blobs natively and `git-bolt` verifies every byte.
+
+- **Tree layout (strictly 2 levels):**
+  - Root tree contains at most two `040000 tree` entries: `h1` (mapping canonical H1 commit digests, §2) and/or `h3` (mapping canonical `blake3-v3` commit digests, `SPEC-v3.md`).
+  - Each family tree contains at most 256 `100644 blob` entries named `<00..ff>` (two lowercase hex characters matching byte `0` of the BLAKE3 digest; empty shards are omitted). Any non-blob entry, symlink, unexpected directory, or duplicate shard name MUST be rejected.
+- **Shard binary format (`GBIX` v1, big-endian, capped at `16 MiB` per shard):**
+  ```text
+  bytes  0..4  : magic = "GBIX"
+  byte   4     : version = 1
+  byte   5     : oid_len = 20 (SHA-1) or 32 (SHA-256)
+  byte   6     : kind = 1 (H1) or 3 (H3)
+  byte   7     : shard_byte = 0x00..=0xff (MUST equal the <00..ff> shard filename)
+  bytes  8..12 : count = u32 big-endian record count
+  bytes 12..16 : reserved = 0u32 (MUST be zero)
+  bytes 16..   : `count` fixed-width records of length `31 + oid_len` bytes:
+                   [ blake3[1..32] (31 bytes) ] [ git_oid (oid_len bytes) ]
+  ```
+- **Normative validation & security rules:**
+  1. Readers MUST enforce exact byte length `16 + count * (31 + oid_len)`, bounded `<= 16 MiB` reads (via bounded `git cat-file --batch` checking object type `blob` and declared size before allocating), `oid_len` matching the repository object format, `kind` and `shard_byte` matching the requested shard path, `reserved == 0`, and **strict lexicographic ascending row order** with zero duplicates across all `count` rows.
+  2. Prefix lookups accept `8..=64` lowercase hex characters (even or odd length) and MUST fail closed on ambiguous prefixes matching more than one distinct BLAKE3 digest. Remote `index fetch` MUST require a full 64-hex (256-bit) digest.
+  3. **Untrusted hint boundary:** Neither local `index lookup` (default) nor remote `index fetch` may ever accept an unverified hint as valid. Every locally available candidate commit MUST be cryptographically verified against the requested 256-bit BLAKE3 digest (`--no-shallow` by default); any cryptographic disagreement MUST fail closed with exit `2` (`StatedDigest`), must never be masked by a subsequent operational error, and must never create or modify any target `--into` ref.
+  4. **Incremental build consistency:** `index update` MUST refuse shallow clones, separate trusted local incremental checkpoints from untrusted published refs, automatically rebuild whenever reachable history shrinks (branch/tag deletion or rewind) so incremental updates and clean `--rebuild` produce identical shard maps, and publish atomically via compare-and-swap `git update-ref --no-deref <ref> <new> <old-or-zeros>`.
+  5. **Hook & audit isolation:** `refs/bolt/index` (and `refs/remotes/*/bolt/index`) is skipped by `reference-transaction`, `fsck`, `coverage`, and `scan` so maintaining or fetching an index never breaks user branch policies. Remote `index fetch` runs partial-clone index fetches (`--depth=1 --filter=blob:none`) inside an isolated, hook-disabled scratch repository and never mutates the target repository's `promisor` / `partialclonefilter` configuration.

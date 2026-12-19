@@ -4,6 +4,12 @@ All notable changes to `git-bolt` are documented in this file.
 
 ## Unreleased
 
+### Added
+- **Unobtrusive `BLAKE3 -> Git OID` commit lookup index (`refs/bolt/index`, `GBIX` v1, `#198`, closes `#192`):**
+  - `git bolt index update [--ref <ref>] [--rebuild] [--append] [--json]` builds or incrementally updates a 256-way sharded fixed-width binary commit index (`h1/<00..ff>` and `h3/<00..ff>`, `51 B`/commit SHA-1 or `63 B`/commit SHA-256) on hidden ref `refs/bolt/index` (zero working-tree clutter, invisible to default `git clone`, skipped cleanly by hooks/`fsck`/`coverage`/`scan`). Uses a trusted local incremental checkpoint with automatic rebuild on shrunken reachability and atomic compare-and-swap `update-ref`.
+  - `git bolt index lookup <8..64-hex|blake3-v3:hex>` resolves exact or unambiguous prefix BLAKE3 commit IDs in one shard read (with zero-config local Notebook fallback for H1 when no index ref exists) and cryptographically verifies candidates by default (`--hint-only` inspects raw hints).
+  - `git bolt index fetch <remote-or-url> <64-hex|blake3-v3:64-hex> [--into <ref>]` partial-clones only the index trees and the single matching shard blob (`--depth=1 --filter=blob:none`) in an isolated scratch repo, fetches the untagged candidate commit directly by native Git OID, and fails closed with exit `2` (`StatedDigest`) on any mismatch before touching `--into`.
+
 ## 4.0.0 — 2026-12-18
 
 **100% wire-, tag-, `GBFR` v4 cache-, and Notebook-compatible with `v3.0.x`** — a

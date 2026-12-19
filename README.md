@@ -137,6 +137,20 @@ Each command recomputes the BLAKE3 digests it covers. For a digest-bound tag, th
 
 **Use Git signing?** `git-bolt` works with it: `git bolt tag` signs with `git tag -s` unless you pass `--unsigned`, and `git bolt verify tag` checks the signature unless you pass `--allow-unsigned`. See [Advanced use](ADVANCED.md).
 
+## Look up and fetch commits by BLAKE3 ID (`refs/bolt/index`)
+
+Digest-bound tags let you fetch tagged releases by BLAKE3 ID. When you also want to resolve or fetch **untagged** commits by their 256-bit BLAKE3 ID (either the historical H1 ID or `blake3-v3:<64-hex>` H3 ID), `git-bolt` can maintain a compact, 256-way sharded binary index (`GBIX` v1) on a hidden ref, **`refs/bolt/index`**:
+
+```sh
+git bolt index update                                # build or incrementally update refs/bolt/index
+git bolt index lookup <8..64-hex|blake3-v3:hex>      # resolve & cryptographically verify locally
+git bolt index fetch <remote-or-url> <64-hex|blake3-v3:64-hex> --into refs/heads/fetched
+```
+
+- **Unobtrusive:** `refs/bolt/index` touches no working-tree files, causes no merge conflicts, is invisible to default `git clone` / `git pull` / `git log`, and is skipped by `git-bolt` hooks, `fsck`, `coverage`, and `scan`.
+- **Nearly costless:** indexes **commits only** (`51 B`/commit for SHA-1, `63 B`/commit for SHA-256), updates only dirty shards on incremental runs, and `index fetch` downloads only the index trees plus the **one** matching shard blob (`--depth=1 --filter=blob:none`) before fetching the target commit.
+- **Strictly untrusted lookup hint:** `index lookup` (default, with zero-config fallback to your local Notebook for H1 when no `refs/bolt/index` exists) and `index fetch` always verify the resolved commit cryptographically against the requested 256-bit BLAKE3 digest and fail closed with exit `2` if a remote or local index lies — never creating or moving `--into`. See [SPEC.md §6.4](SPEC.md#64-unobtrusive-blake3--git-oid-commit-lookup-index-refsboltindex-gbix-v1).
+
 ## Protect GitHub Actions pins
 
 You pin an action to a full Git SHA so tomorrow's build runs today's code. A collision that slipped past Git's detector would defeat that precaution without changing a single line of YAML.
